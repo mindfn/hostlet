@@ -16,7 +16,7 @@ import { partsSchema, senderSchema, usageSchema } from './types.ts';
 import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { errorText, log } from './util.ts';
 
-export type { A2A, LiveTurn, QueuedRetry, SettledUsage, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnRecord, TurnSummary, Unread } from './a2a-types.ts';
+export type { A2A, LiveTurn, QueuedRetry, SettledUsage, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnFailureClaim, TurnRecord, TurnSummary, Unread } from './a2a-types.ts';
 
 const stringValue = { type: 'string' } as const;
 const numberValue = { type: 'number' } as const;
@@ -64,7 +64,10 @@ export const a2aPlugin: Plugin = {
     let onTurnEndedUi: ((topicId: string) => void) | undefined;
     const hooks: TurnKernelHooks = {
       resolveReplyRelay: (live, input) => delivery.kernelHooks.resolveReplyRelay(live, input),
-      onReplyClosed: (live, message, relay) => delivery.kernelHooks.onReplyClosed(live, message, relay),
+      hasPendingWait: (live) => delivery.kernelHooks.hasPendingWait(live),
+      onReplyClosed: (live, message, relay, deferFailureDelivery) => delivery.kernelHooks.onReplyClosed(live, message, relay, deferFailureDelivery),
+      commitImmediateFailureDelivery: (message, relay, firstAppend) => delivery.kernelHooks.commitImmediateFailureDelivery(message, relay, firstAppend),
+      activateFailureClaim: (turn, opts) => delivery.kernelHooks.activateFailureClaim(turn, opts),
       onReplyTooDeep: (live, visibility) => delivery.kernelHooks.onReplyTooDeep(live, visibility),
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
       onTurnIdle: (topicId, opts) => delivery.kernelHooks.onTurnIdle(topicId, opts),

@@ -3,10 +3,11 @@ import { join } from 'node:path';
 import {
   ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, readJson, writeJson,
 } from 'hostlet/sdk';
-import type { Caller, Ctx, ExternalPluginContext, Home, Member, QuotaWindow } from 'hostlet/sdk';
+import type { Caller, Ctx, ExternalPluginContext, Home, Member, Message, QuotaWindow, TurnRecord } from 'hostlet/sdk';
 import { candidates, quotaFull } from './candidates.ts';
 import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
+import type { FailureClaims } from './index.ts';
 import type { OutageController } from './outage.ts';
 import { bundleDigest, readBundle } from './policy.ts';
 import type { Action, Bundle, Filter, Policy, Work } from './policy.ts';
@@ -48,6 +49,8 @@ const runId = () => `run_${Date.now().toString(36)}_${randomBytes(4).toString('h
 
 export interface RelayController {
   schedule(memberId: string): void;
+  /** Whether an approved live policy may handle this failure via a short-bounded automatic recovery action. */
+  canClaimShortRecovery(turn: TurnRecord, message: Message): boolean;
 }
 
 export function startRelay(
@@ -56,6 +59,7 @@ export function startRelay(
   ctx: Ctx,
   failures: FailuresController,
   outage: OutageController,
+  claims: FailureClaims,
 ): RelayController {
   const entry = ctx.get('entry');
   const members = ctx.get('members');
@@ -322,12 +326,16 @@ export function startRelay(
     return resolved;
   }
 
-  function prepare(resolved: Resolved, needFailure: boolean) {
+  const claimActive = (work: Work) => !work.replyId || !work.turnId || claims.isActive(work.replyId, work.turnId);
+
+  function prepare(resolved: Resolved, needFailure: boolean, requireActiveClaim = false) {
     const approved = active();
     const before = JSON.stringify(members.get(resolved.work.memberId));
     const check = () => {
       if (stopped || approved !== active() || before !== JSON.stringify(members.get(resolved.work.memberId)))
         throw new HttpError(409, '状态已变化，请重新批准');
+      if (requireActiveClaim && !claimActive(resolved.work))
+        throw new HttpError(409, '认领已失效，停止执行');
       if (needFailure && resolved.failure) {
         const still = failures.status(resolved.work.memberId, OWNER_ID).failures
           .some((one) => one.topicId === resolved.work.topicId && one.replyId === resolved.failure!.replyId && one.turnId === resolved.failure!.turnId);
@@ -352,10 +360,16 @@ export function startRelay(
     return { to, listed: found.members.map((one) => one.memberId) };
   }
 
-  async function switchCredential(resolved: Resolved, input: { keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean }) {
+  async function switchCredential(
+    resolved: Resolved,
+    input: {
+      keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean;
+      requireActiveClaim?: boolean; automatic?: boolean; topicAllowed?: (topicId: string) => boolean;
+    },
+  ) {
     const work = resolved.work;
     if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
-    const check = prepare(resolved, !!resolved.failure);
+    const check = prepare(resolved, !!resolved.failure, input.requireActiveClaim === true);
     const member = members.get(work.memberId);
     if (!member?.adapter || !member.enabled) throw new HttpError(409, '成员不存在或已停用');
     const { keyId, listed } = await pickCredential(resolved, input.keyId, input.keyIds);
@@ -377,17 +391,30 @@ export function startRelay(
     if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
     if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
     check();
-    // Skip any pending reply currently owned by outage recovery so switch_credential retry never collides with outage retryAll.
+    // Skip any pending reply owned by outage recovery; during automatic policy switches only include
+    // other failures that still hold an active short claim within this policy's topic scope (never
+    // piggybacking unclaimed or already-ended attempts whose caller already received failure).
+    const includeOther = (one: { topicId: string; replyId: string; turnId: string }) =>
+      !outage.owns(one.replyId)
+      && (!input.automatic || (claims.isActive(one.replyId, one.turnId) && (!input.topicAllowed || input.topicAllowed(one.topicId))));
     const before = failures.activeFailures(member.id, OWNER_ID)
-      .filter((one) => !outage.owns(one.replyId))
-      .map(({ replyId, turnId }) => ({ replyId, turnId }));
+      .filter(includeOther)
+      .map(({ topicId, replyId, turnId }) => ({ topicId, replyId, turnId }));
     await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
     switches.set(member.id, Date.now());
     saveSwitches();
     let outcome = '已换凭证';
     if (input.retry && resolved.failure) {
+      if (input.requireActiveClaim && !claimActive(work)) {
+        return { switched: member.id, keyId, candidates: listed, outcome: '已换凭证，但认领已超时未重试' };
+      }
       const own = resolved.failure.replyId;
-      const attemptsList = [resolved.failure, ...before.filter((one) => one.replyId !== own)];
+      // Re-check every pre-switch failure right before member_health.retry: an older attempt may have
+      // timed out / released or been claimed by outage while members.save was awaiting.
+      const othersBefore = before
+        .filter((one) => one.replyId !== own && includeOther(one))
+        .map(({ replyId, turnId }) => ({ replyId, turnId }));
+      const attemptsList = [resolved.failure, ...othersBefore];
       try {
         const retried = await entry.invoke('member_health.retry', { memberId: member.id, attempts: attemptsList }, {}) as
           { started: string[]; queued: string[]; skipped: { replyId: string; reason: string }[] };
@@ -401,15 +428,23 @@ export function startRelay(
     return { switched: member.id, keyId, candidates: listed, outcome };
   }
 
-  async function handoff(resolved: Resolved, filter: Filter, explicitTo: string | undefined) {
+  async function handoff(
+    resolved: Resolved,
+    filter: Filter,
+    explicitTo: string | undefined,
+    opts: { requireActiveClaim?: boolean; beforeCommit?: () => void } = {},
+  ) {
     const work = resolved.work;
     if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
-    const check = prepare(resolved, !!resolved.failure);
+    const check = prepare(resolved, !!resolved.failure, opts.requireActiveClaim === true);
     const member = members.get(work.memberId);
     if (!member?.adapter) throw new HttpError(404, '成员不存在');
     const { to, listed } = await pickMember(resolved, filter, explicitTo);
     check();
     if (resolved.failure) {
+      // Release any short failure claim BEFORE member_health.handoff settles the failed input, so default failure
+      // back-delivery reaches the original caller with intact owed inputs (v3 spec: auto handoff never suppresses it).
+      opts.beforeCommit?.();
       const result = await entry.invoke('member_health.handoff', {
         memberId: member.id, to, pause: false, attempts: [{ replyId: resolved.failure.replyId, turnId: resolved.failure.turnId }],
       }, {}) as { handed: string[]; skipped: { replyId: string; reason: string }[] };
@@ -701,13 +736,59 @@ export function startRelay(
     && (!policy.guard.topicIds || policy.guard.topicIds.includes(topicId));
   const drySeen = new Set<string>();
 
-  const stillCurrent = (approved: ReturnType<typeof active>, work: Work) => () =>
+  const stillCurrent = (approved: ReturnType<typeof active>, work: Work, requireActiveClaim: boolean) => () =>
     !stopped && active() === approved
+    && (!requireActiveClaim || claimActive(work))
     && (!work.replyId || !outage.owns(work.replyId))
     && failures.activeFailures(work.memberId, OWNER_ID)
       .some((one) => one.turnId === work.turnId && one.replyId === work.replyId && one.topicId === work.topicId);
 
-  async function runAction(policy: Policy, action: Action, resolved: Resolved): Promise<'done' | 'next' | 'stop'> {
+  const policyUsesQuota = (policy: Policy) => JSON.stringify(policy.when).includes('quotaFull');
+
+  const canClaimShortRecovery = (turn: TurnRecord, _message: Message): boolean => {
+    const approved = active();
+    if (!approved || stopped) return false;
+    const member = members.get(turn.memberId);
+    if (!member?.adapter || !member.enabled) return false;
+    const entry0 = attempts.get(turn.replyId);
+    if (entry0?.turnId === turn.id) return false;
+    const lastSwitch = switches.get(member.id) ?? 0;
+    const now = Date.now();
+    for (const policy of approved.bundle.policies) {
+      if (!policy.enabled || !inScope(policy, member, turn.topicId)) continue;
+      const usesQuota = policyUsesQuota(policy);
+      let staticMatch = false;
+      if (!usesQuota) {
+        try {
+          staticMatch = evaluateCondition({
+            member: { id: member.id, adapter: member.adapter },
+            issue: { quotaFull: null, reason: turn.error ?? null, topicId: turn.topicId },
+            topic: { id: turn.topicId },
+          }, policy.when);
+        } catch {
+          staticMatch = false;
+        }
+        if (!staticMatch) continue;
+      }
+      const cooled = now - lastSwitch >= policy.guard.cooldownSeconds * 1000;
+      const canShortRun = !policy.dryRun
+        && (entry0?.count ?? 0) < policy.guard.maxAttemptsPerReply
+        && policy.actions.some((action) =>
+          action.kind === 'retry' || (action.kind === 'switch_credential' && action.retry === true && cooled));
+      if (canShortRun) return true;
+      // An earlier non-quota policy definitely wins in process() and has no short-recovery action; later policies won't run.
+      if (staticMatch) return false;
+    }
+    return false;
+  };
+
+  async function runAction(
+    policy: Policy,
+    action: Action,
+    resolved: Resolved,
+    requireActiveClaim: boolean,
+    onReleaseClaim?: () => void,
+  ): Promise<'done' | 'next' | 'stop'> {
     const work = resolved.work;
     if (policy.dryRun) {
       const key = [work.replyId, work.turnId, policy.id, action.kind].join('|');
@@ -738,6 +819,7 @@ export function startRelay(
       });
       return 'next';
     }
+    if (requireActiveClaim && !claimActive(work)) return 'stop';
     if (action.kind === 'notify') {
       notices.add({
         key: `recovery-relay:${work.replyId}`, from: { kind: 'system', id: 'recovery' },
@@ -747,6 +829,7 @@ export function startRelay(
       return 'done';
     }
     if (action.kind === 'retry') {
+      if (requireActiveClaim && !claimActive(work)) return 'stop';
       const result = await entry.invoke('member_health.retry', {
         memberId: work.memberId, attempts: [{ replyId: resolved.failure!.replyId, turnId: resolved.failure!.turnId }],
       }, {}) as { started: string[]; queued: string[]; skipped: { replyId: string }[] };
@@ -758,14 +841,23 @@ export function startRelay(
       return result.started.length || result.queued.length ? 'done' : 'next';
     }
     if (action.kind === 'switch_credential') {
-      const result = await switchCredential(resolved, { keyIds: action.keyIds, model: action.model, retry: action.retry });
+      const result = await switchCredential(resolved, {
+        keyIds: action.keyIds, model: action.model, retry: action.retry, requireActiveClaim, automatic: true,
+        topicAllowed: (topicId) => !policy.guard.topicIds || policy.guard.topicIds.includes(topicId),
+      });
       record({
         at: Date.now(), kind: 'switch_credential', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
         policyId: policy.id, action: 'switch_credential', target: result.keyId, candidates: result.candidates, outcome: result.outcome,
       });
       return 'done';
     }
-    const result = await handoff(resolved, action as Filter, undefined);
+    const result = await handoff(resolved, action as Filter, undefined, {
+      requireActiveClaim,
+      ...(requireActiveClaim ? { beforeCommit: () => {
+        if (work.replyId && work.turnId) claims.release(work.replyId, work.turnId);
+        onReleaseClaim?.();
+      } } : {}),
+    });
     record({
       at: Date.now(), kind: 'handoff', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
       policyId: policy.id, action: 'handoff', target: result.to, candidates: result.candidates, outcome: result.outcome,
@@ -773,16 +865,19 @@ export function startRelay(
     return 'done';
   }
 
-  async function processOne(approved: ReturnType<typeof active>, policy: Policy, resolved: Resolved) {
+  async function processOne(approved: ReturnType<typeof active>, policy: Policy, resolved: Resolved, requireActiveClaim: boolean) {
     const work = resolved.work;
-    const current = stillCurrent(approved, work);
+    let claimReleasedByPolicy = false;
+    const current = stillCurrent(approved, work, requireActiveClaim);
     if (!current()) return;
+    const prevAttempt = attempts.get(work.replyId!);
+    let attemptRecorded = false;
     if (!policy.dryRun) {
-      const entry0 = attempts.get(work.replyId!);
-      if (entry0?.turnId === work.turnId) return;
-      if ((entry0?.count ?? 0) >= policy.guard.maxAttemptsPerReply) {
-        if (entry0?.limit !== work.turnId) {
-          attempts.set(work.replyId!, { turnId: work.turnId!, count: entry0!.count, limit: work.turnId! });
+      if (prevAttempt?.turnId === work.turnId) return;
+      if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) {
+        if (prevAttempt?.limit !== work.turnId) {
+          if (!current()) return;
+          attempts.set(work.replyId!, { turnId: work.turnId!, count: prevAttempt!.count, limit: work.turnId! });
           saveAttempts();
           notices.add({
             key: `recovery-relay-limit:${work.replyId}`, from: { kind: 'system', id: 'recovery' },
@@ -793,14 +888,25 @@ export function startRelay(
         return;
       }
       if (!current()) return;
-      attempts.set(work.replyId!, { turnId: work.turnId!, count: (entry0?.count ?? 0) + 1 });
+      attempts.set(work.replyId!, { turnId: work.turnId!, count: (prevAttempt?.count ?? 0) + 1 });
       saveAttempts();
+      attemptRecorded = true;
     }
+    const rollbackAttempt = () => {
+      if (!attemptRecorded) return;
+      if (prevAttempt) attempts.set(work.replyId!, prevAttempt);
+      else attempts.delete(work.replyId!);
+      saveAttempts();
+      attemptRecorded = false;
+    };
     const lastSwitch = switches.get(work.memberId) ?? 0;
     const cooled = Date.now() - lastSwitch >= policy.guard.cooldownSeconds * 1000;
     const keyBefore = members.get(work.memberId)?.key;
     for (const action of policy.actions) {
-      if (!policy.dryRun && !current()) return;
+      if (!policy.dryRun && !current()) {
+        if (requireActiveClaim && !claimReleasedByPolicy && !claimActive(work) && members.get(work.memberId)?.key === keyBefore) rollbackAttempt();
+        return;
+      }
       if (action.kind === 'switch_credential' && !cooled) continue;
       if ((action.kind === 'handoff' || action.kind === 'switch_credential') && resolved.bound) {
         if (policy.dryRun) {
@@ -815,7 +921,11 @@ export function startRelay(
         return;
       }
       try {
-        const step = await runAction(policy, action, resolved);
+        const step = await runAction(policy, action, resolved, requireActiveClaim, () => { claimReleasedByPolicy = true; });
+        if (step === 'stop') {
+          if (members.get(work.memberId)?.key === keyBefore) rollbackAttempt();
+          return;
+        }
         if (step !== 'next') return;
       } catch {
         if (members.get(work.memberId)?.key !== keyBefore) {
@@ -823,6 +933,17 @@ export function startRelay(
             at: Date.now(), kind: 'switch_credential', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
             policyId: policy.id, action: action.kind, outcome: '已换凭证，但后续步骤未完成',
           });
+          return;
+        }
+        if (claimReleasedByPolicy) {
+          record({
+            at: Date.now(), kind: 'error', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
+            policyId: policy.id, action: action.kind, outcome: '动作未生效',
+          });
+          return;
+        }
+        if (requireActiveClaim && !claimActive(work)) {
+          rollbackAttempt();
           return;
         }
         record({
@@ -835,37 +956,54 @@ export function startRelay(
 
   async function process(memberId: string) {
     const approved = active();
-    if (!approved) return;
+    if (!approved) {
+      claims.releaseMember(memberId, (replyId) => outage.owns(replyId));
+      return;
+    }
     const member = members.get(memberId);
-    if (!member?.adapter || !member.enabled) return;
-    // Active (non-dismissed) failures not currently owned by outage recovery (neither probing nor queued).
-    const open = failures.activeFailures(memberId, OWNER_ID).filter((one) => !outage.owns(one.replyId));
+    if (!member?.adapter || !member.enabled) {
+      claims.releaseMember(memberId, (replyId) => outage.owns(replyId));
+      return;
+    }
+    // Active (non-dismissed) failures not currently owned by outage recovery (neither probing nor queued)
+    // and whose claim has not already ended (prevents release() -> memberHealth.changed bounce-back).
+    const open = failures.activeFailures(memberId, OWNER_ID)
+      .filter((one) => !outage.owns(one.replyId) && !claims.isEnded(one.replyId, one.turnId));
     if (!open.length) return;
     let full: Promise<boolean | null> | undefined;
-    const poolFull = () => full ??= (entry.invoke('keys.quota', { name: member.adapter, member: member.id }, {}) as Promise<QuotaWindow[]>)
+    const poolFull = () => full ??= (entry.invoke('keys.quota', { name: member.adapter, member: member.id, fresh: true }, {}) as Promise<QuotaWindow[]>)
       .then((windows) => quotaFull(windows, models()?.effectiveModel(member.id)), () => null);
     for (const failure of open) {
       if (stopped || active() !== approved || outage.owns(failure.replyId)) continue;
+      if (claims.isEnded(failure.replyId, failure.turnId)) continue;
       const work: Work = { memberId, topicId: failure.topicId, replyId: failure.replyId, turnId: failure.turnId };
-      const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, failure.topicId));
-      if (!policies.length) continue;
-      const quotaFullNow = await poolFull();
-      if (stopped || active() !== approved || outage.owns(failure.replyId)) continue;
-      for (const policy of policies) {
-        let matched = false;
-        try {
-          matched = evaluateCondition({
-            member: { id: member.id, adapter: member.adapter },
-            issue: { quotaFull: quotaFullNow, reason: failure.reason, topicId: failure.topicId },
-            topic: { id: failure.topicId },
-          }, policy.when);
-        } catch { matched = false; }
-        if (!matched) continue;
-        try {
-          const resolved = await resolveWork(work, OWNER_ID);
-          if (resolved.failure) await processOne(approved, policy, resolved);
-        } catch { /* no longer current */ }
-        break;
+      const requireActiveClaim = claims.wasClaimed(failure.replyId, failure.turnId);
+      try {
+        if (requireActiveClaim && !claimActive(work)) continue;
+        const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, failure.topicId));
+        if (!policies.length) continue;
+        const quotaFullNow = policies.some(policyUsesQuota) ? await poolFull() : null;
+        if (stopped || active() !== approved || outage.owns(failure.replyId) || (requireActiveClaim && !claimActive(work))) continue;
+        for (const policy of policies) {
+          let matched = false;
+          try {
+            matched = evaluateCondition({
+              member: { id: member.id, adapter: member.adapter },
+              issue: { quotaFull: quotaFullNow, reason: failure.reason, topicId: failure.topicId },
+              topic: { id: failure.topicId },
+            }, policy.when);
+          } catch { matched = false; }
+          if (!matched) continue;
+          try {
+            const resolved = await resolveWork(work, OWNER_ID);
+            if (resolved.failure) await processOne(approved, policy, resolved, requireActiveClaim);
+          } catch { /* no longer current */ }
+          break;
+        }
+      } finally {
+        if (!stopped && !outage.owns(failure.replyId)) {
+          claims.release(failure.replyId, failure.turnId);
+        }
       }
     }
   }
@@ -893,5 +1031,5 @@ export function startRelay(
     ctx.on('memberHealth.changed', ({ memberId }) => schedule(memberId));
   }
 
-  return { schedule };
+  return { schedule, canClaimShortRecovery };
 }

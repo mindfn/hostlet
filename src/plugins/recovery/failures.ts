@@ -96,7 +96,7 @@ const msg = (key: keyof typeof packs.zh, params?: Record<string, string | number
 const md = (s: string) => s.replace(/\s+/g, ' ').replace(/[\\[\]<>\x60*_|]/g, '\\$&');
 const link = (text: string, href: string) => '[' + md(text) + '](#' + href + ')';
 
-type PendingRef = Reference & { dismissed?: true };
+type PendingRef = Reference & { dismissed?: true; claimed?: true };
 type Active = { ref: PendingRef; turn: TurnRecord; reply: Message; member: Member; issue: Issue };
 type Snapshot = { active: Active; sources: Message[]; visibility: Message['visibility'] };
 type HandoffContext = { floor?: Message; receipt?: Message };
@@ -105,12 +105,20 @@ export interface FailuresController {
   status(memberId: string, viewerId: string): { state: 'ok' | 'failed'; since?: number; failures: Issue[] };
   /** Pending non-dismissed actionable failures visible to `viewerId`, newest first (used by auto-relay). */
   activeFailures(memberId: string, viewerId?: string): Issue[];
-  onTurnFailed(turn: TurnRecord, message: Message): void;
+  /** Whether this exact unresolved failure attempt was claimed for short automatic recovery. */
+  wasClaimed(replyId: string, turnId: string): boolean;
+  onTurnFailed(turn: TurnRecord, message: Message, opts?: { claimed?: boolean }): boolean;
   onTurnCompleted(turn: TurnRecord): void;
+  refreshMember(memberId: string): void;
   refresh(): void;
 }
 
-export function startFailures(home: Home, ctx: Ctx): FailuresController {
+export function startFailures(
+  home: Home,
+  ctx: Ctx,
+  opts: { isClaimed?: (replyId: string, turnId: string) => boolean } = {},
+): FailuresController {
+  const isClaimed = opts.isClaimed ?? (() => false);
   const a2a = ctx.get('a2a'), members = ctx.get('members'), messages = ctx.get('messages'), topics = ctx.get('topics');
   const notifier = members.register(ctx, {
     name: '异常恢复', handle: 'recovery', icon: 'alert', color: { primary: '#b55a4a' }, needsHandling: true, suggest: false,
@@ -137,7 +145,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
     const turn = a2a.turns(ref.topicId, { turnId: ref.turnId })[0];
     if (!turn) return;
     if (reply.terminal?.status !== 'failed') return;
-    const { dismissed: _dismissed, ...baseRef } = ref;
+    const { dismissed: _dismissed, claimed: _claimed, ...baseRef } = ref;
     return { ref, issue: { ...baseRef, reason: turn.error, failedAt: turn.endedAt ?? turn.startedAt }, turn, reply, member };
   }
   const hasQueuedRetry = ({ topicId, replyId, turnId }: PendingRef) =>
@@ -317,7 +325,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
     }
     if (changed) save();
     const groupKey = noticePrefix + memberId;
-    const shown = active.filter(({ ref }) => visible(ref));
+    const shown = active.filter(({ ref }) => visible(ref) && !isClaimed(ref.replyId, ref.turnId));
     const allAttempts = shown.map(({ ref }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
     const base = api + '/' + encodeURIComponent(memberId);
     const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
@@ -596,11 +604,19 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
   return {
     status,
     activeFailures,
-    onTurnFailed(turn, message) {
-      const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
-      if (!resolve(ref)) return;
+    wasClaimed(replyId, turnId) {
+      const ref = pending.get(replyId);
+      return ref?.turnId === turnId && ref.claimed === true;
+    },
+    onTurnFailed(turn, message, opts) {
+      const ref: PendingRef = {
+        topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id,
+        ...(opts?.claimed ? { claimed: true } : {}),
+      };
+      if (!resolve(ref)) return false;
       pending.set(ref.replyId, ref);
       publish(ref.memberId, true);
+      return true;
     },
     onTurnCompleted(turn) {
       const at = turn.endedAt ?? Date.now();
@@ -615,6 +631,9 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
         }
       }
       if (changed) publish(turn.memberId, true);
+    },
+    refreshMember(memberId) {
+      publish(memberId);
     },
     refresh() {
       const ids = new Set(saved.map(({ memberId }) => memberId));

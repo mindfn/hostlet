@@ -59,6 +59,8 @@ export interface OutageOptions {
 export interface OutageController {
   /** Whether outage recovery currently owns `replyId` (either probing in `candidates` or queued in `pending`). */
   owns(replyId: string): boolean;
+  /** Whether the host is currently in confirmed network outage backoff mode. */
+  isOutage(): boolean;
   onTurnCompleted(replyId: string): void;
   onTurnFailed(turn: TurnRecord, message: Message | undefined, discardedReplyId?: string): void;
   restore(): void;
@@ -73,6 +75,7 @@ export function startOutage(
     maxWaitMs: optionsMaxWaitMs,
   }: OutageOptions,
   onReleased: (memberIds: readonly string[]) => void,
+  onEnteredOutage?: (replyId: string, turnId: string) => void,
 ): OutageController {
   ctx.effect(plugin.config.declare([
     {
@@ -273,11 +276,13 @@ export function startOutage(
   const prune = () => {
     let changed = false;
     let candidatesChanged = false;
+    const droppedCandidates: string[] = [];
     for (const [replyId, item] of candidates) {
       const reply = failedReply(item.replyId);
       if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
         candidates.delete(replyId);
         abandon(item);
+        droppedCandidates.push(item.memberId);
         candidatesChanged = true;
       }
     }
@@ -291,6 +296,7 @@ export function startOutage(
     }
     if (changed) persistPending();
     else if (candidatesChanged) save();
+    if (droppedCandidates.length) notifyReleased(droppedCandidates);
   };
   const background = (task: Promise<unknown>) => {
     void task.catch((error: unknown) => log(id, errorText(error)));
@@ -367,6 +373,7 @@ export function startOutage(
       if (signal.aborted) return null;
       lastProbeAt = Date.now();
       const released: string[] = [];
+      const enteredOutage: { replyId: string; turnId: string }[] = [];
       // Reachable means this failure was not the network's: release it so inbox notices and auto-relay take over.
       for (const item of candidates.values()) {
         if (reachable || !current(item)) {
@@ -376,6 +383,7 @@ export function startOutage(
         }
         if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
         pending.set(item.replyId, item);
+        enteredOutage.push({ replyId: item.replyId, turnId: item.turnId });
       }
       candidates.clear();
       if (reachable) {
@@ -386,6 +394,7 @@ export function startOutage(
         outage = pending.size > 0;
         if (outage) schedule(backoffMs[Math.min(step++, backoffMs.length - 1)]!);
         persistPending();
+        for (const item of enteredOutage) onEnteredOutage?.(item.replyId, item.turnId);
       }
       return reachable;
     }).finally(() => {
@@ -548,6 +557,7 @@ export function startOutage(
 
   return {
     owns: (replyId) => pending.has(replyId) || candidates.has(replyId),
+    isOutage: () => outage,
     onTurnCompleted(replyId) {
       if (!stopped) forget(replyId, true);
     },
@@ -569,6 +579,7 @@ export function startOutage(
         if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
         pending.set(item.replyId, item);
         persistPending();
+        onEnteredOutage?.(item.replyId, item.turnId);
         return;
       }
       if (eligible) {

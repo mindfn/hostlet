@@ -38,7 +38,7 @@ export type {
   EventPhase, EventPhases, HandoffBlockedContext, HookEntry, HookInfo, LifecycleHook, LifecyclePhase, LifecyclePhases,
   PartInsertPosition, PartSelector, PartSourceMetric, PartsList, PhaseInfo, PhaseInjection, PhaseMode, PipelinePhase,
   PipelinePhases, PromptPart, SessionContext, SessionEndContext, SessionFingerprintEntry, ToolResultContext, ToolResultNote,
-  TopicBaseContext, TopicCapsContext, TopicContext, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext,
+  TopicBaseContext, TopicCapsContext, TopicContext, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnFailureClaim,
 } from './hooks.ts';
 export { CAPABILITY_GROUPS } from './capability-groups.ts';
 export type { CapabilityCardinality, CapabilityGroup, CapabilityGroupId } from './capability-groups.ts';

@@ -444,9 +444,20 @@ export interface TurnDispatchedContext {
 }
 
 /**
+ * Exclusive short-term handle returned by `TurnEndContext.claimFailure` during `Phase.TURN_ENDED`.
+ * While `active` is true, core withholds default failure back-delivery (`asked()`) and `gather` failure settlement.
+ */
+export interface TurnFailureClaim {
+  /** True while this claim still owns failure disposition; flips to false on release, timeout, retry, or invalidation. */
+  readonly active: boolean;
+  /** Relinquish disposition and execute core's default failure back-delivery if the failed attempt is still current. Idempotent. */
+  release(): void;
+}
+
+/**
  * Unified `afterCompletion` context for `turn.ended`.
  * Carries frozen read-only snapshots of the prompt parts actually sent (`systemPromptParts`, `inputParts`)
- * plus explicit synchronous `followUp(text)`.
+ * plus explicit synchronous `followUp(text)` and `claimFailure(opts)`.
  */
 export interface TurnEndContext {
   readonly turn: TurnRecord;
@@ -462,6 +473,13 @@ export interface TurnEndContext {
    * returns `false` if called asynchronously or already reserved.
    */
   followUp(text: string): boolean;
+  /**
+   * Synchronously claim exclusive short-term disposition of a failed non-followUp turn during `turn.ended`.
+   * Holds default failure back-delivery and `gather` failure settlement up to `timeoutMs` (default 15s, max 30s)
+   * until an in-place retry is accepted (`a2a.retry`) or `release()` / timeout triggers default fallback.
+   * Returns `null` if called outside `turn.ended`, on a non-failed/followUp turn, or after another hook already claimed it.
+   */
+  claimFailure(opts?: { timeoutMs?: number }): TurnFailureClaim | null;
 }
 
 declare module '../runtime/runtime.ts' {
@@ -542,7 +560,10 @@ export interface TurnKernelHooks {
     visibility: Message['visibility'];
     previous: Message | undefined;
   }): ReplyRelay;
-  onReplyClosed(live: RunningTurn, message: Message, relay: ReplyRelay): void;
+  onReplyClosed(live: RunningTurn, message: Message, relay: ReplyRelay, deferFailureDelivery?: boolean): void;
+  hasPendingWait(live: RunningTurn): boolean;
+  commitImmediateFailureDelivery(message: Message, relay: ReplyRelay, firstAppend: boolean): void;
+  activateFailureClaim(turn: TurnRecord, opts: { timeoutMs: number; onDeactivate?: () => void }): { readonly active: boolean; release(): void };
   onReplyTooDeep(live: RunningTurn, visibility: Message['visibility']): void;
   onChannelUpdated(topicId: string): void;
   onTurnIdle(topicId: string, opts?: { canceledMemberId?: string }): void;
