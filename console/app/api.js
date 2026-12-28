@@ -26,6 +26,8 @@ function hlReactiveObj(target, ver, specs) {
   });
   return target;
 }
+// The active topic counts towards the five. This map is never a resource holder or a subscription.
+const HL_TOPIC_CACHE = new Map();
 let HL_TOPIC_RAW = null;
 const HL = hlReactiveObj({ topics: new Map() }, HL_VER, {
   trash: { init: [] },
@@ -41,6 +43,7 @@ Object.defineProperty(HL, 'topic', {
   get: function () { HL_CHAT.get('topic'); return HL_TOPIC_RAW; },
   set: function (next) {
     if (Object.is(HL_TOPIC_RAW, next)) return;
+    if (HL_TOPIC_RAW?.visit) hlLeaveTopic(HL_TOPIC_RAW);
     HL_TOPIC_RAW = next;
     HL_CHAT.touch('topic');
   },
@@ -306,6 +309,7 @@ function hlTopicMetaChanged(prev, next) {
 function hlRememberTopic(topic) {
   const prev = HL.topics.get(topic.id);
   const oldParent = prev?.parentId;
+  if (topic.deletedAt != null || prev?.archivedAt !== topic.archivedAt) HL_TOPIC_CACHE.delete(topic.id);
   if (topic.deletedAt != null) HL.topics.delete(topic.id);
   else HL.topics.set(topic.id, topic);
   if (hlTopicMetaChanged(prev, topic)) HL_TOPIC_VER.touch(topic.id);
@@ -364,19 +368,23 @@ function hlMsgRemoved(d) {
   if (HL_DELETED.has(d.id)) return;
   HL_DELETED.add(d.id);
   HL_DELETED_VER.touch(d.id);
-  const t = HL.topic;
-  if (t && t.id === d.topicId) {
+  const here = HL.topic?.id === d.topicId;
+  const t = here ? HL.topic : HL_TOPIC_CACHE.get(d.topicId);
+  if (t) {
     hlSyncChanged(t);
-    hlStreamMarkDirty();
-    hlRunTouchAll();
-    HL_RUN_VER.touch('turns');
-    HL_RUN_VER.touch('trace');
     t.messages = hlVisibleMessages(t.messages);
     delete t.live[d.id];
     delete t.queuedRetries?.[d.id];
     Object.values(t.live).forEach(hlMarkDeletedRefs);
     t.unread = hlVisibleUnread(t.unread);
     t.stalled = hlVisibleStalled(t.stalled);
+    if (t.reading?.mid === d.id) t.reading = null;
+  }
+  if (here) {
+    hlStreamMarkDirty();
+    hlRunTouchAll();
+    HL_RUN_VER.touch('turns');
+    HL_RUN_VER.touch('trace');
     let targetCleared = false;
     if (HU.quote === d.id) { HU.quote = ''; targetCleared = true; }
     if (HU.floor && (HU.floor.mid === d.id || HU.floor.thread === d.id)) { HU.floor = null; targetCleared = true; }
@@ -670,6 +678,7 @@ function hlResource(name, spec, owner = '') {
 /* A new connection takes what its address said until the page says otherwise; the open topic is read again once that
    is said, replacing what was last seen with the host's live state. */
 HL_EVENTS.listen('push.connected', function (connected) {
+  HL_TOPIC_CACHE.clear();
   hlSubClient = connected?.id || '';
   hlSubSaid = hlSubOpened;
   hlSubGate = null;
@@ -869,14 +878,14 @@ function hlCapViewsSig(id, caps) {
 HL_TOPIC_ABOUT.hold(function (id) { return HL.topic?.id === id; });
 HL_TOPIC_CAPS.hold(function (id) { return HL.topic?.id === id; });
 HL_TOPIC_ABOUT.on(function (items, change, id) {
-  if (HL.topic?.id === id) render(true);
+  if (HL.topic?.id === id) hlDrawSoon();
 });
 HL_TOPIC_CAPS.on(function (items, change, id, prevItems) {
   if (hlCapViewsSig(id, prevItems || []) !== hlCapViewsSig(id, items || [])) {
     HL_VIEW_CAPS.touch(id);
     if (S.route === 'chat' && HL.topic?.id === id) hlPanelApplyTopic(id);
   }
-  if (HL.topic?.id === id) render(true);
+  if (HL.topic?.id === id) hlDrawSoon();
 });
 function hlAboutRead(id) {
   if (HL.topic?.id !== id) return Promise.resolve();
@@ -920,8 +929,7 @@ function hlParticipantsApply(topic, participants) {
   if (changed) {
     hlRunSyncParticipants(participants);
     HL_RUN_VER.touch('participants');
-    if (first) render(true);
-    else hlDrawSoon();
+    hlDrawSoon();
   }
 }
 /* The host pushes the open topic's whole participant list (in the query's shape) when its sessions change. It is
@@ -939,7 +947,7 @@ function hlChannelPush(name, apply) {
   HL_EVENTS.listen(name, function (change) {
     const t = HL.topic;
     if (!t || !change || change.scope !== t.id || change.op !== 'replace') return;
-    if (apply(t, change.items || [])) { hlStreamMarkDirty(); hlDrawSoon(); }
+    if (apply(t, change.items || [])) { hlSyncChanged(t); hlStreamMarkDirty(); hlDrawSoon(); }
   });
 }
 hlChannelPush('channel.unread', function (t, items) {
@@ -1097,7 +1105,8 @@ function hlTraceFull(topic, turnId) {
     HL_RUN_VER.touch('trace');
     render(true);
   }, function (error) {
-    if (reads.get(turnId) === reading) reads.delete(turnId);
+    if (reads.get(turnId) !== reading) return;
+    reads.delete(turnId);
     if (HL.topic === topic) hlFail(error);
   });
   reads.set(turnId, reading);
@@ -1109,13 +1118,13 @@ function hlRetryPartsRead(topic, message) {
   const read = {};
   reads.set(message, read);
   return hlFetch('GET', '/api/topics/' + topic.id + '/messages/' + encodeURIComponent(message.id)).then(function (full) {
-    if (HL.topic !== topic || HL_DELETED.has(message.id) || !topic.messages.includes(message)) return;
+    if (topic.retryPartsReads !== reads || HL.topic !== topic || HL_DELETED.has(message.id) || !topic.messages.includes(message)) return;
     hlUpdateMessage(topic, full);
     hlStreamMarkDirty();
     hlDrawSoon();
   }, function (error) {
     read.failed = true;
-    if (HL.topic === topic && topic.messages.includes(message)) { hlStreamMarkDirty(); hlFail(error); hlDrawSoon(); }
+    if (HL.topic === topic && topic.retryPartsReads === reads && topic.messages.includes(message)) { hlStreamMarkDirty(); hlFail(error); hlDrawSoon(); }
   });
 }
 /* The workbench and its member rows use the ordinary tab and fold state. A redraw alone never starts another read. */
@@ -1169,6 +1178,7 @@ const hlDraftWrites = new Map();
 const hlDraftWriteSeq = new Map();
 /* A draft save and a send for the same topic use each other's acknowledged revision. */
 function hlDraftWrite(topicId, write) {
+  if (HL.topic?.id !== topicId) HL_TOPIC_CACHE.delete(topicId);
   hlDraftWriteSeq.set(topicId, (hlDraftWriteSeq.get(topicId) || 0) + 1);
   const pending = (hlDraftWrites.get(topicId) || Promise.resolve()).then(write, write);
   hlDraftWrites.set(topicId, pending);
@@ -1234,8 +1244,9 @@ function hlEnsureFloor(t, thread) {
   Promise.all([hlFetch('GET', path + '&limit=1&summary=true'),
     hlFetch('GET', path + '&before=' + Number.MAX_SAFE_INTEGER + '&limit=20&summary=true')]).then(function (pages) {
     const page = pages.flat();
-    if (HL.topic !== t || (t.chatView || 'floors') !== 'floors') return;
+    if (HL.topic !== t || t.floorReads !== reads || (t.chatView || 'floors') !== 'floors') return;
     if (!page.length) return;
+    hlSyncChanged(t);
     const byId = new Map(hlVisibleMessages(page).map(function (m) { return [m.id, m]; }));
     t.messages.forEach(function (m) { byId.set(m.id, m); });
     t.messages = Array.from(byId.values()).sort(function (a, b) { return a.seq - b.seq; });
@@ -1247,8 +1258,9 @@ function hlEnsureFloor(t, thread) {
 }
 function hlEnsureDraftTarget(t, mid, kind) {
   if (!t || !mid || t.draftTargets?.[mid]) return;
+  const draft = t.draft;
   hlFetch('GET', '/api/topics/' + t.id + '/messages/' + encodeURIComponent(mid)).then(function (msg) {
-    if (HL.topic !== t || !msg) return;
+    if (HL.topic !== t || t.draft !== draft || !msg || HL_DELETED.has(mid)) return;
     (t.draftTargets ||= {})[msg.id] = msg;
     if (kind === 'reply' && HU.floor?.mid === mid) {
       const thread = msg.thread && msg.thread !== msg.id ? msg.thread : msg.id;
@@ -1261,42 +1273,173 @@ function hlEnsureDraftTarget(t, mid, kind) {
     hlDrawSoon();
   }, function () {});
 }
-/* Only the view, channel, active turns and draft block the first topic frame. */
-function hlQueueTopicDetails(topic) {
+/* Reusing a channel must not revive the last visit's requests, selection or explicit address. */
+function hlLeaveTopic(t) {
+  t.visit.abort();
+  t.resync?.controller.abort();
+  delete t.resync;
+  clearTimeout(t.participantsTimer);
+  delete t.participantsReading;
+  t.runTurnReads?.clear();
+  t.traceReads?.clear();
+  t.traceFullReads?.clear();
+  delete t.traceTurns;
+  if (t.runTurns) t.runTurns = {};
+  delete t.retryPartsReads;
+  delete t.floorPaging;
+  delete t.earlierPromise;
+  t.earlierLoading = false;
+  delete t.addressMid;
+  delete t.selection;
+  if (hlDraftBusy(t.id) || t.viewSwitch) HL_TOPIC_CACHE.delete(t.id);
+}
+function hlTouchTurnRows(topic, changed) {
+  for (const m of topic.messages) {
+    if (changed.has(m.turnId || m.id)) hlStreamTouch(m.id);
+  }
+}
+function hlQueueTopicDetails(topic, warm) {
+  const signal = topic.visit.signal;
   const read = bindSpan(function () {
-    if (HL.topic !== topic) return;
+    if (signal.aborted || HL.topic !== topic) return;
     hlAboutRead(topic.id);
+    // A range snapshot already includes recent turns and refreshes the participants.
+    if (warm) {
+      void hlResyncTopic();
+      // Empty drafts (including a reply target without text) have no row in the pushed list.
+      if (!hlDraftHasContent(topic.draft)) hlRefreshEmptyDraft(topic, signal);
+      return;
+    }
     if (topic.participants === undefined && !topic.participantsReading) hlParticipantsRead(topic);
-    hlFetch('GET', '/api/topics/' + topic.id + '/turns?summary=true').then(function (recent) {
-      if (HL.topic !== topic || !recent.length) return;
-      const historical = Object.fromEntries(recent.map(function (turn) { return [hlTurnId(turn), turn]; }));
-      // Pushes or a reconnect can already have a newer record for a turn.
-      topic.turns = Object.assign(historical, topic.turns);
-      for (const [mid, live] of Object.entries(topic.live)) {
-        if (topic.turns[hlTurnId(live)]?.endedAt != null) delete topic.live[mid];
+    const turns = topic.turns;
+    hlFetch('GET', '/api/topics/' + topic.id + '/turns?summary=true', undefined, signal).then(function (recent) {
+      if (signal.aborted || HL.topic !== topic || topic.turns !== turns) return;
+      const changed = new Set();
+      for (const turn of recent) {
+        const id = hlTurnId(turn);
+        if (turns[id]) continue;  // A newer push wins.
+        turns[id] = turn;
+        changed.add(id);
+        hlRunTouchMember(turn.memberId);
       }
-      hlRunTouchAll();
+      if (!changed.size) return;
+      hlTouchTurnRows(topic, changed);
+      for (const [mid, live] of Object.entries(topic.live)) {
+        if (turns[hlTurnId(live)]?.endedAt != null) {
+          delete topic.live[mid];
+          hlStreamMarkDirty();  // Removing a live row changes floor order.
+        }
+      }
       HL_RUN_VER.touch('turns');
-      hlStreamMarkDirty();
       if (S.route === 'chat') hlDrawSoon();
     }, function (error) {
-      if (HL.topic === topic && S.route === 'chat') hlFail(error);
+      if (!signal.aborted && HL.topic === topic && S.route === 'chat') hlFail(error);
     });
   });
   if (document.visibilityState !== 'visible') queueMicrotask(read);
   else pdlAfterPaint(read);
 }
+
+async function hlRefreshEmptyDraft(t, signal) {
+  const slot = t.draft, seq = hlDraftWriteSeq.get(t.id);
+  if (slot.edit || hlDraftBusy(t.id)) return;
+  try {
+    const raw = await hlFetch('GET', '/api/topics/' + t.id + '/draft', undefined, signal);
+    if (signal.aborted || HL.topic !== t || t.draft !== slot || slot.edit || hlDraftBusy(t.id) || hlDraftWriteSeq.get(t.id) !== seq) return;
+    if (!raw || raw.revision <= slot.revision) return;
+    hlInstallDraft(t, raw);
+    hlDrawSoon();
+  } catch (error) {
+    if (!signal.aborted && HL.topic === t) hlFail(error);
+  }
+}
+function hlInstallDraft(t, raw) {
+  const { id, messages } = t;
+  const refs = Array.isArray(raw?.refs) ? raw.refs.slice() : [];
+  const replyTo = raw?.replyTo && !HL_DELETED.has(raw.replyTo) ? raw.replyTo : null;
+  const quote = !replyTo && raw?.quote && !HL_DELETED.has(raw.quote) ? raw.quote : null;
+  const draft = t.draft = { revision: raw?.revision ?? 0, text: raw?.text || '', replyTo, quote, refs };
+  t.draftTargets = {};
+  t.topicRefs = new Map();
+  t.text = typeof hlHydrateTopicMarks === 'function' ? hlHydrateTopicMarks(draft.text, t) : draft.text;
+  t.attach = hlRestoreDraftAttachments(id, draft);
+  const target = replyTo && messages.find(function (m) { return m.id === replyTo; });
+  HU.floor = replyTo ? { thread: target?.thread || replyTo, mid: replyTo } : null;
+  HU.quote = quote || '';
+  if (refs.length) HU.composeRefs[id] = refs;
+  else delete HU.composeRefs[id];
+  if (replyTo && !target) hlEnsureDraftTarget(t, replyTo, 'reply');
+  else if (target?.thread && target.thread !== replyTo) hlEnsureFloor(t, target.thread);
+  else if (quote && !messages.some(function (m) { return m.id === quote; })) hlEnsureDraftTarget(t, quote, 'quote');
+}
+function hlActivateTopic(t, draft, localView) {
+  hlPanelRemember();
+  hlDraftFlush();
+  HU.trajFocus = '';
+  HU.trajPick = '';
+  HU.trajPickOf = {};
+  HU.trajTarget = {};
+  HU.trajBack = {};
+  HU.runSessionKey = '';
+  HU.runSessionTopic = '';
+  S.thread = t.id;
+  HL.topic = t;
+  const warm = HL_TOPIC_CACHE.get(t.id) === t;
+  t.visit = new AbortController();
+  t.floorReads = new Set();
+  hlInstallDraft(t, draft);
+  for (const turn of Object.values(t.live)) {
+    if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(t, turn.thread);
+  }
+  if (!warm) hlTopicLocalPrepare(t, localView);
+  if (typeof hlTopicVisitReset === 'function') hlTopicVisitReset();
+  hlRunTouchAll();
+  hlStreamMarkDirty();
+  hlPanelApplyTopic(t.id);
+  HL_TOPIC_CACHE.delete(t.id);
+  HL_TOPIC_CACHE.set(t.id, t);
+  if (HL_TOPIC_CACHE.size > 5) HL_TOPIC_CACHE.delete(HL_TOPIC_CACHE.keys().next().value);
+  hlQueueTopicDetails(t, warm);
+  return t;
+}
+function hlDraftBusy(id) {
+  return hlDraftWrites.has(id) || (typeof hlDraftHasPendingSave === 'function' && hlDraftHasPendingSave(id))
+    || (typeof hlTopicSending === 'function' && hlTopicSending(id));
+}
+function hlCachedTopic(id, mode) {
+  const t = HL_TOPIC_CACHE.get(id);
+  if (!t || t === HL.topic || !hlTopic(id) || t.chatView !== mode || hlDraftBusy(id)) return;
+  const listed = typeof HL_DRAFTS !== 'undefined' && HL_DRAFTS.ready();
+  const entry = listed && HL.drafts.find(function (d) { return d.topicId === id; });
+  // Clearing a draft removes the list entry, including its revision. Get a fresh revision before editing it.
+  if (entry ? entry.pending || entry.revision == null || entry.revision < t.draft.revision
+            : hlDraftHasContent(t.draft) || t.draft.replyTo || t.draft.quote) return;
+  return { topic: t, draft: entry || t.draft };
+}
 function hlOpenTopic(id, signal) {
+  const chatView = hlChatViewMode(id);
+  if (HL_TOPIC_CACHE.has(id) && HL.topic?.id !== id) {
+    // Let a second pick in this task cancel the first before committing either the channel or the draft.
+    return Promise.resolve().then(bindSpan(function () {
+      if (signal?.aborted) return null;
+      const hit = hlCachedTopic(id, chatView);
+      if (hit) return hlActivateTopic(hit.topic, hit.draft);
+      HL_TOPIC_CACHE.delete(id);
+      return hlReadTopic(id, chatView, signal);
+    }));
+  }
+  return hlReadTopic(id, chatView, signal);
+}
+function hlReadTopic(id, chatView, signal) {
+  if (signal && HL_TOPIC_OPEN?.controller.signal === signal && typeof hlTopicLoading === 'function') hlTopicLoading(HL_TOPIC_OPEN);
   hlSubOpening = id;
   const opened = function () { if (hlSubOpening === id) hlSubOpening = ''; };
   signal?.addEventListener('abort', opened);
-  const chatView = hlChatViewMode(id);
   const view = hlTopicLocalRead(id, signal).catch(function () { return { exists: false, canUndo: false }; });
   const record = hlNavEnsure(id, signal);
   const draftDirty = function (seq) {
     return (hlDraftWriteSeq.get(id) || 0) !== seq
-      || hlDraftWrites.has(id)
-      || (typeof hlDraftHasPendingSave === 'function' && hlDraftHasPendingSave(id));
+      || hlDraftWrites.has(id) || (typeof hlDraftHasPendingSave === 'function' && hlDraftHasPendingSave(id));
   };
   const drainDraft = bindSpan(function (next) {
     if (signal?.aborted) return Promise.resolve(null);
@@ -1324,52 +1467,55 @@ function hlOpenTopic(id, signal) {
         if (signal?.aborted || !current) return null;
         if (draftDirty(current.writeSeq)) return drainDraft(readChannel).then(installWhenClean);
         const r = current.res;
-        const live = {}, rawDraft = r[2] || { revision: 0, text: '', replyTo: null, quote: null, refs: [] }, messages = hlVisibleMessages(r[0]);
-        const refs = Array.isArray(rawDraft.refs) ? rawDraft.refs.slice() : [];
-        const draft = { revision: rawDraft.revision ?? 0, text: rawDraft.text || '', replyTo: rawDraft.replyTo || null, quote: rawDraft.quote || null, refs: refs };
-        const topicRefs = new Map();
-        const text = typeof hlHydrateTopicMarks === 'function' ? hlHydrateTopicMarks(draft.text, { topicRefs: topicRefs }) : draft.text;
+        const live = {}, messages = hlVisibleMessages(r[0]);
         const finished = new Set(messages.filter(function (m) { return m.status !== 'processing'; }).map(function (m) { return m.turnId; }).filter(Boolean));
         r[1].live.forEach(function (t) { if (!finished.has(t.turnId) && !HL_DELETED.has(t.messageId)) live[t.messageId] = hlMarkDeletedRefs(t); });
-        hlPanelRemember();
-        hlDraftFlush();
-        const targetReply = draft.replyTo;
-        const targetQuote = !targetReply && draft.quote ? draft.quote : '';
-        let floor = null;
-        if (targetReply) {
-          const msg = messages.find(function (m) { return m.id === targetReply; });
-          const thread = msg && msg.thread && msg.thread !== msg.id ? msg.thread : targetReply;
-          floor = { thread: thread, mid: targetReply };
-        }
-        HU.floor = floor;
-        HU.quote = targetQuote;
-        if (refs.length) HU.composeRefs[id] = refs;
-        else delete HU.composeRefs[id];
-        HU.trajFocus = '';
-        HU.trajPick = '';
-        HU.trajPickOf = {};
-        HU.trajTarget = {};
-        HU.trajBack = {};
-        HU.runSessionKey = '';
-        HU.runSessionTopic = '';
-        S.thread = id;
-        const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), stalled: hlVisibleStalled(r[1].stalled), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
+        const topic = { id, chatView, messages, live, unread: hlVisibleUnread(r[1].unread), stalled: hlVisibleStalled(r[1].stalled),
+          queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
           openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(),
-          foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), floorReads: new Set() };
-        if (floor && !messages.some(function (m) { return m.id === floor.mid; })) hlEnsureDraftTarget(HL.topic, floor.mid, 'reply');
-        else if (floor && !messages.some(function (m) { return m.id === floor.thread; })) hlEnsureFloor(HL.topic, floor.thread);
-        else if (targetQuote && !messages.some(function (m) { return m.id === targetQuote; })) hlEnsureDraftTarget(HL.topic, targetQuote, 'quote');
-        Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(HL.topic, turn.thread); });
-        hlTopicLocalPrepare(HL.topic, localView);
-        if (typeof hlTopicVisitReset === 'function') hlTopicVisitReset();
-        hlRunTouchAll();
-        hlStreamMarkDirty();
-        hlPanelApplyTopic(id);
-        hlQueueTopicDetails(topic);
-        return topic;
+          foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set() };
+        return hlActivateTopic(topic, r[2], localView);
       });
       return installWhenClean(loaded);
-    })).finally(opened);
+    })).finally(function () {
+      if (!signal?.aborted) opened();
+      signal?.removeEventListener('abort', opened);
+    });
+}
+/* A floors snapshot includes the head and only the last 20 messages. Recheck just the older
+   reply windows that this page actually loaded. An absent reply may have been deleted while away. */
+async function hlRecheckFloorPages(t, state, from, signal) {
+  const bounds = hlFloorSeqBounds(t.messages).byFloor;
+  const gaps = new Map(), seen = new Set();
+  for (const m of state.messages) {
+    const key = hlFloorKeyOf(m);
+    seen.add(key);
+    if (m.floorEarlier) gaps.set(key, m.seq);
+  }
+  const windows = new Map();
+  for (const m of t.messages) {
+    const key = hlFloorKeyOf(m);
+    if (bounds.get(key) < from || m.seq > state.through || (seen.has(key) && (m.id === key || !(m.seq < gaps.get(key))))) continue;
+    // If a floor's newest reply disappeared, it may have fallen below the snapshot's cursor.
+    if (!seen.has(key) && m.seq >= from) continue;
+    let rows = windows.get(key);
+    if (!rows) windows.set(key, rows = []);
+    rows.push(m);
+  }
+  for (const [key, rows] of windows) {
+    // Don't bridge an unloaded gap or change the boundary flags of adjacent pages.
+    for (let i = 0; i < rows.length;) {
+      let end = i + 1;
+      while (end < rows.length && end - i < 200 && !(rows[end].floorEarlier > end)) end++;
+      const batch = rows.slice(i, end);
+      i = end;
+      const path = '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(key) +
+        '&from=' + batch[0].seq + '&before=' + (batch.at(-1).seq + 1) + '&limit=' + batch.length + '&summary=true';
+      const page = await hlFetch('GET', path, undefined, signal);
+      if (signal.aborted) return;
+      state.messages.push(...page);
+    }
+  }
 }
 function hlSyncChanged(t) { if (t?.resync) t.resync.changed = true; }
 /* The host returns one snapshot of the loaded range and the turns. Keep the same starting
@@ -1386,8 +1532,11 @@ async function hlResyncTopic() {
   try {
     const state = await hlFetch('GET', '/api/topics/' + t.id + '/state?from=' + from + '&view=' + view + '&summary=true', undefined, signal);
     if (!current()) return;
+    if (view === 'floors' && !read.changed) await hlRecheckFloorPages(t, state, from, signal);
+    if (!current()) return;
     if (read.changed) return hlResyncTopic();
 
+    const previous = new Map(t.messages.map(function (m) { return [m.id, m]; }));
     const newer = t.messages.filter(function (m) { return m.seq > state.through; });
     const live = {};
     state.live.forEach(function (turn) {
@@ -1404,6 +1553,7 @@ async function hlResyncTopic() {
       }
       live[turn.messageId] = hlMarkDeletedRefs(turn);
     });
+    let messages;
     if (view === 'floors') {
       const byFloor = hlFloorSeqBounds(t.messages).byFloor;
       const older = t.messages.filter(function (m) { return (byFloor.get(hlFloorKeyOf(m)) ?? m.seq) < from; });
@@ -1411,20 +1561,47 @@ async function hlResyncTopic() {
       older.forEach(function (m) { byId.set(m.id, m); });
       state.messages.forEach(function (m) { byId.set(m.id, m); });
       newer.forEach(function (m) { byId.set(m.id, m); });
-      t.messages = hlVisibleMessages(Array.from(byId.values())).sort(function (a, b) { return a.seq - b.seq; });
+      messages = hlVisibleMessages(Array.from(byId.values())).sort(function (a, b) { return a.seq - b.seq; });
     } else {
       const older = t.messages.filter(function (m) { return m.seq < from; });
-      t.messages = hlVisibleMessages(older.concat(state.messages, newer));
+      messages = hlVisibleMessages(older.concat(state.messages, newer));
     }
+    // Equal summaries retain both WeakMap keys (the message and each of its Markdown parts).
+    let gapsChanged = false;
+    messages = messages.map(function (m) {
+      const old = previous.get(m.id);
+      // floorEarlier belongs to the page boundary. A different page split is not a new message.
+      if (old && old.floorEarlier !== m.floorEarlier) {
+        gapsChanged = true;
+        if (m.floorEarlier == null) delete old.floorEarlier;
+        else old.floorEarlier = m.floorEarlier;
+      }
+      return hlSameValue(old, m) ? old : m;
+    });
+    const turns = Object.fromEntries(state.turns.map(function (turn) {
+      const id = hlTurnId(turn), old = t.turns[id];
+      return [id, hlSameValue(old, turn) ? old : turn];
+    }));
+    const nextUnread = hlVisibleUnread(state.unread), stalled = hlVisibleStalled(state.stalled);
+    const queued = hlQueuedRetries(state.queuedRetries, live);
+    const same = !gapsChanged && messages.length === t.messages.length && messages.every(function (m, i) { return m === t.messages[i]; });
+    const sameChannel = same && hlSameValue(t.live, live) && hlSameValue(t.unread, nextUnread) &&
+      hlSameValue(t.stalled, stalled) && hlSameValue(t.queuedRetries, queued);
+    const changed = new Set([...Object.keys(t.turns), ...Object.keys(turns)]);
+    for (const id of changed) if (t.turns[id] === turns[id]) changed.delete(id);
+    if (sameChannel && !changed.size && !t.traceReads?.size && !t.runTurnReads?.size) {
+      hlParticipantsRead(t);
+      return;
+    }
+    t.messages = messages;
     t.live = live;
     Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(t, turn.thread); });
-    const nextUnread = hlVisibleUnread(state.unread);
     if (typeof hlKeepReadFloorReplies === 'function') hlKeepReadFloorReplies(t, t.unread, nextUnread);
     t.unread = nextUnread;
-    t.stalled = hlVisibleStalled(state.stalled);
+    t.stalled = stalled;
     if (typeof hlViewportReadSync === 'function') hlViewportReadSync();
-    t.queuedRetries = hlQueuedRetries(state.queuedRetries, live);
-    t.turns = Object.fromEntries(state.turns.map(function (turn) { return [hlTurnId(turn), turn]; }));
+    t.queuedRetries = queued;
+    t.turns = turns;
     for (const records of [t.runTurns, t.traceTurns]) {
       for (const [id, turn] of Object.entries(records || {})) {
         if (turn.endedAt == null && hlTurnId(live[turn.replyId]) !== id) delete records[id];
@@ -1439,8 +1616,11 @@ async function hlResyncTopic() {
     hlRunTouchAll();
     HL_RUN_VER.touch('turns');
     HL_RUN_VER.touch('trace');
-    HL_CHAT.touch('unread');
-    hlStreamMarkDirty();
+    if (sameChannel) hlTouchTurnRows(t, changed);
+    else {
+      HL_CHAT.touch('unread');
+      hlStreamMarkDirty();
+    }
     hlParticipantsRead(t);
     hlDrawSoon();
   } catch (error) {
@@ -1461,7 +1641,10 @@ let HL_TOPIC_OPEN = null;
 function hlCancelTopicOpen() {
   const pending = HL_TOPIC_OPEN;
   HL_TOPIC_OPEN = null;
-  if (pending) pending.controller.abort();
+  if (pending) {
+    pending.controller.abort();
+    pending.finish?.(false);
+  }
 }
 NAV_RESET.push(function (o) { if (!o.popupsOnly) hlCancelTopicOpen(); });
 /* Load the older pages leading back to a selected message. */
@@ -1480,6 +1663,7 @@ async function hlReadMessageRange(id, from, before, signal, view) {
   return history;
 }
 function hlMergeMessageRange(t, history, from) {
+  hlSyncChanged(t);
   const byId = new Map(hlVisibleMessages(history).map(function (m) { return [m.id, m]; }));
   t.messages.forEach(function (m) { byId.set(m.id, m); });   /* A push or an earlier-page read may already have newer data. */
   t.messages = Array.from(byId.values()).sort(function (a, b) { return a.seq - b.seq; });
@@ -1503,6 +1687,7 @@ function hlSelectTopic(id, show) {
   const load = () => hlOpenTopic(id, job.controller.signal).then(bindSpan(function (topic) {
     if (HL_TOPIC_OPEN !== job) return null;
     HL_TOPIC_OPEN = null;
+    job.finish?.(true);
     job.show(topic, true);
     return topic;
   }), function (e) {
@@ -1640,6 +1825,7 @@ function hlPushHandlers(es) {
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
   const on = function (name, fn) { es.listen(name, function (data) { if (fn(data) !== false) hlDrawSoon(); }); };
   es.addEventListener('error', function () {
+    HL_TOPIC_CACHE.clear();
     // EventSource hides HTTP status. Check the session even if this page is otherwise idle.
     if (es.active() && navigator.onLine) hlFetch('GET', '/api/console/about').catch(function () {});
   });
@@ -1704,6 +1890,8 @@ function hlPushHandlers(es) {
     if (change.op !== 'remove') return false;
     const gone = new Set(change.ids);
     for (const id of gone) {
+      HL_TOPIC_CACHE.delete(id);
+      if (HL_TOPIC_OPEN?.id === id) hlCancelTopicOpen();
       HL.topics.delete(id);
       HL_TOPIC_VER.touch(id);
       HL_TOPIC_VER.touchStruct();

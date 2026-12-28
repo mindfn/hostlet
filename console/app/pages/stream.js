@@ -565,7 +565,7 @@ A.hlFloorEarlier = async function (d) {
   try {
     const page = await hlFetch('GET', '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(d.anchor) +
       '&before=' + d.before + '&limit=20&summary=true');
-    if (HL.topic !== t || (t.chatView || 'floors') !== 'floors') return;
+    if (HL.topic !== t || t.floorPaging !== pending || (t.chatView || 'floors') !== 'floors') return;
     hlMergeMessageRange(t, page, t.before ?? 1);
     hlSetFloorOpen(t, d.mid, true);
     render(true);

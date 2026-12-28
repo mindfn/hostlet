@@ -20,6 +20,8 @@
 .nav-pin:hover,
 .stream-message-actions .btn:not(.danger):hover,
 .msg-meta button:hover, .meta-btn:hover { background: none; color: var(--accent-fg); }
+/* Keep one line for the turn summary while it is loading. */
+.peer-bubble > .vw-label.below:last-child { min-block-size: 1lh; }
 .peer-bubble .meta-btn[data-act="hlRunTurnOpen"] { text-decoration: underline dotted; text-underline-offset: 0.2em; vertical-align: baseline; }
 .menu button.danger:hover { color: var(--danger); }
 

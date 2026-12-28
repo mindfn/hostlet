@@ -6882,6 +6882,162 @@ function messageNavigation(folding?: { at: number; tail: number }) {
   return nav;
 }
 
+function cachedTopicNavigation() {
+  const nav = messageNavigation();
+  nav.run(`
+    const pages = [], kinds = [];
+    fixtureTopics(['a','b','c','d','e','f'].map(id => ({ id, title: id, archivedAt: null })));
+    S.route = 'chat';
+    hlPanelRemember = hlPanelApplyTopic = hlDraftFlush = hlDrawSoon = hlParticipantsRead = () => {};
+    hlQueueTopicDetails = (t, warm) => kinds.push([t.id, warm]);
+    hlFetch = async (_, path) => {
+      if (path.endsWith('/view')) return { exists: false };
+      if (path.endsWith('/state')) return { live: [], unread: [] };
+      if (path.endsWith('/draft')) return { revision: 2, text: '' };
+      if (path.includes('/messages?view=')) {
+        pages.push(path.split('/')[3]);
+        return [historyMessage(1, { parts: [{ type: 'text', text: 'body' }] })];
+      }
+      throw Error(path);
+    };
+    const pick = id => hlSelectTopic(id, () => {});
+  `);
+  return nav;
+}
+
+test('returning to a topic reuses the last five channels without subscribing to them or reviving old visits', async () => {
+  const { run } = cachedTopicNavigation();
+  await run("pick('a')");
+  run(`
+    const a = HL.topic, visit = a.visit, row = a.messages[0];
+    a.openFloors.add('msg_1');
+    a.reading = { mid: 'msg_1', off: -20 };
+    a.selection = { ids: new Set(['msg_1']) };
+    a.addressMid = 'msg_1';
+  `);
+  for (const id of ['b', 'c', 'd', 'e', 'a', 'f']) await run(`pick('${id}')`);
+  assert.equal(run("[...HL_TOPIC_CACHE.keys()].join('')"), 'cdeaf');
+  assert.equal(run("pages.join('')"), 'abcdef');
+  assert.equal(run("hlSubscriptionWanted().topics.includes('a')"), false);
+  await run("Promise.all([pick('c'),pick('a')])");
+  assert.equal(run('HL.topic === a && a.messages[0] === row && a.openFloors.has(row.id)'), true);
+  assert.equal(run('visit.signal.aborted && !a.visit.signal.aborted && !a.addressMid && !a.selection'), true);
+  assert.equal(run('a.reading.off'), -20);
+  assert.equal(run("kinds.slice(-2).map(x=>x[0]).join('')"), 'fa');
+  await run("pick('b')");
+  assert.equal(run("pages.join('')"), 'abcdefb');
+  run("hlRememberTopic({ id: 'a', deletedAt: 10 })");
+  assert.equal(run("HL_TOPIC_CACHE.has('a')"), false);
+  await run('A.hlChatViewToggle()');
+  assert.equal(run("HL_TOPIC_CACHE.has('b')"), false);
+  listenForTurnEvents(run);
+  run("emit('push.connected', {})");
+  assert.equal(run('HL_TOPIC_CACHE.size'), 0);
+});
+
+test('a warm visit rehydrates the current draft and never applies a stale empty-draft read over local input', async () => {
+  const { run } = cachedTopicNavigation();
+  await run("pick('a')");
+  run("const first = HL.topic; first.text = 'sent elsewhere'; first.draft.text = first.text");
+  await run("pick('b')");
+  run(`
+    HL_DRAFTS.ready = () => true;
+    HL.drafts = [{ topicId: 'a', revision: 5, text: 'updated elsewhere', replyTo: 'msg_1', refs: [] }];
+  `);
+  await run("pick('a')");
+  assert.equal(run('HL.topic === first && HL.topic.draft.revision === 5'), true);
+  assert.equal(run('HL.topic.text'), 'updated elsewhere');
+  assert.equal(run('HU.floor.mid'), 'msg_1');
+  await run("pick('b')");
+  run('HL.drafts = []');
+  await run("pick('a')");
+  assert.equal(run('HL.topic.text'), '');
+  assert.equal(run('HU.floor'), null);
+  run(`
+    const read = Promise.withResolvers();
+    hlFetch = () => read.promise;
+    const refresh = hlRefreshEmptyDraft(HL.topic, HL.topic.visit.signal);
+    HL.topic.text = 'still typing';
+    HL.topic.draft.edit = 1;
+    read.resolve({ revision: 8, text: 'late' });
+  `);
+  await run('refresh');
+  assert.equal(run('HL.topic.text'), 'still typing');
+});
+
+test('warm range sync preserves equal rows and Markdown parts, drops missing replies and ignores a prior visit', async () => {
+  const { run } = cachedTopicNavigation();
+  await run("pick('a')");
+  run(`
+    const t = HL.topic, head = t.messages[0], part = head.parts[0];
+    const reply = (seq, extra) => historyMessage(seq, { thread: 'msg_1', replyTo: 'msg_1', ...extra });
+    const saved = reply(2), edited = reply(5), snapshot = t.messages = [head, saved, reply(3), reply(4), edited];
+    t.before = 5;
+    t.openFloors.add(head.id);
+    const channelFetch = hlFetch, last = Promise.withResolvers();
+    hlFetch = () => last.promise;
+    const oldRead = hlResyncTopic();
+    hlFetch = channelFetch;
+  `);
+  await run("pick('b')");
+  await run("pick('a')");
+  run(`
+    const windowReads = [];
+    const state = { through: 6, live: [], unread: [], turns: [], messages: [
+      JSON.parse(JSON.stringify(head)), reply(4, { floorEarlier: 2 }), reply(5, {content: 'edited'}), reply(6)
+    ] };
+    hlFetch = async (_, path) => {
+      if (path.includes('/state?')) return state;
+      windowReads.push(path);
+      return [reply(2, { floorEarlier: 1 })];
+    };
+  `);
+  await run('hlResyncTopic()');
+  await run('last.resolve({ ...state, messages: [] }); oldRead');
+  assert.equal(run("HL.topic === t && t.openFloors.has(head.id)"), true);
+  assert.equal(run("t.messages.map(m=>m.seq).join(',')"), '1,2,4,5,6');
+  assert.equal(run("t.messages[0] === head && head.parts[0] === part && t.messages[1] === saved"), true);
+  assert.equal(run("t.messages[3] !== edited && t.messages[3].content"), 'edited');
+  assert.match(run('windowReads[0]'), /thread=msg_1&from=2&before=4&limit=2/);
+});
+
+test('cold turn details touch only matching rows and coalesce with the first participants update', async () => {
+  const { run } = messageNavigation();
+  run(`
+    S.route = 'chat';
+    const t = HL.topic;
+    t.visit = new AbortController();
+    t.messages = [historyMessage(1, { turnId: 'first' }), historyMessage(2, { turnId: 'second' })];
+    t.turns.second = { id: 'second', endedAt: 3 };
+    const touched = [];
+    let dirty = 0, sync = 0;
+    hlStreamMarkDirty = () => dirty++;
+    hlStreamTouch = mid => touched.push(mid);
+    hlParticipantsRead = topic => hlParticipantsApply(topic, []);
+    render = () => sync++;
+    pdlAfterPaint = f => f();
+    hlFetch = async () => [{id:'first', replyId:'msg_1'}, {id:'second', endedAt:2, replyId:'msg_2'},
+      {id:'beforeRetry', replyId:'msg_2'}, {id:'offPage', replyId:'msg_3'}];
+    hlQueueTopicDetails(t, false);
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(run("touched.join(',')"), 'msg_1');
+  assert.equal(run('t.turns.second.endedAt'), 3);
+  assert.equal(run('dirty + sync'), 0);
+});
+
+test('an early reading key is present in the first bounded batch of a progressive list', () => {
+  const { run } = consoleNav();
+  run(`
+    const keys = Array.from({ length: 80 }, (_, i) => 'msg_' + i);
+    const items = pdlKeyedList(keys, id => id, { initialKey: 'msg_18' });
+    const result = pdlUnits({ id: 'early', items, progressive: true, keyOf: id => id, draw: id => id });
+  `);
+  assert.equal(run("result.units.units.has('msg_18')"), true);
+  assert.equal(run('result.units.units.size'), 12);
+  assert.equal(run("UNITS_HELD_MAP.get('early').keys.size"), 68);
+});
+
 for (const loaded of [true, false]) {
   test('a delivery avatar reveals a folded reply ' + (loaded ? 'already in memory' : 'outside the loaded floor page'), async () => {
     const { run, state } = messageNavigation({ at: 3, tail: 2 });
@@ -15717,7 +15873,7 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
     json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
     folded,
   );
-  // Expanding the floor in-memory reveals its replies for this visit, and switching away & back re-folds it.
+  // Manual expansion survives a return while the channel is still cached.
   run("A.hlFloorToggle({ mid: 'msg_1' })");
   assert.deepEqual(
     json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
@@ -15732,8 +15888,8 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   await settlePanel();
   assert.deepEqual(
     json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
-    folded,
-    'returning to the topic resets manual floor expansion and re-folds by config',
+    [['msg_2', false], ['msg_1', false], ['msg_3', true], ['msg_4', true], ['msg_5', true]],
+    'a warm return preserves the open floor',
   );
 
   // Toggling switches to strict chronological timeline via the same endpoint with view=timeline.
