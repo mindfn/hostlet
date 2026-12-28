@@ -30,6 +30,7 @@
     "files": [
       "main.mjs",
       "listening.mjs",
+      "paste-image.mjs",
       "preload.cjs",
       "browser/**"
     ],

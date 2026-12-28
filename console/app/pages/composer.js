@@ -415,9 +415,37 @@ function hlAddDraftAttachment(topicOrId, input, attachment) {
     }
   }).catch(hlFail);
 }
+/* FileList and DataTransferItem can refer to different representations of the same pasted image.
+   Resolve one readable payload before posting anything. An upload failure must not retry the upload. */
+async function hlReadDraftFile(source) {
+  const name = source.file?.name || 'pasted';
+  let failure;
+  for (const file of [source.file, ...(source.paste?.images || [])]) {
+    if (!file) continue;
+    try {
+      const bytes = await file.arrayBuffer();
+      if (source.paste && !bytes.byteLength) continue;
+      let filename = file.name || name;
+      if (source.paste && !filename.includes('.')) {
+        if (file.type === 'image/png') filename += '.png';
+        if (file.type === 'image/jpeg') filename += '.jpg';
+      }
+      return { name: filename, bytes };
+    } catch (error) { failure ??= error; }
+  }
+  if (source.paste?.time != null) {
+    try {
+      const image = await PLATFORM.pasteImage(source.paste.time);
+      if (image?.bytes.byteLength) return { name: image.type === 'image/jpeg' ? 'pasted.jpg' : 'pasted.png', bytes: image.bytes };
+    } catch (error) { failure ??= error; }
+  }
+  hlReport('file', 'read ' + name + ' → ' + (failure?.name || '') + ' ' + (failure?.message || failure || 'no image data'));
+  throw new Error(tc('hl.common.fileUnreadable', name));
+}
 async function hlStoreDraftFile(topicId, source) {
   const path = '/api/topics/' + topicId + '/attachments';
   const original = source.url || source.path;
+  const knownTopic = source.paste && hlTopic(topicId);
   if (original) {
     try {
       return await hlFetch('POST', path + '/reference', { source: original });
@@ -425,29 +453,32 @@ async function hlStoreDraftFile(topicId, source) {
       if (!source.file || ![403, 404].includes(error.status)) throw error;
     }
   }
-  const file = source.file, name = file.name || 'pasted';
-  /* A pasted file can stand for one the browser may not read (an image copied in WeChat lives in that app's own
-     folder): read it first, so that says what happened instead of a failed upload. */
-  let bytes;
-  try { bytes = await file.arrayBuffer(); }
-  catch (error) {
-    hlReport('file', 'read ' + name + ' → ' + ((error && error.name) || '') + ' ' + ((error && error.message) || error));
-    throw new Error(tc('hl.common.fileUnreadable', name));
+  const { name, bytes } = source.bytes ? source : await hlReadDraftFile(source);
+  if (knownTopic) {
+    const target = hlTopic(topicId);
+    if (!target || target.deletedAt != null || target.archivedAt != null) return;
   }
   return hlRequest('POST', path + '?name=' + encodeURIComponent(name),
     { headers: { 'content-type': 'application/octet-stream' }, body: bytes });
 }
-function hlAddComposerFiles(input, sources) {
+async function hlAddComposerFiles(input, sources) {
   if (!sources.length || hlComposerSending(HL.topic)) return;
   const put = function (t) {
     const topicId = t.id;
     return Promise.all(sources.map(function (source) {
       return hlStoreDraftFile(topicId, source).then(function (attachment) {
-        return hlAddDraftAttachment(topicId, input, attachment);
+        if (attachment) return hlAddDraftAttachment(topicId, input, attachment);
       });
     })).catch(hlFail);
   };
   if (HL.topic) return put(HL.topic);
+  // Do not create a topic for an unreadable paste, or redirect a late paste into a different draft.
+  if (sources.length === 1 && sources[0].paste && !sources[0].path) {
+    const parent = HU.newParent, from = HU.newFrom;
+    try { sources = [await hlReadDraftFile(sources[0])]; }
+    catch (error) { hlFail(error); return; }
+    if (HL.topic || HU.newSending || S.route !== 'chat' || HU.newParent !== parent || HU.newFrom !== from) return;
+  }
   const text = document.getElementById(input)?.value ?? HU.newText;
   return hlStartComposerTopic(text, put);
 }
@@ -463,7 +494,7 @@ A.hlAttach = async function (d) {
 /* Browser File objects normally expose bytes. A native file path is used only when the actual transfer carries one. */
 function hlTransferredFileSources(transfer, trusted) {
   const local = trusted && webLocalConsole();
-  return Array.from(transfer.files, function (file) {
+  return Array.from(transfer.files || [], function (file) {
     return { file: file, ...(local && typeof file.path === 'string' && file.path ? { path: file.path } : {}) };
   });
 }
@@ -646,13 +677,42 @@ document.addEventListener('scroll', function (e) {
   const el = e.target; if (!hlIsComposer(el.id)) return;
   const mirror = draftMirror(el); if (mirror) draftMirrorScroll(el, mirror);
 }, true);
+/* Read the items during dispatch. After the first await the paste data store is protected. */
 function hlComposerPaste(e) {
   const el = e.target, clip = e.clipboardData;
   if (!hlIsComposer(el.id) || !clip) return;
-  if (hlComposerSending(hlComposerDraft(el.id))) { e.preventDefault(); return; }
-  if (clip.files.length) { e.preventDefault(); hlAddComposerFiles(el.id, hlTransferredFileSources(clip, e.isTrusted)); return; }
-  const text = clip.getData('text/plain');
-  if (text) hlReplaceDraftSelection(e, text, hlDraftMarkSelection(el), text.includes(HL_MENTION_MARK));
+  const draft = hlComposerDraft(el.id);
+  if (el.disabled || hlComposerSending(draft) || hlTopic(draft?.id)?.archivedAt != null) { e.preventDefault(); return; }
+  const sources = hlTransferredFileSources(clip, e.isTrusted);
+  const images = new Set();
+  let hint = Array.from(clip.types || []).some(function (type) { return type.startsWith('image/'); });
+  if (sources.length <= 1) {
+    for (const item of clip.items || []) {
+      if (item.kind !== 'file' || (item.type && !item.type.startsWith('image/'))) continue;
+      if (item.type) hint = true;
+      try {
+        const file = item.getAsFile();
+        if (file && (!file.type || file.type.startsWith('image/'))) images.add(file);
+      } catch { /* A protected item may still have a readable FileList entry. */ }
+    }
+    if (!sources.length) for (const file of images) sources.push({ file });
+  }
+  const text = !sources.length && clip.getData('text/plain');
+  if (!sources.length && (text || !hint)) {
+    if (text) hlReplaceDraftSelection(e, text, hlDraftMarkSelection(el), text.includes(HL_MENTION_MARK));
+    return;
+  }
+  e.preventDefault();
+  if (!sources.length) sources.push({});
+  if (sources.length === 1) {
+    const source = sources[0], type = source.file?.type;
+    // A file URL from a messenger can have neither an extension nor a MIME type.
+    if (!type || type.startsWith('image/') || hint) {
+      images.delete(source.file);
+      source.paste = { images: [...images], time: e.isTrusted ? e.timeStamp : null };
+    }
+  }
+  return hlAddComposerFiles(el.id, sources);
 }
 document.addEventListener('paste', hlComposerPaste);
 onStart('boot', function () {

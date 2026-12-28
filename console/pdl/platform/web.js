@@ -95,7 +95,32 @@ function webSelectFiles({ accept, multiple = false, signal } = {}) {
     }
   });
 }
+/* Use the system bitmap only for the paste that just failed to provide a readable file.
+   Do not read on copy, on an ordinary paste, or after the user has moved to another operation. */
+let webPaste = null;
+function webEndPaste() { webPaste = null; }
+window.addEventListener('paste', function (e) {
+  webPaste = e.isTrusted ? { time: e.timeStamp, used: false } : null;
+}, true);
+for (const type of ['copy', 'cut', 'blur']) window.addEventListener(type, webEndPaste);
+navigator.clipboard?.addEventListener?.('clipboardchange', webEndPaste);
+async function webPasteImage(time) {
+  const desktop = webDesktop();
+  if (desktop?.pasteImage) return desktop.pasteImage(time);
+  const paste = webPaste;
+  if (!paste || paste.used || time !== paste.time || performance.now() - time > 1000 || !document.hasFocus()) return;
+  paste.used = true;
+  if (!navigator.clipboard?.read) return;
+  const items = await navigator.clipboard.read();
+  for (const type of ['image/png', 'image/jpeg']) {
+    const item = items.find(function (it) { return it.types.includes(type); });
+    if (!item) continue;
+    const bytes = await (await item.getType(type)).arrayBuffer();
+    if (paste === webPaste && document.hasFocus() && bytes.byteLength) return { type, bytes };
+  }
+}
 platformProvide({
+  pasteImage: webPasteImage,
   richRender: function (kind, src, inline) { return import('/pdl/platform/rich-markdown.mjs').then(({ renderRichMarkdown }) => renderRichMarkdown(kind, src, inline)); },
   assets: { get: webAssetGet, put: webAssetPut, remove: webAssetRemove },
   clipboard: function (text) { try { navigator.clipboard.writeText(text); } catch (e) { /* 剪贴板不可用时忽略 */ } },

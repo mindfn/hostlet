@@ -1,7 +1,7 @@
 // The Hostlet desktop shell. It starts the host on a local socket (no TCP port: no browser can reach it), shows the
 // console from hostlet://app through that socket, and opens external links in its own browser window when the owner
 // chose the built-in browser. Only Electron's standard APIs; nothing of the host is imported here.
-import { app, BaseWindow, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray, WebContentsView } from 'electron';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { tcpListeners } from './listening.mjs';
+import { readPasteImage } from './paste-image.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ORIGIN = 'hostlet://app';
@@ -242,6 +243,13 @@ const isWeb = (address) => { try { return /^https?:$/.test(new URL(address).prot
 
 /** Pages of the host stay in its windows; anything else leaves through the system browser. */
 function guard(contents) {
+  // Registered only on console windows. A preview, a subframe or a background window cannot read a paste.
+  contents.ipc.handle('desktop:paste-image', async ({ senderFrame }) => {
+    if (!senderFrame || senderFrame !== contents.mainFrame || !isHostPage(senderFrame.url)
+        || new URL(senderFrame.url).pathname !== '/' || !contents.isFocused()) return null;
+    try { return await readPasteImage(clipboard); }
+    catch { return null; }
+  });
   contents.on('will-navigate', (event, address) => {
     if (isHostPage(address)) return;
     event.preventDefault();
