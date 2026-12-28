@@ -1309,7 +1309,7 @@ test('a held cross-topic handoff follows its existing wait and records the real 
   await set({ where: source.id, waiting: { on: '@pat', why } });
   await until(() => kept(t, work.id)[0]?.waiting?.until === resetAt, 'the provider reset to be saved on the declared wait');
   const refused = await tool(t, work.id, bob.id, 'hostlet', 'post_to_topic', {
-    topicId: review.id, content: '@pat Please review 11c272f for #plans/' + plan.id, messageIds: [source.id],
+    topicId: review.id, targets: ['@pat'], content: '@pat Please review 11c272f for #plans/' + plan.id, messageIds: [source.id],
   });
   assert.match(refused, /接力深度/);
   const facts = () => t.a2a.blockedHandoffs(work.id, bob.id);

@@ -61,7 +61,7 @@ async function run() {
     case 'independent-receipt': {
       const [topicId, replyTo] = destination!.split(':');
       agentMessage(['正在', '投递。'], 'commentary');
-      await post('post_to_topic', { topicId, ...(replyTo ? { replyTo } : {}), content: '@me 夹具跨题交付', summary: '夹具跨题回执' });
+      await post('post_to_topic', { topicId, ...(replyTo ? { replyTo } : { targets: ['@me'] }), content: '@me 夹具跨题交付', summary: '夹具跨题回执' });
       messageSnapshot('NO_REPLY', 'final_answer');
       return;
     }

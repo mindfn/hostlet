@@ -395,9 +395,10 @@ test('post_to_topic: a new floor names its recipients, a reply goes back to who 
   const emptyTargets = await call({ content: 'please take this', targets: [] });
   assert.equal(emptyTargets.isError, true, 'explicit empty targets must not bypass new-floor requirement');
   assert.match(emptyTargets.text, /跟机主最近交谈的成员（recent）/);
+  const leadingAtOnly = await call({ content: '@bob please take this' });
+  assert.equal(leadingAtOnly.isError, true, 'leading @ alone must not replace explicit targets on a new floor');
+  assert.match(leadingAtOnly.text, /显式指定收件人/);
   assert.deepEqual(t.messages.page(there.id), []);
-  assert.equal((await call({ content: '@bob please take this' })).isError, false, 'a leading @ names the recipient too');
-  assert.deepEqual(t.messages.page(there.id).at(-1)!.to, [bob.id]);
 
   const asked = t.a2a.send({ topicId: there.id, from: { kind: 'member', id: bob.id }, content: 'what do you think?', targets: [] }).message;
   const back = await call({ content: 'here is what I think', replyTo: asked.id });
@@ -408,6 +409,62 @@ test('post_to_topic: a new floor names its recipients, a reply goes back to who 
   const explicit = await call({ content: 'for you', targets: ['@bob'] });
   assert.equal(explicit.isError, false, explicit.text);
   assert.deepEqual(t.messages.page(there.id).at(-1)!.to, [bob.id]);
+});
+
+test('cross-topic replyTo never falls back to handoffRecipient (fix external group) when original sender is unavailable', async (suite) => {
+  const { t, ann, topic: groupTopic, friend, got } = await room();
+  suite.after(() => t.close());
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const side = t.topics.create({ title: 'Side work' });
+  const call = async (args: Record<string, unknown>) => {
+    const srv = (await runSessionMcp(t.host.runtime, { topicId: side.id, member: ann })).find((s) => s.name === 'hostlet')!;
+    const res = await fetch(srv.url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...srv.headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'post_to_topic', arguments: { topicId: groupTopic.id, ...args } } }),
+    });
+    const { result } = await res.json() as { result: { isError?: boolean; content: { text: string }[] } };
+    return { isError: !!result.isError, text: result.content.map((i) => i.text).join('\n') };
+  };
+
+  // Public floor in a fix(friend) group topic opened by Bob, plus a system message with unique answerTo=bob,
+  // a system message with no answerTo, and a message sent by Ann herself.
+  const bobAsk = t.messages.publish({ topicId: groupTopic.id, from: { kind: 'member', id: bob.id }, content: 'please check' });
+  const withAnswerTo = t.messages.publish({
+    topicId: groupTopic.id, from: { kind: 'system', id: 'plans' }, content: 'card for bob',
+    parts: [{ type: 'text', text: '', answerTo: bob.id }],
+  });
+  const ambiguousAnswerTo = t.messages.publish({
+    topicId: groupTopic.id, from: { kind: 'system', id: 'plans' }, content: 'ambiguous',
+    parts: [{ type: 'text', text: '', answerTo: bob.id }, { type: 'text', text: '', answerTo: 'owner' }],
+  });
+  const sysNoTarget = t.messages.publish({ topicId: groupTopic.id, from: { kind: 'system', id: 'a2a' }, content: 'notice' });
+  const selfMsg = t.messages.publish({ topicId: groupTopic.id, from: { kind: 'member', id: ann.id }, content: 'my own note' });
+
+  // While Bob is enabled, omitting targets on answerTo=bob routes back to Bob (never friend).
+  const okAnswerTo = await call({ replyTo: withAnswerTo.id, content: 'reply via answerTo' });
+  assert.equal(okAnswerTo.isError, false, okAnswerTo.text);
+  assert.deepEqual(t.messages.forMember('owner').page(groupTopic.id).at(-1)!.to, [bob.id]);
+  assert.deepEqual(got, [], 'friend never received reply to answerTo=bob');
+
+  // Now disable Bob: replying to bobAsk or withAnswerTo without targets MUST reject before publishing (NEVER fall back to friend!).
+  t.members.save({ ...bob, enabled: false });
+  const beforeCount = t.messages.forMember('owner').page(groupTopic.id).length;
+  for (const replyTo of [bobAsk.id, withAnswerTo.id, ambiguousAnswerTo.id, sysNoTarget.id, selfMsg.id]) {
+    const res = await call({ replyTo, content: 'internal reply must not leak to group' });
+    assert.equal(res.isError, true, `replyTo=${replyTo} must fail instead of falling back to fix(friend)`);
+    assert.match(res.text, /不会回退到主题默认投递对象/);
+  }
+  assert.equal(t.messages.forMember('owner').page(groupTopic.id).length, beforeCount, 'no message written on rejected replies');
+  assert.deepEqual(got, [], 'external group received zero leaked replies');
+
+  // Human forward (no replyTo) into fix(friend) still uses handoffRecipient -> friend as intended.
+  const forwardSrc = t.messages.publish({ topicId: side.id, from: owner, content: 'share this with friend' });
+  const forwarded = await fetch(`${t.host.url}/api/topics/${groupTopic.id}/relay`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
+    body: JSON.stringify({ fromTopic: side.id, content: 'fyi', messageIds: [forwardSrc.id] }),
+  });
+  assert.equal(forwarded.status, 200, await forwarded.clone().text());
+  assert.deepEqual(t.messages.forMember('owner').page(groupTopic.id).at(-1)!.to, [friend.id]);
 });
 
 test('topic_about says how a topic routes when it is not the default', async (suite) => {
