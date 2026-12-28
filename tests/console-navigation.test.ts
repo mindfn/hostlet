@@ -17548,7 +17548,7 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
   assert.equal(nav.run('VM.hlTopicSet().capResetDisabled'), true);
 });
 
-test('multi-select member picker renders removable chips and an add trigger without losing empty hint', async () => {
+test('multi-select member picker shows the unrestricted scope as a fixed chip until specific members replace it', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
   await nav.run(`(async () => {
@@ -17565,13 +17565,14 @@ test('multi-select member picker renders removable chips and an add trigger with
   })()`);
   const emptyHtml = nav.run('pvControl(__memberCtl, {}, VM.hlTopicSet())') as string;
   assert.match(emptyHtml, /class="chips tag-ed"/);
-  assert.match(emptyHtml, /class="faint chip-empty">不限制（所有成员）<\/span>/);
+  assert.match(emptyHtml, /<span class="chip">不限制（所有成员）<\/span>/);
   assert.match(emptyHtml, /id="hl-ts-members"[^>]*data-for="hl-ts-members"[^>]*aria-haspopup="menu"/);
-  assert.doesNotMatch(emptyHtml, /class="chip"/);
+  assert.equal((emptyHtml.match(/class="chip"/g) ?? []).length, 1);
+  assert.doesNotMatch(emptyHtml, /chip-x/, 'the unrestricted chip cannot be removed');
 
   nav.run("A.hlTsMember({ id: 'mem_a' });");
   const onePickedHtml = nav.run('pvControl(__memberCtl, {}, VM.hlTopicSet())') as string;
-  assert.doesNotMatch(onePickedHtml, /chip-empty/);
+  assert.doesNotMatch(onePickedHtml, /不限制（所有成员）/);
   assert.equal((onePickedHtml.match(/class="chip"/g) ?? []).length, 1);
   assert.match(onePickedHtml, /Alpha[\s\S]*class="chip-x" data-act="selToggle"/);
   assert.match(onePickedHtml, /data-act="selOpen"/);
@@ -17591,7 +17592,7 @@ test('multi-select member picker renders removable chips and an add trigger with
   nav.run("A.selToggle({ for: 'hl-ts-members', v: 'mem_b' });");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(HU.topicSet.members)')), []);
   const restoredHtml = nav.run('pvControl(__memberCtl, {}, VM.hlTopicSet())') as string;
-  assert.match(restoredHtml, /class="faint chip-empty">不限制（所有成员）<\/span>/);
+  assert.match(restoredHtml, /<span class="chip">不限制（所有成员）<\/span>/);
 });
 
 test('message actions render in a sticky rail with context-host metadata and danger delete styling', () => {
