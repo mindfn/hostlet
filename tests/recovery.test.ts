@@ -1105,3 +1105,111 @@ test('an old failure card cannot reassign a plan whose assignment a newer attemp
   assert.ok(waitingFor(t, home.id, ann.id).includes(assignment!), 'the new reply still has the assignment');
   finish(calls[1]!, 'completed');
 });
+
+test('changing recovery outage settings applies live without reloading the plugin, dropping services/routes, or losing failure cache', async (ctx) => {
+  const calls: Call[] = [];
+  const port = await listen(ctx, createServer((_req, res) => res.writeHead(204).end()));
+  const t = await testHost(undefined, [controlled(calls)]);
+  ctx.after(() => t.close());
+  const save = (updates: Record<string, string>) => api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates });
+  await save({ autoRetry: 'false', endpoints: '[]' });
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const topicA = t.topics.create({ title: 'Cache A' });
+  const topicB = t.topics.create({ title: 'Cache B' });
+  const failed = await reply(t, calls, topicA.id, ann, 'failed');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const beforeComplete = calls.length;
+  t.a2a.send({ topicId: topicB.id, from: owner, content: 'healthy follow-up', targets: [ann.id] });
+  await until(() => calls.length > beforeComplete, 'healthy turn reaches Ann');
+  const liveB = t.a2a.live(topicB.id).find((item) => item.memberId === ann.id)!;
+  finish(calls[beforeComplete]!, 'completed');
+  assert.equal(t.messages.get(liveB.messageId)?.status, 'completed');
+  const failedNotice = notice(t, failKey(failed.messageId))!;
+  assert.ok(failedNotice);
+
+  const memberHealthBefore = t.host.runtime.get('memberHealth');
+  const pdlRevision = async () => ((await api<{ plugin: string; revision: string }[]>(t, 'GET', '/api/console/pdl'))
+    .find((row) => row.plugin === 'recovery')!).revision;
+  const revBefore = await pdlRevision();
+  const pluginEvents: { name: string; kind: string }[] = [];
+  const unlisten = t.host.runtime._listen('plugin.changed', (event) => {
+    pluginEvents.push(event as { name: string; kind: string });
+  });
+  const pdlPushes: unknown[] = [];
+  const unwatchPdl = t.watchPush('console.pdl', (change) => pdlPushes.push(change));
+  ctx.after(() => { unlisten(); unwatchPdl(); });
+
+  await save({
+    endpoints: JSON.stringify(['http://127.0.0.1:' + port + '/health']),
+    probeTimeoutSeconds: '2',
+    maxAutoRetries: '3',
+    maxWaitMinutes: '120',
+    autoRetry: 'true',
+  });
+  await save({ autoRetry: 'false' });
+  await save({ autoRetry: 'true', probeTimeoutSeconds: '4' });
+
+  assert.equal(t.host.runtime.get('memberHealth'), memberHealthBefore, 'memberHealth service is not torn down on config edit');
+  assert.equal(await pdlRevision(), revBefore, '#recovery PDL fragment revision is untouched');
+  assert.deepEqual(pdlPushes, [], 'console.pdl emits zero churn so #recovery stays mounted');
+  assert.deepEqual(
+    pluginEvents.filter((event) => event.name === 'recovery').map((event) => event.kind),
+    ['configured', 'configured', 'configured'],
+    'only configured events fire, never reloaded',
+  );
+
+  // Dismissing the earlier failure still clears immediately because lastCompletedAt survived in memory.
+  await api(t, 'DELETE', '/api/notices/' + failedNotice.id);
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'ok');
+});
+
+test('updating endpoints or maxAutoRetries during an active outage reconciles live without plugin reload', async (ctx) => {
+  const calls: Call[] = [];
+  const deadPort = await listen(ctx, createServer((req) => req.socket.destroy()));
+  let liveVisits = 0;
+  const livePort = await listen(ctx, createServer((_req, res) => { liveVisits++; res.writeHead(204).end(); }));
+  const t = await testHost(undefined, [controlled(calls)]);
+  ctx.after(() => t.close());
+  const save = (updates: Record<string, string>) => api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates });
+  const reloaded: unknown[] = [];
+  const unlisten = t.host.runtime._listen('plugin.changed', (event) => {
+    const change = event as { name: string; kind: string };
+    if (change.name === 'recovery' && change.kind === 'reloaded') reloaded.push(change);
+  });
+  ctx.after(unlisten);
+
+  await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + deadPort + '/dead']), probeTimeoutSeconds: '1', maxAutoRetries: '1' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const topicA = t.topics.create({ title: 'Outage swap endpoint' });
+  const topicB = t.topics.create({ title: 'Outage lower maxAutoRetries' });
+
+  // 1. Failure enters outage against deadPort, then fixing endpoints to livePort recovers and auto-retries in place.
+  const first = await reply(t, calls, topicA.id, ann, 'failed');
+  await until(() => !!notice(t, 'recovery.outage'), 'first failure enters outage');
+  await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + livePort + '/live']) });
+  await until(() => calls.length === 2, 'switching to a reachable endpoint triggers automatic retry', 6_000);
+  assert.equal(liveVisits >= 1, true);
+  assert.equal(t.a2a.live(topicA.id)[0]?.messageId, first.messageId);
+  assert.equal(notice(t, 'recovery.outage'), undefined);
+
+  // Raise maxAutoRetries from 1 -> 2 live, fail the retried attempt again, and confirm the same reply is still eligible.
+  await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + deadPort + '/dead']), maxAutoRetries: '2' });
+  finish(calls[1]!, 'failed');
+  await until(() => !!notice(t, 'recovery.outage'), 'raising maxAutoRetries live lets the same reply re-enter outage');
+  assert.deepEqual((await status(t)).items.map((item) => item.replyId), [first.messageId]);
+
+  // 2. Lowering maxAutoRetries to 0 during an active outage drops pending items, clears recovery.outage, and keeps member-health notice.
+  await save({ maxAutoRetries: '0' });
+  assert.equal((await status(t)).outage, false);
+  assert.deepEqual((await status(t)).items, []);
+  assert.equal(notice(t, 'recovery.outage'), undefined);
+  assert.ok(notice(t, failKey(first.messageId)));
+
+  // Raising maxAutoRetries back to 1 and hitting a fresh failure in topicB still works without reload.
+  await save({ maxAutoRetries: '1' });
+  const second = await reply(t, calls, topicB.id, ann, 'failed');
+  await until(() => !!notice(t, 'recovery.outage'), 'fresh failure re-enters outage under updated maxAutoRetries');
+  assert.deepEqual((await status(t)).items.map((item) => item.replyId), [second.messageId]);
+  assert.deepEqual(reloaded, [], 'no plugin reload occurred across any config transition');
+});
