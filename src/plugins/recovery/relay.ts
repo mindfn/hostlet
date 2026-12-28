@@ -362,7 +362,10 @@ export function startRelay(
 
   async function switchCredential(
     resolved: Resolved,
-    input: { keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean; requireActiveClaim?: boolean; automatic?: boolean },
+    input: {
+      keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean;
+      requireActiveClaim?: boolean; automatic?: boolean; topicAllowed?: (topicId: string) => boolean;
+    },
   ) {
     const work = resolved.work;
     if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
@@ -388,11 +391,15 @@ export function startRelay(
     if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
     if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
     check();
-    // Skip any pending reply owned by outage recovery; during automatic policy switches also skip
-    // prior attempts whose automatic claim already reached terminal state (preserving manual owner retry).
+    // Skip any pending reply owned by outage recovery; during automatic policy switches only include
+    // other failures that still hold an active short claim within this policy's topic scope (never
+    // piggybacking unclaimed or already-ended attempts whose caller already received failure).
+    const includeOther = (one: { topicId: string; replyId: string; turnId: string }) =>
+      !outage.owns(one.replyId)
+      && (!input.automatic || (claims.isActive(one.replyId, one.turnId) && (!input.topicAllowed || input.topicAllowed(one.topicId))));
     const before = failures.activeFailures(member.id, OWNER_ID)
-      .filter((one) => !outage.owns(one.replyId) && (!input.automatic || !claims.isEnded(one.replyId, one.turnId)))
-      .map(({ replyId, turnId }) => ({ replyId, turnId }));
+      .filter(includeOther)
+      .map(({ topicId, replyId, turnId }) => ({ topicId, replyId, turnId }));
     await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
     switches.set(member.id, Date.now());
     saveSwitches();
@@ -402,7 +409,12 @@ export function startRelay(
         return { switched: member.id, keyId, candidates: listed, outcome: '已换凭证，但认领已超时未重试' };
       }
       const own = resolved.failure.replyId;
-      const attemptsList = [resolved.failure, ...before.filter((one) => one.replyId !== own)];
+      // Re-check every pre-switch failure right before member_health.retry: an older attempt may have
+      // timed out / released or been claimed by outage while members.save was awaiting.
+      const othersBefore = before
+        .filter((one) => one.replyId !== own && includeOther(one))
+        .map(({ replyId, turnId }) => ({ replyId, turnId }));
+      const attemptsList = [resolved.failure, ...othersBefore];
       try {
         const retried = await entry.invoke('member_health.retry', { memberId: member.id, attempts: attemptsList }, {}) as
           { started: string[]; queued: string[]; skipped: { replyId: string; reason: string }[] };
@@ -831,6 +843,7 @@ export function startRelay(
     if (action.kind === 'switch_credential') {
       const result = await switchCredential(resolved, {
         keyIds: action.keyIds, model: action.model, retry: action.retry, requireActiveClaim, automatic: true,
+        topicAllowed: (topicId) => !policy.guard.topicIds || policy.guard.topicIds.includes(topicId),
       });
       record({
         at: Date.now(), kind: 'switch_credential', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,

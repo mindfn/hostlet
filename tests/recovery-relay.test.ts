@@ -1111,3 +1111,78 @@ test('unresolved terminal claim lives on failures.json without capacity eviction
   const savedAfter = readJson<{ replyId: string; turnId: string; claimed?: boolean }[]>(failuresFile, []);
   assert.deepEqual(savedAfter.map((ref) => ref.replyId), [first.replyId], 'resolved failures cleaned up while unresolved terminal ref remains');
 });
+
+test('automatic switch drops other attempts that expire while saving the credential and skips unclaimed out-of-scope failures', async (ctx) => {
+  const networkProbe = Promise.withResolvers<boolean>();
+  const { t, entry } = await boot({ probe: () => networkProbe.promise, claimTimeoutMs: 2_200 });
+  ctx.after(() => { networkProbe.resolve(true); return t.close(); });
+  const { key, ann, topic: olderTopic } = await setup(t, entry);
+  const newerTopic = t.topics.create({ title: 'newer failed work for same member' });
+  const outsideTopic = t.topics.create({ title: 'outside policy scope topic' });
+  const caller = t.members.save({ name: 'Caller', handle: 'callerbatchrace', adapter: 'fixture' });
+  const policy = bundle(ann.id, [{ kind: 'switch_credential', retry: true }]).policies[0]!;
+  await entry.invoke('recovery.policy_save', {
+    policies: [{ ...policy, guard: { ...policy.guard, topicIds: [olderTopic.id, newerTopic.id] } }],
+  });
+
+  // First, an unclaimed out-of-scope failure already reports failure to its caller.
+  t.a2a.send({
+    topicId: outsideTopic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail outside policy scope', targets: [ann.id],
+  });
+  await until(() => t.a2a.turns(outsideTopic.id, { memberId: caller.id })[0]?.status === 'completed', 'outside caller received failure');
+  failuresLeft = 2;
+
+  const origInvoke = entry.invoke.bind(entry);
+  const reachedSave = Promise.withResolvers<void>();
+  const allowSave = Promise.withResolvers<void>();
+  const batches: { replyId: string; turnId: string }[][] = [];
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'members.save') {
+      reachedSave.resolve();
+      return allowSave.promise.then(() => origInvoke(name, args, callerArg));
+    }
+    if (name === 'member_health.retry') {
+      batches.push((args as { attempts: { replyId: string; turnId: string }[] }).attempts);
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { allowSave.resolve(); entry.invoke = origInvoke; });
+
+  t.a2a.send({
+    topicId: olderTopic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail older delegation pending network check', targets: [ann.id], gather: true,
+  });
+  await until(() => t.a2a.turns(olderTopic.id, { memberId: ann.id })[0]?.status === 'failed', 'older failure recorded');
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  t.a2a.send({ topicId: newerTopic.id, from: owner, content: '!fail newer delegation before probe returns', targets: [ann.id] });
+  await until(() => t.a2a.turns(newerTopic.id, { memberId: ann.id })[0]?.status === 'failed', 'newer failure recorded');
+  const newer = t.a2a.turns(newerTopic.id, { memberId: ann.id })[0]!;
+
+  // Release both probe candidates together. The newest attempt is selected for the switch.
+  networkProbe.resolve(true);
+  await Promise.race([reachedSave.promise, new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error('automatic switch did not reach members.save')), 1000);
+    timer.unref();
+  })]);
+  assert.equal(t.a2a.turns(olderTopic.id, { memberId: caller.id }).length, 0, 'older attempt held at selection');
+  await until(() => t.a2a.turns(olderTopic.id, { memberId: caller.id })[0]?.status === 'completed', 'older failure published after its timeout', 3000);
+  assert.match(t.turnInput(t.a2a.turns(olderTopic.id, { memberId: caller.id })[0]!), /Ann：异常中止/);
+
+  allowSave.resolve();
+  await until(() => t.members.get(ann.id)?.key === key.id, 'credential saved for newer attempt');
+  await until(() => t.a2a.turns(newerTopic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'newer attempt finishes after retry');
+  assert.deepEqual(
+    {
+      batches,
+      olderAttempts: t.a2a.turns(olderTopic.id, { memberId: ann.id }).length,
+      outsideAttempts: t.a2a.turns(outsideTopic.id, { memberId: ann.id }).length,
+    },
+    {
+      batches: [[{ replyId: newer.replyId, turnId: newer.id }]],
+      olderAttempts: 1,
+      outsideAttempts: 1,
+    },
+    'batch retry must drop attempts that became terminal during members.save and skip unclaimed out-of-scope failures',
+  );
+});
