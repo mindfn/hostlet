@@ -362,7 +362,7 @@ export function startRelay(
 
   async function switchCredential(
     resolved: Resolved,
-    input: { keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean; requireActiveClaim?: boolean },
+    input: { keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean; requireActiveClaim?: boolean; automatic?: boolean },
   ) {
     const work = resolved.work;
     if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
@@ -388,9 +388,10 @@ export function startRelay(
     if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
     if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
     check();
-    // Skip any pending reply currently owned by outage recovery so switch_credential retry never collides with outage retryAll.
+    // Skip any pending reply owned by outage recovery; during automatic policy switches also skip
+    // prior attempts whose automatic claim already reached terminal state (preserving manual owner retry).
     const before = failures.activeFailures(member.id, OWNER_ID)
-      .filter((one) => !outage.owns(one.replyId))
+      .filter((one) => !outage.owns(one.replyId) && (!input.automatic || !claims.isEnded(one.replyId, one.turnId)))
       .map(({ replyId, turnId }) => ({ replyId, turnId }));
     await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
     switches.set(member.id, Date.now());
@@ -829,7 +830,7 @@ export function startRelay(
     }
     if (action.kind === 'switch_credential') {
       const result = await switchCredential(resolved, {
-        keyIds: action.keyIds, model: action.model, retry: action.retry, requireActiveClaim,
+        keyIds: action.keyIds, model: action.model, retry: action.retry, requireActiveClaim, automatic: true,
       });
       record({
         at: Date.now(), kind: 'switch_credential', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
@@ -854,8 +855,7 @@ export function startRelay(
   async function processOne(approved: ReturnType<typeof active>, policy: Policy, resolved: Resolved, requireActiveClaim: boolean) {
     const work = resolved.work;
     let claimReleasedByPolicy = false;
-    const stillNeedsClaim = () => requireActiveClaim && !claimReleasedByPolicy;
-    const current = () => stillCurrent(approved, work, stillNeedsClaim())();
+    const current = stillCurrent(approved, work, requireActiveClaim);
     if (!current()) return;
     const prevAttempt = attempts.get(work.replyId!);
     let attemptRecorded = false;
@@ -891,7 +891,7 @@ export function startRelay(
     const keyBefore = members.get(work.memberId)?.key;
     for (const action of policy.actions) {
       if (!policy.dryRun && !current()) {
-        if (stillNeedsClaim() && !claimActive(work) && members.get(work.memberId)?.key === keyBefore) rollbackAttempt();
+        if (requireActiveClaim && !claimReleasedByPolicy && !claimActive(work) && members.get(work.memberId)?.key === keyBefore) rollbackAttempt();
         return;
       }
       if (action.kind === 'switch_credential' && !cooled) continue;
@@ -908,7 +908,7 @@ export function startRelay(
         return;
       }
       try {
-        const step = await runAction(policy, action, resolved, stillNeedsClaim(), () => { claimReleasedByPolicy = true; });
+        const step = await runAction(policy, action, resolved, requireActiveClaim, () => { claimReleasedByPolicy = true; });
         if (step === 'stop') {
           if (members.get(work.memberId)?.key === keyBefore) rollbackAttempt();
           return;
@@ -922,7 +922,14 @@ export function startRelay(
           });
           return;
         }
-        if (stillNeedsClaim() && !claimActive(work)) {
+        if (claimReleasedByPolicy) {
+          record({
+            at: Date.now(), kind: 'error', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
+            policyId: policy.id, action: action.kind, outcome: '动作未生效',
+          });
+          return;
+        }
+        if (requireActiveClaim && !claimActive(work)) {
           rollbackAttempt();
           return;
         }

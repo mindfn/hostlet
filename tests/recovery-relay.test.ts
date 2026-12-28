@@ -911,7 +911,7 @@ test('a later retry policy or switch->handoff fallback does not suppress default
   const { ann, bob, topic } = await setup(t, entry);
   t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
   const caller = t.members.save({ name: 'Caller', handle: 'callerhandoff', adapter: 'fixture' });
-  const first = bundle(ann.id, [{ kind: 'handoff' }]).policies[0]!;
+  const first = bundle(ann.id, [{ kind: 'handoff', preferMemberIds: [bob.id] }]).policies[0]!;
   const second = bundle(ann.id, [{ kind: 'retry' }]).policies[0]!;
   await entry.invoke('recovery.policy_save', { policies: [first, { ...second, id: 'p2' }] });
   t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [bob.id] });
@@ -936,7 +936,7 @@ test('a later retry policy or switch->handoff fallback does not suppress default
   const bob2 = t2.members.save({ name: 'Bob2', handle: 'bobfallback', adapter: 'fixture', options: { model: 'fixture-y' } });
   const caller2 = t2.members.save({ name: 'Caller2', handle: 'callerfallback', adapter: 'fixture' });
   const topic2 = t2.topics.create({ title: 'switch fallback to handoff' });
-  await entry2.invoke('recovery.policy_save', bundle(ann2.id, [{ kind: 'switch_credential', retry: true }, { kind: 'handoff' }]));
+  await entry2.invoke('recovery.policy_save', bundle(ann2.id, [{ kind: 'switch_credential', retry: true }, { kind: 'handoff', preferMemberIds: [bob2.id] }]));
   t2.a2a.send({ topicId: topic2.id, from: owner, content: 'warmup', targets: [bob2.id] });
   await until(() => t2.a2a.turns(topic2.id, { memberId: bob2.id })[0]?.status === 'completed', 'bob2 available');
 
@@ -950,4 +950,164 @@ test('a later retry policy or switch->handoff fallback does not suppress default
   const failed2 = t2.a2a.turns(topic2.id, { memberId: ann2.id })[0]!;
   assert.ok(t2.messages.stored(failed2.replyId)?.to.includes(caller2.id), 'switch->handoff fallthrough preserves caller failure back-delivery');
   await until(() => t2.a2a.turns(topic2.id, { memberId: caller2.id }).some((one) => one.status === 'completed'), 'caller2 wakes on default failure back-delivery');
+});
+
+test('handoff rejected after fallback publication stops automatic retry, while pick-member miss still falls back to retry', async (ctx) => {
+  // 1) handoff selected Bob and released claim before member_health.handoff -> rejected/skipped must NOT retry.
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  const caller = t.members.save({ name: 'Caller', handle: 'callerhandoffrace', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'handoff', preferMemberIds: [bob.id] }, { kind: 'retry' }]));
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob available');
+
+  const origInvoke = entry.invoke.bind(entry);
+  const handoffEntered = Promise.withResolvers<void>();
+  const handoffResult = Promise.withResolvers<unknown>();
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'member_health.handoff') {
+      handoffEntered.resolve();
+      return handoffResult.promise;
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { handoffResult.resolve({ handed: [], skipped: [] }); entry.invoke = origInvoke; });
+
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail while handoff is rejected', targets: [ann.id], gather: true,
+  });
+  await handoffEntered.promise;
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id })[0]?.status === 'completed', 'caller received the final failure');
+  assert.match(t.turnInput(t.a2a.turns(topic.id, { memberId: caller.id })[0]!), /Ann：异常中止/);
+  const original = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  assert.equal(original.status, 'failed');
+
+  handoffResult.resolve({ handed: [], skipped: [{ replyId: original.replyId, reason: 'candidate changed' }] });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'a failed handoff after release must not reactivate the attempt');
+
+  // 2) pickMember finds NO eligible candidate before release -> active claim survives and falls back to retry losslessly.
+  const { t: t2, entry: entry2 } = await boot();
+  ctx.after(() => t2.close());
+  const ann2 = t2.members.save({ name: 'AnnSolo', handle: 'annsolo', adapter: 'fixture', options: { model: 'fixture-x' } });
+  const caller2 = t2.members.save({ name: 'CallerSolo', handle: 'callersolo', adapter: 'fixture', options: { model: 'fixture-x' } });
+  const topic2 = t2.topics.create({ title: 'no handoff candidate' });
+  t2.topics.update(topic2.id, { members: [ann2.id, caller2.id] });
+  // Restrict handoff to sameAdapter with no eligible peer (caller2 is excluded by full quota after warming quota_state).
+  await entry2.invoke('keys.quota', { name: 'fixture', member: caller2.id }, {});
+  await entry2.invoke('recovery.policy_save', bundle(ann2.id, [{ kind: 'handoff', sameAdapter: true }, { kind: 'retry' }]));
+
+  failuresLeft = 1;
+  const head2 = t2.a2a.send({ topicId: topic2.id, from: owner, content: 'solo floor', targets: [] }).message;
+  t2.a2a.send({
+    topicId: topic2.id, from: { kind: 'member', id: caller2.id }, replyTo: head2.id,
+    content: '!fail pickMember misses then retries', targets: [ann2.id], gather: true,
+  });
+  await until(() => t2.a2a.turns(topic2.id, { memberId: caller2.id }).some((one) => one.status === 'completed'), 'caller2 receives replied receipt');
+  assert.match(t2.turnInput(t2.a2a.turns(topic2.id, { memberId: caller2.id })[0]!), /AnnSolo：已回复/);
+  assert.doesNotMatch(t2.turnInput(t2.a2a.turns(topic2.id, { memberId: caller2.id })[0]!), /异常中止/);
+});
+
+test('automatic switching for a new failure does not retry a previously terminal attempt while manual retry still works', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  const caller = t.members.save({ name: 'Caller', handle: 'callerotherattempt', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'switch_credential', retry: true }]));
+
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaEntered = Promise.withResolvers<void>();
+  const quotaGate = Promise.withResolvers<unknown>();
+  let quotaCalls = 0;
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota' && ++quotaCalls === 1) {
+      quotaEntered.resolve();
+      return quotaGate.promise;
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { quotaGate.resolve([]); entry.invoke = origInvoke; });
+
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail before the plugin is reloaded', targets: [ann.id], gather: true,
+  });
+  await quotaEntered.promise;
+  await origInvoke('host.plugin_reload', { name: 'recovery' });
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id })[0]?.status === 'completed', 'caller received final failure');
+  assert.match(t.turnInput(t.a2a.turns(topic.id, { memberId: caller.id })[0]!), /Ann：异常中止/);
+  const oldFailed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1);
+
+  const secondTopic = t.topics.create({ title: 'later work for the same member' });
+  failuresLeft = 1;
+  t.a2a.send({ topicId: secondTopic.id, from: owner, content: '!fail on another topic', targets: [ann.id] });
+  await until(() => t.members.get(ann.id)?.key === key.id, 'later failure caused the automatic credential switch');
+  await until(() => t.a2a.turns(secondTopic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'later failure retried successfully');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'automatic batch retry skips previously terminal attempt');
+
+  // Owner manual retry still succeeds on the old unresolved attempt.
+  const manual = await origInvoke('member_health.retry', {
+    memberId: ann.id,
+    attempts: [{ replyId: oldFailed.replyId, turnId: oldFailed.id }],
+  }, {}) as { started: string[] };
+  assert.deepEqual(manual.started, [oldFailed.replyId]);
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'manual owner retry still completes');
+});
+
+test('unresolved terminal claim lives on failures.json without capacity eviction and cleans up upon resolution', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  const caller = t.members.save({ name: 'Caller', handle: 'callerretention', adapter: 'fixture' });
+  const second = t.members.save({ name: 'Ann2', handle: 'annretention', adapter: 'fixture', options: { model: 'fixture-x' } });
+  const firstPolicy = bundle(ann.id, [{ kind: 'retry' }]).policies[0]!;
+  const secondPolicy = bundle(second.id, [{ kind: 'retry' }]).policies[0]!;
+  await entry.invoke('recovery.policy_save', { policies: [firstPolicy, { ...secondPolicy, id: 'p2' }] });
+
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaEntered = Promise.withResolvers<void>();
+  const quotaGate = Promise.withResolvers<unknown>();
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota' && (args as { member?: string })?.member === ann.id) {
+      quotaEntered.resolve();
+      return quotaGate.promise;
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { quotaGate.resolve([]); entry.invoke = origInvoke; });
+
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail before many newer claims', targets: [ann.id], gather: true,
+  });
+  await quotaEntered.promise;
+  const first = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  await origInvoke('host.plugin_reload', { name: 'recovery' });
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id })[0]?.status === 'completed', 'caller received final failure');
+
+  const failuresFile = t.host.home.path('data', 'recovery', 'failures.json');
+  const savedBefore = readJson<{ replyId: string; turnId: string; claimed?: boolean }[]>(failuresFile, []);
+  assert.ok(savedBefore.some((ref) => ref.replyId === first.replyId && ref.turnId === first.id && ref.claimed === true));
+  // Verify `claimed` is never leaked on the public Issue shape returned by memberHealth.status.
+  const issue = t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.find((f) => f.turnId === first.id);
+  assert.ok(issue && !('claimed' in issue));
+
+  // Drive many newer claimed attempts on `second`; each resolves cleanly and cannot evict `first`.
+  for (let i = 0; i < 6; i++) {
+    failuresLeft = 1;
+    t.a2a.send({ topicId: topic.id, from: owner, content: `!fail newer claim ${i}`, targets: [second.id] });
+    await until(() => t.a2a.turns(topic.id, { memberId: second.id }).filter((one) => one.status === 'completed').length === i + 1, `newer claim ${i} completed`);
+  }
+
+  entry.invoke = origInvoke;
+  await origInvoke('host.plugin_reload', { name: 'recovery' });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'unresolved terminal failure stays terminal after reload');
+  const savedAfter = readJson<{ replyId: string; turnId: string; claimed?: boolean }[]>(failuresFile, []);
+  assert.deepEqual(savedAfter.map((ref) => ref.replyId), [first.replyId], 'resolved failures cleaned up while unresolved terminal ref remains');
 });

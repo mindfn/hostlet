@@ -96,7 +96,7 @@ const msg = (key: keyof typeof packs.zh, params?: Record<string, string | number
 const md = (s: string) => s.replace(/\s+/g, ' ').replace(/[\\[\]<>\x60*_|]/g, '\\$&');
 const link = (text: string, href: string) => '[' + md(text) + '](#' + href + ')';
 
-type PendingRef = Reference & { dismissed?: true };
+type PendingRef = Reference & { dismissed?: true; claimed?: true };
 type Active = { ref: PendingRef; turn: TurnRecord; reply: Message; member: Member; issue: Issue };
 type Snapshot = { active: Active; sources: Message[]; visibility: Message['visibility'] };
 type HandoffContext = { floor?: Message; receipt?: Message };
@@ -105,7 +105,9 @@ export interface FailuresController {
   status(memberId: string, viewerId: string): { state: 'ok' | 'failed'; since?: number; failures: Issue[] };
   /** Pending non-dismissed actionable failures visible to `viewerId`, newest first (used by auto-relay). */
   activeFailures(memberId: string, viewerId?: string): Issue[];
-  onTurnFailed(turn: TurnRecord, message: Message): boolean;
+  /** Whether this exact unresolved failure attempt was claimed for short automatic recovery. */
+  wasClaimed(replyId: string, turnId: string): boolean;
+  onTurnFailed(turn: TurnRecord, message: Message, opts?: { claimed?: boolean }): boolean;
   onTurnCompleted(turn: TurnRecord): void;
   refreshMember(memberId: string): void;
   refresh(): void;
@@ -143,7 +145,7 @@ export function startFailures(
     const turn = a2a.turns(ref.topicId, { turnId: ref.turnId })[0];
     if (!turn) return;
     if (reply.terminal?.status !== 'failed') return;
-    const { dismissed: _dismissed, ...baseRef } = ref;
+    const { dismissed: _dismissed, claimed: _claimed, ...baseRef } = ref;
     return { ref, issue: { ...baseRef, reason: turn.error, failedAt: turn.endedAt ?? turn.startedAt }, turn, reply, member };
   }
   const hasQueuedRetry = ({ topicId, replyId, turnId }: PendingRef) =>
@@ -602,8 +604,15 @@ export function startFailures(
   return {
     status,
     activeFailures,
-    onTurnFailed(turn, message) {
-      const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
+    wasClaimed(replyId, turnId) {
+      const ref = pending.get(replyId);
+      return ref?.turnId === turnId && ref.claimed === true;
+    },
+    onTurnFailed(turn, message, opts) {
+      const ref: PendingRef = {
+        topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id,
+        ...(opts?.claimed ? { claimed: true } : {}),
+      };
       if (!resolve(ref)) return false;
       pending.set(ref.replyId, ref);
       publish(ref.memberId, true);

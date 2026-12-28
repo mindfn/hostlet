@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { Phase, readJson, writeJson } from 'hostlet/sdk';
+import { Phase } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin, TurnFailureClaim } from 'hostlet/sdk';
 import { startFailures } from './failures.ts';
 import { startOutage, type OutageOptions } from './outage.ts';
@@ -7,7 +7,6 @@ import { startRelay, type RelayController } from './relay.ts';
 
 const id = 'recovery';
 const DEFAULT_SHORT_CLAIM_MS = 15_000;
-const MAX_ENDED_CLAIMS = 500;
 
 export interface RecoveryOptions extends OutageOptions {
   claimTimeoutMs?: number;
@@ -23,7 +22,10 @@ export interface FailureClaims {
   releaseAll(): void;
 }
 
-function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) => void): FailureClaims {
+function createFailureClaims(
+  wasPersistedClaimed: (replyId: string, turnId: string) => boolean,
+  onVisibleFallback: (memberId: string) => void,
+): FailureClaims {
   type Tracked = {
     memberId: string;
     replyId: string;
@@ -31,33 +33,14 @@ function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) =
     claim: TurnFailureClaim;
     timer: NodeJS.Timeout;
   };
-  const claimsFile = home.path('data', 'recovery', 'claims.json');
+  // Active short-bounded claims live in memory for the current plugin instance; durable claimed-attempt
+  // state lives 1:1 on the unresolved failure record in failures.json (never evicted by a capacity cap,
+  // and automatically garbage-collected when the failure resolves). Any persisted claimed attempt not
+  // actively held in `active` has already reached automatic terminal state across reloads, restarts, or crashes.
   const active = new Map<string, Tracked>();
-  // Persisted across plugin reloads, restarts, and crashes: any (replyId, turnId) in `known` that is no
-  // longer actively held in `active` has already reached an automatic terminal state (released, expired, or
-  // unloaded), so a reloaded recovery instance will never auto-retry an attempt already flushed to callers.
-  const persisted = home.checkOnly ? [] : readJson<string[]>(claimsFile, []);
-  const known = new Set<string>(Array.isArray(persisted) ? persisted.slice(-MAX_ENDED_CLAIMS) : []);
-  const saveKnown = () => {
-    if (!home.checkOnly) writeJson(claimsFile, [...known]);
-  };
-  const attemptKey = (replyId: string, turnId: string) => `${replyId}\0${turnId}`;
-  const remember = (replyId: string, turnId: string) => {
-    const key = attemptKey(replyId, turnId);
-    const had = known.has(key);
-    if (had) known.delete(key);
-    known.add(key);
-    while (known.size > MAX_ENDED_CLAIMS) {
-      const oldest = known.values().next().value;
-      if (oldest === undefined) break;
-      known.delete(oldest);
-    }
-    if (!had) saveKnown();
-  };
   const finish = (entry: Tracked, notifyOnInactive: boolean) => {
     clearTimeout(entry.timer);
     if (active.get(entry.replyId) === entry) active.delete(entry.replyId);
-    remember(entry.replyId, entry.turnId);
     const stillActive = entry.claim.active;
     if (stillActive) entry.claim.release();
     if (stillActive || notifyOnInactive) onVisibleFallback(entry.memberId);
@@ -68,7 +51,6 @@ function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) =
       if (previous) {
         clearTimeout(previous.timer);
         active.delete(replyId);
-        remember(previous.replyId, previous.turnId);
       }
       const entry: Tracked = {
         memberId,
@@ -82,7 +64,6 @@ function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) =
       };
       entry.timer.unref?.();
       active.set(replyId, entry);
-      remember(replyId, turnId);
     },
     isActive(replyId, turnId) {
       const entry = active.get(replyId);
@@ -90,14 +71,13 @@ function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) =
       if (!entry.claim.active) {
         clearTimeout(entry.timer);
         active.delete(replyId);
-        remember(entry.replyId, entry.turnId);
         return false;
       }
       return true;
     },
     wasClaimed(replyId, turnId) {
       const entry = active.get(replyId);
-      return (entry?.turnId === turnId) || known.has(attemptKey(replyId, turnId));
+      return (entry?.turnId === turnId) || wasPersistedClaimed(replyId, turnId);
     },
     isEnded(replyId, turnId) {
       const entry = active.get(replyId);
@@ -105,9 +85,9 @@ function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) =
         if (entry.claim.active) return false;
         clearTimeout(entry.timer);
         active.delete(replyId);
-        remember(entry.replyId, entry.turnId);
+        return true;
       }
-      return known.has(attemptKey(replyId, turnId));
+      return wasPersistedClaimed(replyId, turnId);
     },
     release(replyId, turnId) {
       const entry = active.get(replyId);
@@ -125,7 +105,6 @@ function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) =
       for (const entry of [...active.values()]) {
         clearTimeout(entry.timer);
         active.delete(entry.replyId);
-        remember(entry.replyId, entry.turnId);
         if (entry.claim.active) entry.claim.release();
       }
     },
@@ -146,10 +125,13 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
 
       let stopped = false;
       let relay: RelayController | undefined;
-      let failures!: ReturnType<typeof startFailures>;
-      const claims = createFailureClaims(home, (memberId) => {
-        if (!stopped) failures.refreshMember(memberId);
-      });
+      let failures: ReturnType<typeof startFailures> | undefined;
+      const claims = createFailureClaims(
+        (replyId, turnId) => failures?.wasClaimed(replyId, turnId) ?? false,
+        (memberId) => {
+          if (!stopped) failures?.refreshMember(memberId);
+        },
+      );
       ctx.effect(() => {
         stopped = true;
         claims.releaseAll();
@@ -172,12 +154,13 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         handle({ turn, message, discardedReplyId, claimFailure }) {
           if (turn.status === 'completed') {
             outage.onTurnCompleted(turn.replyId);
-            failures.onTurnCompleted(turn);
+            failures!.onTurnCompleted(turn);
             return;
           }
           if (turn.status !== 'failed' || !message) return;
           // Claim short-bounded recovery before outage & failures run so:
-          // 1) failures.onTurnFailed suppresses the owner inbox red badge during the short claim window;
+          // 1) failures.onTurnFailed suppresses the owner inbox red badge during the short claim window
+          //    and persists `claimed: true` on the unresolved failure record;
           // 2) if outage is already in outage mode or failures does not track the attempt, releasing
           //    synchronously inside TURN_ENDED lets core take the default single-write path.
           let claimed = false;
@@ -191,7 +174,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           // Outage marks ownership synchronously first (`candidates` / `pending`), then failures emits
           // `memberHealth.changed`; relay's async drain loop sees `outage.owns(replyId)` with zero race.
           outage.onTurnFailed(turn, message, discardedReplyId);
-          const tracked = failures.onTurnFailed(turn, message);
+          const tracked = failures!.onTurnFailed(turn, message, { claimed });
           if (claimed && !tracked) claims.release(turn.replyId, turn.id);
         },
         get: () => ({
@@ -200,7 +183,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         }),
       });
       ctx.onReady(() => {
-        failures.refresh();
+        failures!.refresh();
         outage.restore();
       });
     },
