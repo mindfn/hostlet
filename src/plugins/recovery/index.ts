@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { errorText, log, OWNER_ID, Phase, readJson, writeJson } from 'hostlet/sdk';
+import { errorText, HttpError, log, OWNER_ID, Phase, readJson, writeJson } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { startFailures } from './failures.ts';
 import { startOutage, type OutageOptions, type ReleasedFailure } from './outage.ts';
@@ -34,9 +34,22 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         if (!home.checkOnly) writeJson(recoveringFile, [...recovering.values()]);
       };
       const inFlight = new Set<string>();
+      let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
       let stopped = false;
       let shuttingDown = false;
       let relay!: RelayController;
+
+      const scheduleFallbackRetry = () => {
+        if (stopped || fallbackTimer) return;
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = undefined;
+          if (stopped) return;
+          for (const item of [...recovering.values()]) {
+            if (item.phase === 'fallback') giveUp(item, { detail: item.fallbackDetail });
+          }
+        }, 3_000);
+        fallbackTimer.unref?.();
+      };
 
       const replyStillFailed = (item: Pick<RecoveringItem, 'replyId' | 'turnId'>) => {
         const reply = messages.stored(item.replyId);
@@ -52,8 +65,9 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       /**
        * Exit recovery and deliver fallback cleanly:
        * 1) Send fallback message (with deterministic ID for restart deduplication) BEFORE deleting from recovering.json;
+       *    if a retryable write error prevents commit, keep `phase: 'fallback'` durably in recovering.json and retry later;
        * 2) Record the failure in failures.ts so the owner inbox notice appears;
-       * 3) Remove from recovering.json and notify a2a-waits so open gathers settle immediately.
+       * 3) Notify a2a-waits so open gathers settle immediately (never blocked on fallback persistence).
        */
       const giveUp = (
         item: RecoveringItem,
@@ -75,7 +89,8 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           && a2a.worksIn(item.topicId, memberId),
         );
         const fallbackId = fallbackMessageId(item.replyId, item.turnId);
-        if (targets.length && topic && topic.deletedAt === null && topic.archivedAt === null && !messages.stored(fallbackId)) {
+        let delivered = !targets.length || !topic || topic.deletedAt !== null || topic.archivedAt !== null || !!messages.stored(fallbackId);
+        if (!delivered) {
           const memberName = members.get(item.memberId)?.name ?? item.memberId;
           const parts = [
             `${memberName} 处理失败${item.reason ? `（${item.reason}）` : ''}`,
@@ -93,15 +108,31 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
               ...(item.visibility !== undefined ? { visibility: item.visibility } : {}),
               content: parts.join('；'),
             });
+            delivered = true;
           } catch (error) {
-            log(id, `fallback send skipped for ${item.replyId}`, errorText(error));
+            if (error instanceof HttpError && error.status >= 400 && error.status < 500) {
+              // Confirmed no eligible/visible recipient or archived/invalid floor: permanent, safe to clear.
+              log(id, `fallback send skipped for ${item.replyId}`, errorText(error));
+              delivered = true;
+            } else {
+              log(id, `fallback send failed for ${item.replyId}, retaining recovering journal`, errorText(error));
+            }
           }
         }
         if (opts.recordFailure !== false) {
           const turn = a2a.turns(item.topicId, { turnId: item.turnId })[0];
           if (turn) failures.onTurnFailed(turn, reply);
         }
-        dropRecovering(item.replyId, item.topicId);
+        if (delivered) {
+          dropRecovering(item.replyId, item.topicId);
+        } else {
+          current.phase = 'fallback';
+          current.defaultRecipients = targets;
+          if (opts.detail) current.fallbackDetail = opts.detail;
+          saveRecovering();
+          a2a.notifyTurnContinuation(item.topicId);
+          scheduleFallbackRetry();
+        }
       };
 
       const callersOfSources = (sourceIds: readonly string[], item: RecoveringItem): string[] => {
@@ -131,8 +162,14 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           if (stopped) return;
           const cur = recovering.get(item.replyId);
           if (!cur || cur.turnId !== item.turnId || cur.phase !== 'recovering') return;
-          if (outcome.kind === 'retried' || outcome.kind === 'stale') {
+          if (outcome.kind === 'yielded') return;
+          if (outcome.kind === 'retried') {
             dropRecovering(item.replyId, item.topicId);
+            return;
+          }
+          if (outcome.kind === 'stale') {
+            if (!replyStillFailed(cur)) dropRecovering(item.replyId, item.topicId);
+            else giveUp(cur);
             return;
           }
           if (outcome.kind === 'queued') {
@@ -171,6 +208,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             dropRecovering(item.replyId, item.topicId);
             continue;
           }
+          if (item.phase === 'fallback') continue;
           if (item.phase !== 'queued') {
             // If member was disabled/removed or topic archived while recovering, stop holding and deliver fallback.
             const topic = topics.get(item.topicId);
@@ -310,6 +348,10 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         resumed = true;
         checkQueuedEvictions();
         for (const item of [...recovering.values()]) {
+          if (item.phase === 'fallback') {
+            giveUp(item, { detail: item.fallbackDetail });
+            continue;
+          }
           if (item.phase !== 'recovering') continue;
           if (!replyStillFailed(item)) {
             dropRecovering(item.replyId, item.topicId);
@@ -335,9 +377,22 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       // BEFORE failures & TurnContinuation unregister (while host shutdown preserves recovering.json for restart).
       ctx.effect(() => {
         stopped = true;
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = undefined;
+        }
         if (shuttingDown) return;
         for (const item of [...recovering.values()]) {
-          giveUp(item, { detail: '异常恢复插件已停用或重载' });
+          if (item.phase === 'queued') {
+            const stillQueued = a2a.queuedRetries(item.topicId, OWNER_ID)
+              .some((r) => r.replyId === item.replyId && r.turnId === item.turnId);
+            const liveNew = a2a.live(item.topicId)
+              .some((t) => t.messageId === item.replyId && t.turnId !== item.turnId);
+            if (stillQueued || liveNew) continue;
+            giveUp(item, { detail: '排队中的自动重试已取消' });
+            continue;
+          }
+          giveUp(item, { detail: item.phase === 'fallback' ? item.fallbackDetail : '异常恢复插件已停用或重载' });
         }
       });
     },

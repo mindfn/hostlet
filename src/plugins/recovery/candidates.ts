@@ -31,6 +31,52 @@ export function quotaFull(windows: readonly QuotaWindow[], model: string | null 
 
 const overlap = (a: readonly string[], b: readonly string[]) => a.some((one) => b.includes(one));
 
+type KeyItem = { id: string; protocol?: string } | { id: string; adapter: string };
+
+async function isKeyItemEligible(
+  deps: Pick<CandidateDeps, 'entry' | 'instances' | 'models'>,
+  member: Member,
+  adapterEntry: { name: string; adapter: { protocols?: string[]; account?: unknown } } | undefined,
+  item: KeyItem,
+  now: number,
+): Promise<boolean> {
+  if ('adapter' in item) {
+    if (item.adapter !== member.adapter) return false;
+    if (!adapterEntry?.adapter.account) return false;
+    try {
+      const status = await deps.entry.invoke('keys.credential_status', { id: item.id }) as { loggedIn?: boolean };
+      if (status.loggedIn !== true) return false;
+    } catch { return false; }
+  } else {
+    if (!item.protocol || !adapterEntry?.adapter.protocols?.includes(item.protocol)) return false;
+  }
+  try {
+    const quota = await deps.entry.invoke('keys.quota_state', { name: member.adapter!, key: item.id }) as { windows: QuotaWindow[] };
+    if (quotaFull(quota.windows, deps.models?.effectiveModel(member.id), now)) return false;
+  } catch { /* no reading yet: the window facts are unknown, not exhausted */ }
+  return true;
+}
+
+/** Check whether an already-active credential (`keyId`) satisfies compatibility, login, quota, and policy allowlist. */
+export async function credentialEligible(
+  deps: Pick<CandidateDeps, 'entry' | 'members' | 'instances' | 'models'>,
+  memberId: string,
+  keyId: string,
+  allowedKeyIds?: readonly string[],
+): Promise<boolean> {
+  const member = deps.members.get(memberId);
+  if (!member?.adapter) return false;
+  if (allowedKeyIds?.length && !allowedKeyIds.includes(keyId)) return false;
+  const adapterEntry = deps.instances.adapters().find((one) => one.name === member.adapter);
+  let keys: KeyItem[] = [];
+  try {
+    keys = await deps.entry.invoke('keys.list', {}) as KeyItem[];
+  } catch { return false; }
+  const item = keys.find((one) => one.id === keyId);
+  if (!item) return false;
+  return isKeyItemEligible(deps, member, adapterEntry, item, Date.now());
+}
+
 /**
  * Compute credential and member candidates for one piece of work, read-only and at event time.
  * By default all compatible credentials registered in Keys (logged-in managed accounts for the same adapter,
@@ -55,27 +101,14 @@ export async function candidates(
 
   // Credentials: all compatible registered credentials (or only `allowedKeyIds` when specified).
   const allowed = allowedKeyIds?.length ? new Set(allowedKeyIds) : null;
-  let keys: ({ id: string; protocol?: string } | { id: string; adapter: string })[] = [];
+  let keys: KeyItem[] = [];
   try {
-    keys = await entry.invoke('keys.list', {}) as ({ id: string; protocol?: string } | { id: string; adapter: string })[];
+    keys = await entry.invoke('keys.list', {}) as KeyItem[];
   } catch { /* keys unavailable: no credentials, members below are unaffected */ }
   for (const item of keys) {
     if (item.id === member.key) continue;
     if (allowed && !allowed.has(item.id)) continue;
-    if ('adapter' in item) {
-      if (item.adapter !== member.adapter) continue;
-      if (!adapterEntry?.adapter.account) continue;
-      try {
-        const status = await entry.invoke('keys.credential_status', { id: item.id }) as { loggedIn?: boolean };
-        if (status.loggedIn !== true) continue;
-      } catch { continue; }
-    } else {
-      if (!item.protocol || !adapterEntry?.adapter.protocols?.includes(item.protocol)) continue;
-    }
-    try {
-      const quota = await entry.invoke('keys.quota_state', { name: member.adapter, key: item.id }) as { windows: QuotaWindow[] };
-      if (quotaFull(quota.windows, modelOf(member.id), now)) continue;
-    } catch { /* no reading yet: the window facts are unknown, not exhausted */ }
+    if (!await isKeyItemEligible(deps, member, adapterEntry, item, now)) continue;
     credentials.push({ keyId: item.id, reason: allowed ? '策略指定凭证' : '可用凭证' });
   }
   credentials.sort((a, b) => a.keyId < b.keyId ? -1 : 1);

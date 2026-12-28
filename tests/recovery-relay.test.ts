@@ -958,3 +958,125 @@ test('host restart resumes recovering.json (including plugin-member caller fallb
   assert.equal(pluginDeliveries.length, 1, 'deterministic fallback ID deduplicates crash replay');
   assert.equal(h3.messages.page(topicB.id).filter((m) => m.id.startsWith('msg_recfb_')).length, 1);
 });
+
+test('failed fallback insert keeps the taken-over attempt durable until restart commits it once', async (ctx) => {
+  const { t, entry } = await boot();
+  const home = t.home;
+  const caller = t.members.save({ name: 'Caller', handle: 'callerjournal', adapter: 'fixture' });
+  const ann = t.members.save({ name: 'Ann', handle: 'annjournal', adapter: 'fixture', options: { model: 'fixture-x' } });
+  const topic = t.topics.create({ title: 'fallback rollback' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'switch_credential', retry: true }]));
+  const db = t.host.runtime.get('store').db;
+  db.exec(`
+    CREATE TEMP TRIGGER abort_recovery_fallback BEFORE INSERT ON messages
+    WHEN NEW.id GLOB 'msg_recfb_*'
+    BEGIN SELECT RAISE(ABORT, 'test fallback write failed'); END;
+  `);
+  failuresLeft = 1;
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail no alternative key', targets: [ann.id],
+  });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key?.startsWith('member-health:')), 'give-up reached the owner notice');
+  const failed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(t.messages.stored(failed.replyId)?.to, [], 'default delivery was taken over');
+  assert.equal(t.messages.page(topic.id).filter((m) => m.id.startsWith('msg_recfb_')).length, 0, 'fallback did not commit');
+  assert.equal(t.a2a.turns(topic.id, { memberId: caller.id }).length, 0);
+  const journal = readJson<{ replyId: string; turnId: string; phase: string }[]>(join(home, 'data', 'recovery', 'recovering.json'), []);
+  assert.ok(journal.some((one) => one.replyId === failed.replyId && one.turnId === failed.id && one.phase === 'fallback'), 'the unfinished delivery must remain durably recoverable');
+  await t.close(true);
+
+  // Restart host without the failing trigger: persisted phase:'fallback' delivers msg_recfb_* once without re-running recovery.
+  const fixturePlugin = {
+    name: 'fixture-adapter-fallback-resume',
+    start(pCtx: Parameters<ReturnType<typeof recoveryPlugin>['start']>[0]) {
+      pCtx.implement('adapter', {
+        name: 'fixture',
+        adapter: { title: 'Fixture', protocols: ['openai'], append: false, open: fixtureOpen, quota: fixtureQuota } as never,
+      });
+    },
+  };
+  const t2 = await testHost(home, [fixturePlugin]);
+  ctx.after(() => t2.close());
+  await until(() => t2.a2a.turns(topic.id, { memberId: caller.id }).some((one) => one.status === 'completed'), 'caller woken once after restart commits pending fallback', 5000);
+  assert.equal(t2.messages.page(topic.id).filter((m) => m.id.startsWith('msg_recfb_')).length, 1);
+  assert.equal(t2.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'restart delivered pending fallback without auto-retrying ann');
+  assert.deepEqual(readJson(join(home, 'data', 'recovery', 'recovering.json'), []), []);
+});
+
+test('policy change during quota check still returns a taken-over failure to its caller', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  const caller = t.members.save({ name: 'Caller', handle: 'callerpolicyrace', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'retry' }]));
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaEntered = Promise.withResolvers<void>();
+  const releaseQuota = Promise.withResolvers<void>();
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota' && (args as { member?: string })?.member === ann.id) {
+      quotaEntered.resolve();
+      return releaseQuota.promise.then(() => origInvoke(name, args, callerArg));
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { releaseQuota.resolve(); entry.invoke = origInvoke; });
+  const journalPath = join(t.home, 'data', 'recovery', 'recovering.json');
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail during policy update', targets: [ann.id],
+  });
+  await quotaEntered.promise;
+  const failed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  assert.ok(readJson<{ turnId: string }[]>(journalPath, []).some((one) => one.turnId === failed.id));
+  assert.deepEqual(t.messages.stored(failed.replyId)?.to, []);
+  await origInvoke('recovery.policy_save', bundle(ann.id, [{ kind: 'retry' }], false));
+  releaseQuota.resolve();
+  await until(() => readJson<unknown[]>(journalPath, []).length === 0, 'taken-over failure reaches terminal state');
+  const fallbacks = t.messages.page(topic.id).filter((m) => m.id.startsWith('msg_recfb_'));
+  assert.deepEqual(fallbacks.map((m) => m.to), [[caller.id]], 'still-current failure falls back after disabling its policy');
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id }).some((one) => one.status === 'completed'), 'caller receives fallback');
+});
+
+test('concurrent recovery respects each policy credential allowlist when reusing a switch', async (ctx) => {
+  const probe = Promise.withResolvers<boolean>();
+  const { t, entry } = await boot({ probe: () => probe.promise });
+  ctx.after(() => { probe.resolve(true); return t.close(); });
+  const { key: firstKey, ann, topic: firstTopic } = await setup(t, entry);
+  const secondKey = await entry.invoke('keys.save', { name: 'Second test key', protocol: 'openai', apiKey: 'fixture-second' }) as { id: string };
+  const secondTopic = t.topics.create({ title: 'other credential policy' });
+  const caller = t.members.save({ name: 'Caller', handle: 'callerallowlist', adapter: 'fixture' });
+  const policyA = bundle(ann.id, [{ kind: 'switch_credential', retry: true, keyIds: [firstKey.id] }]).policies[0]!;
+  const policyB = bundle(ann.id, [{ kind: 'switch_credential', retry: true, keyIds: [secondKey.id] }]).policies[0]!;
+  await entry.invoke('recovery.policy_save', {
+    policies: [
+      { ...policyA, guard: { ...policyA.guard, topicIds: [firstTopic.id] } },
+      { ...policyB, id: 'p2', guard: { ...policyB.guard, topicIds: [secondTopic.id] } },
+    ],
+  });
+  const allowed = new Map([[firstTopic.id, firstKey.id], [secondTopic.id, secondKey.id]]);
+  const mismatches: { topicId: string; actual?: string; allowed?: string }[] = [];
+  const retry = t.a2a.retry.bind(t.a2a);
+  t.a2a.retry = (topicId, replyId, turnId) => {
+    const actual = t.members.get(ann.id)?.key;
+    if (actual !== allowed.get(topicId)) mismatches.push({ topicId, actual, allowed: allowed.get(topicId) });
+    return retry(topicId, replyId, turnId);
+  };
+  ctx.after(() => { t.a2a.retry = retry; });
+  failuresLeft = 2;
+  for (const topic of [firstTopic, secondTopic]) {
+    t.a2a.send({
+      topicId: topic.id, from: { kind: 'member', id: caller.id },
+      content: '!fail under topic credential policy', targets: [ann.id], gather: true,
+    });
+  }
+  for (const topic of [firstTopic, secondTopic]) {
+    await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'failed', 'failure reached shared probe');
+  }
+  probe.resolve(true);
+  for (const topic of [firstTopic, secondTopic]) {
+    await until(() => t.a2a.turns(topic.id, { memberId: caller.id })[0]?.status === 'completed', 'strategy reaches terminal state');
+  }
+  assert.deepEqual(mismatches, [], 'recoveries must not reuse a credential outside their own policy allowlist');
+});

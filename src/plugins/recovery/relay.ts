@@ -4,7 +4,7 @@ import {
   ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, readJson, writeJson,
 } from 'hostlet/sdk';
 import type { Caller, Ctx, ExternalPluginContext, Home, Member, Message, QuotaWindow, TurnFailureTakeOver } from 'hostlet/sdk';
-import { candidates, quotaFull } from './candidates.ts';
+import { candidates, credentialEligible, quotaFull } from './candidates.ts';
 import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
 import type { OutageController, ReleasedFailure } from './outage.ts';
@@ -57,12 +57,14 @@ export interface RecoveringItem {
   keyAtFailure: string | null;
   failedAt: number;
   reason: string | null;
-  phase: 'recovering' | 'queued';
+  phase: 'recovering' | 'queued' | 'fallback';
+  fallbackDetail?: string;
 }
 
 export type RecoveryOutcome =
   | { kind: 'retried' }
   | { kind: 'queued' }
+  | { kind: 'yielded' }
   | { kind: 'handed'; remainingSources: string[] }
   | { kind: 'giveup'; detail?: string }
   | { kind: 'stale' };
@@ -773,6 +775,7 @@ export function startRelay(
 
   async function rotateMemberCredential(
     resolved: Resolved,
+    approved: Stored,
     action: Extract<Action, { kind: 'switch_credential' }>,
     isStillActive: () => boolean,
   ): Promise<SwitchWave> {
@@ -796,12 +799,12 @@ export function startRelay(
       }
     }
     check();
-    if (!isStillActive()) throw new HttpError(409, '失败恢复已结束');
+    if (!isStillActive() || active() !== approved) throw new HttpError(409, '失败恢复已结束');
     const stillEligible = (await candidates(deps(), resolved.work, {}, resolved.sourceIds, action.keyIds)).credentials.some((one) => one.keyId === keyId);
     if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
     if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
     check();
-    if (!isStillActive()) throw new HttpError(409, '失败恢复已结束');
+    if (!isStillActive() || active() !== approved) throw new HttpError(409, '失败恢复已结束');
     await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
     switches.set(member.id, Date.now());
     saveSwitches();
@@ -811,13 +814,25 @@ export function startRelay(
   async function autoSwitchCredential(
     item: RecoveringItem,
     resolved: Resolved,
+    approved: Stored,
     policy: Policy,
     action: Extract<Action, { kind: 'switch_credential' }>,
     isStillActive: () => boolean,
   ): Promise<RecoveryOutcome | 'next'> {
     const memberId = item.memberId;
-    const retrySelf = (keyId: string | undefined, listed: string[] | undefined, reused: boolean): RecoveryOutcome => {
+    const currentKey = () => members.get(memberId)?.key ?? null;
+    const canReuseCurrentKey = async (keyId: string | null): Promise<string | undefined> => {
+      if (!keyId || keyId === item.keyAtFailure) return undefined;
+      if (action.model && members.get(memberId)?.options?.model !== action.model) return undefined;
+      if (!await credentialEligible(deps(), memberId, keyId, action.keyIds)) return undefined;
+      return currentKey() === keyId ? keyId : undefined;
+    };
+    const retrySelf = (keyId: string | undefined, listed: string[] | undefined, reused: boolean): RecoveryOutcome | 'next' => {
       if (!isStillActive()) return { kind: 'stale' };
+      if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
+      const actualKey = currentKey();
+      if (action.keyIds?.length && (!actualKey || !action.keyIds.includes(actualKey))) return 'next';
+      if (action.model && members.get(memberId)?.options?.model !== action.model) return 'next';
       if (!action.retry) {
         record({
           at: Date.now(), kind: 'switch_credential', memberId, topicId: item.topicId, replyId: item.replyId,
@@ -837,24 +852,26 @@ export function startRelay(
       return queued ? { kind: 'queued' } : { kind: 'retried' };
     };
 
-    const currentKey = () => members.get(memberId)?.key ?? null;
-    if (currentKey() !== item.keyAtFailure) {
-      return retrySelf(currentKey() ?? undefined, undefined, true);
-    }
+    const reusable = await canReuseCurrentKey(currentKey());
+    if (!isStillActive()) return { kind: 'stale' };
+    if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
+    if (reusable) return retrySelf(reusable, undefined, true);
 
     const inflight = switchWaves.get(memberId);
     if (inflight) {
       const wave = await inflight.catch(() => undefined);
       if (!isStillActive()) return { kind: 'stale' };
-      if (currentKey() !== item.keyAtFailure) {
-        return retrySelf(wave?.keyId ?? currentKey() ?? undefined, wave?.candidates, true);
-      }
+      if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
+      const waveReusable = await canReuseCurrentKey(currentKey());
+      if (!isStillActive()) return { kind: 'stale' };
+      if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
+      if (waveReusable) return retrySelf(waveReusable, wave?.keyId === waveReusable ? wave.candidates : undefined, true);
     }
 
     const lastSwitch = switches.get(memberId) ?? 0;
     if (Date.now() - lastSwitch < policy.guard.cooldownSeconds * 1000) return 'next';
 
-    const wavePromise = rotateMemberCredential(resolved, action, isStillActive);
+    const wavePromise = rotateMemberCredential(resolved, approved, action, isStillActive);
     switchWaves.set(memberId, wavePromise);
     try {
       const wave = await wavePromise;
@@ -911,14 +928,15 @@ export function startRelay(
     if (!approved) return { kind: 'giveup', detail: '恢复策略未启用' };
     const member = members.get(item.memberId);
     if (!member?.adapter || !member.enabled) return { kind: 'giveup', detail: '成员不可用' };
-    if (outage.owns(item.replyId)) return { kind: 'stale' };
+    if (outage.owns(item.replyId)) return { kind: 'yielded' };
 
     const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
     if (!policies.length) return { kind: 'giveup' };
 
     const quotaFullNow = policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
-    if (stopped || active() !== approved || !isStillActive()) return { kind: 'stale' };
-    if (outage.owns(item.replyId)) return { kind: 'stale' };
+    if (stopped || !isStillActive()) return { kind: 'stale' };
+    if (outage.owns(item.replyId)) return { kind: 'yielded' };
+    if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
 
     let matchedPolicy: Policy | undefined;
     for (const policy of policies) {
@@ -939,9 +957,10 @@ export function startRelay(
     try {
       resolved = await resolveWork(work, OWNER_ID, { liveAttempt: true });
     } catch {
-      return { kind: 'stale' };
+      return isStillActive() ? { kind: 'giveup' } : { kind: 'stale' };
     }
-    if (!resolved.failure || !isStillActive()) return { kind: 'stale' };
+    if (!resolved.failure) return isStillActive() ? { kind: 'giveup' } : { kind: 'stale' };
+    if (!isStillActive()) return { kind: 'stale' };
 
     if (matchedPolicy.dryRun) {
       await recordDryRun(matchedPolicy, resolved);
@@ -967,7 +986,9 @@ export function startRelay(
 
     const keyBefore = members.get(item.memberId)?.key ?? null;
     for (const action of matchedPolicy.actions) {
-      if (stopped || active() !== approved || !isStillActive()) return { kind: 'stale' };
+      if (stopped || !isStillActive()) return { kind: 'stale' };
+      if (outage.owns(item.replyId)) return { kind: 'yielded' };
+      if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
       if ((action.kind === 'handoff' || action.kind === 'switch_credential') && resolved.bound) {
         notices.add({
           key: `recovery-relay-bound:${item.replyId}`, from: { kind: 'system', id: 'recovery' },
@@ -996,12 +1017,13 @@ export function startRelay(
           return queued ? { kind: 'queued' } : { kind: 'retried' };
         }
         if (action.kind === 'switch_credential') {
-          const outcome = await autoSwitchCredential(item, resolved, matchedPolicy, action, isStillActive);
+          const outcome = await autoSwitchCredential(item, resolved, approved, matchedPolicy, action, isStillActive);
           if (outcome !== 'next') return outcome;
           continue;
         }
         const { to, listed } = await pickMember(resolved, action as Filter, undefined);
-        if (!isStillActive()) return { kind: 'stale' };
+        if (stopped || !isStillActive()) return { kind: 'stale' };
+        if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
         const res = failures.handoffAttempt({ topicId: item.topicId, memberId: item.memberId, replyId: item.replyId, turnId: item.turnId }, to);
         if (!res.handed) throw new HttpError(409, res.reason ?? '转交未生效');
         record({
