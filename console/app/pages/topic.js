@@ -530,8 +530,8 @@ VM.hlStream = function () {
   };
   if (!t || !topic) {
     const { greet, intro } = welcome();
-    const hasMembers = HL.members.some(function (m) { return m.adapter || m.canReceive; });
-    return { none: true, hasTopic: false, id: '', items: [], empty: true, more: false, earlier: null, channel: false, archived: false, needMember: !hasMembers, fresh: hasMembers, greet: greet, intro: tc('hl.chat.introTopicHint', intro), post: true, filtering: false };
+    const needMember = hlNeedsMember();
+    return { none: true, hasTopic: false, id: '', items: [], empty: true, more: false, earlier: null, channel: false, archived: false, needMember: needMember, fresh: !needMember, greet: greet, intro: tc('hl.chat.introTopicHint', intro), post: true, filtering: false };
   }
   const archived = topic.archivedAt != null;
   const plan = hlStreamPlanCurrent(t, false);
@@ -599,7 +599,7 @@ VM.hlComposer = function () {
       on: { enter: 'send' }, lanes: true, text: HU.newText, sending: HU.newSending,
       placeholder: parent && HU.newFrom ? tc('hl.composer.placeholderPromote', HU.newFrom.head)
         : parent ? tc('hl.composer.placeholderUnder', parent.title) : tc('hl.composer.placeholder')
-    }), { compose: HL.members.length > 0, dockKey: 'hl-dock-full', running: false, showJump: false,
+    }), { compose: !hlNeedsMember(), dockKey: 'hl-dock-full', running: false, showJump: false,
       runners: [], notices: hlNewsItems(null) });
   }
   const archived = topic.archivedAt != null;

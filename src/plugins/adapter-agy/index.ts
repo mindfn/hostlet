@@ -1,4 +1,5 @@
 import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import {
   acpAdapter, acpClientPlugin, createClientSetup, homebrewUpgrade, isUpdateAvailable, parseSemver, shellCommand,
@@ -13,6 +14,8 @@ import { openAgyWithMcpRecovery, takeAgyMcpStartupRetry } from './mcp-recovery.t
 import { agyQuotaOptionsKey, createAgyQuota } from './quota.ts';
 import { agySessionFailure, agyStartupFailure, configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
+// Let the host open the authorization link printed by the CLI in a remote terminal.
+const agyLoginBrowser = { endpoint: 'https://accounts.google.com/o/oauth2/auth', env: { SSH_TTY: 'hostlet' } };
 const AGY_CLEAN_AUTH_ENV = {
   ANTIGRAVITY_GEMINI_DIR: undefined, ANTIGRAVITY_APP_DATA_DIR: undefined, ANTIGRAVITY_CONFIG_REL_DIR: undefined,
   AGY_ADC_AUTH: undefined, GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined,
@@ -97,6 +100,19 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
     icon: '/clients/agy.svg',
     accountArgs: agyAccountArgs,
     account: {
+      local: {
+        login: ['agy', 'login'], loginBrowser: agyLoginBrowser,
+        async checkLogin() {
+          try {
+            await sdk.runCommand('agy', ['login', '--status'], { cwd: tmpdir(), timeout: 6000 });
+            return true;
+          } catch (error) {
+            // Network failures can also exit 1. Only an explicit sign-out is decisive.
+            const e = error as { code?: number; killed?: boolean; stdout?: string; stderr?: string };
+            return !e.killed && e.code === 1 && /\bnot signed in\b/i.test(e.stdout + '\n' + e.stderr) ? false : null;
+          }
+        },
+      },
       env: (dir) => ({
         GEMINI_HOME: join(dir, '.gemini'), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
         ...AGY_CLEAN_AUTH_ENV,
@@ -111,8 +127,7 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
         id: 'login', name: 'Antigravity 登录',
         credentialFile: (dir) => join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
         login: (env) => ['agy', 'acp', '--login', ...agyAccountArgs(env)],
-        // The native CLI checks for a remote terminal before launching the OS opener; it still prints the full OAuth link.
-        loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/auth', env: { SSH_TTY: 'hostlet' } },
+        loginBrowser: agyLoginBrowser,
       }],
     },
     inputExcludesCache: true,

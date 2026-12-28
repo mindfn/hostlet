@@ -68,6 +68,12 @@ export interface ClientLoginMethod {
 
 /** A client-owned login. Only the adapter knows how to place its native credentials in this directory. */
 export interface ClientAccount {
+  /** The client's own default profile. Only probed on demand, never when resolving a managed account. */
+  local?: {
+    checkLogin(): Promise<boolean | null>;
+    login: [string, ...string[]];
+    loginBrowser?: ClientLoginMethod['loginBrowser'];
+  };
   env(dir: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
   /** The ways this client can sign in. One account uses one of them. */
   methods: ClientLoginMethod[];

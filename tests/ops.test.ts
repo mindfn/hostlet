@@ -439,6 +439,8 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     'PUT /api/owner': ['members.owner_set', null],
     'GET /api/adapters': ['members.adapters', true],
     'GET /api/adapters/{name}/options': ['members.adapter_options', true],
+    'POST /api/adapters/{name}/login/status': ['keys.local_login_status', null],
+    'POST /api/adapters/{name}/login': ['keys.local_login', null],
     'GET /api/adapters/{name}/quota': ['keys.quota', true],
     'GET /api/adapters/{name}/quota/state': ['keys.quota_state', true],
     'GET /api/prompts/persona': ['members.persona', true],

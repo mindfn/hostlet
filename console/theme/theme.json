@@ -745,7 +745,6 @@
      "s206": "还没有主题。点上面的「新主题」，写下你想做的事。",
      "s207": "还没有密钥。各客户端现在用的是它们自己登录好的账号。",
      "s208": "还没有成员。点右上角的「添加成员」，从本机装好的客户端里选。",
-     "s209": "还没有成员。先添加一个，再回来说你想做什么。",
      "s210": "还没有批注。",
      "s211": "还没有摘要。",
      "s212": "还没有消息。",
@@ -1033,6 +1032,21 @@
      "hour": "{0} 小时",
      "clientMissing": "未检测到默认命令",
      "noClients": "没有已注册的客户端。",
+     "firstTitle": "想让谁来帮你？",
+     "firstIntro": "已登录的客户端默认选中，沿用你的账号和额度。",
+     "added": "已添加",
+     "notFound": "没有找到",
+     "signedIn": "已登录 · 加入后叫 {0}",
+     "signedInShort": "已登录",
+     "signInNeeded": "需要登录",
+     "signInUnknown": "无法确认登录",
+     "signIn": "去登录",
+     "loginTitle": "登录 {0}",
+     "dataLocation": "数据存放在 {0}，可在设置里更改。",
+     "start": "开始",
+     "adding": "正在添加…",
+     "noTerminal": "无法打开登录或安装终端，请检查终端插件。",
+     "localOnly": "请在运行 Hostlet 的电脑上安装客户端或登录。",
      "pickImage": "选择图片",
      "removeAvatar": "移除头像",
      "avatarLabel": "头像",
@@ -2231,7 +2245,6 @@
      "s206": "No topics yet. Click \"New topic\" above and write what you want to work on.",
      "s207": "No API keys yet. Clients are using their own signed-in accounts.",
      "s208": "No members yet. Click \"Add member\" in the top right to add a detected local client.",
-     "s209": "No members yet. Add one, then come back and say what you want to do.",
      "s210": "No annotations yet.",
      "s211": "No summary yet.",
      "s212": "No messages yet.",
@@ -2519,6 +2532,21 @@
      "hour": "{0}h",
      "clientMissing": "Default command not detected",
      "noClients": "No registered clients.",
+     "firstTitle": "Who would you like to work with?",
+     "firstIntro": "Signed-in clients are selected. Members use your existing accounts and usage limits.",
+     "added": "Added",
+     "notFound": "Not found",
+     "signedIn": "Signed in · Joining as {0}",
+     "signedInShort": "Signed in",
+     "signInNeeded": "Sign-in required",
+     "signInUnknown": "Could not verify sign-in",
+     "signIn": "Sign in",
+     "loginTitle": "Sign in to {0}",
+     "dataLocation": "Data is stored in {0}. You can change this in Settings.",
+     "start": "Start",
+     "adding": "Adding…",
+     "noTerminal": "Could not open the terminal. Check that the terminal plugin is enabled.",
+     "localOnly": "Install or sign in on the computer running Hostlet.",
      "pickImage": "Choose image",
      "removeAvatar": "Remove avatar",
      "avatarLabel": "Avatar",
@@ -7103,11 +7131,131 @@
      }
     ]
    },
+   "view.firstMembers": {
+    "vm": "hlFirstMembers",
+    "bare": true,
+    "blocks": [
+     {
+      "type": "box",
+      "variant": "hero",
+      "blocks": [
+       {
+        "type": "head",
+        "variant": "hero",
+        "title": "t:hl.members.firstTitle",
+        "sub": "t:hl.members.firstIntro"
+       },
+       {
+        "type": "list",
+        "from": "$.clients",
+        "empty": "$.empty",
+        "row": {
+         "layout": "line",
+         "key": "@name",
+         "lead": [
+          {
+           "who": "@identity",
+           "form": "avatar"
+          }
+         ],
+         "title": "@title",
+         "inline": [
+          {
+           "text": "@meta",
+           "variant": "meta",
+           "tip": "@meta",
+           "when": "!$.narrow"
+          }
+         ],
+         "cols": [
+          {
+           "control": [
+            {
+             "type": "button",
+             "label": "@action",
+             "act": "hlFirstSetup",
+             "args": {
+              "name": "@name"
+             },
+             "when": "@action",
+             "disabled": "@busy"
+            },
+            {
+             "type": "switch",
+             "label": "@title",
+             "value": "@on",
+             "act": "hlFirstToggle",
+             "args": {
+              "name": "@name"
+             },
+             "when": "@toggle",
+             "disabled": "@busy"
+            }
+           ],
+           "w": "ctl"
+          }
+         ],
+         "sub": {
+          "when": "$.narrow",
+          "parts": [
+           "@meta"
+          ]
+         }
+        }
+       },
+       {
+        "type": "notice",
+        "tone": "warn",
+        "text": "$.error",
+        "when": "$.error"
+       },
+       {
+        "type": "text",
+        "text": "t:hl.members.localOnly",
+        "when": "$.remote"
+       },
+       {
+        "type": "toolbar",
+        "items": [
+         {
+          "type": "text",
+          "variant": "meta",
+          "text": "$.path",
+          "when": "$.path",
+          "tail": true,
+          "tip": "$.fullPath"
+         },
+         {
+          "type": "grow"
+         },
+         {
+          "type": "button",
+          "icon": "refresh",
+          "iconOnly": true,
+          "label": "t:hl.pdl.s225",
+          "tip": "t:hl.pdl.s225",
+          "act": "hlFirstRefresh",
+          "disabled": "$.busy"
+         },
+         {
+          "type": "button",
+          "label": "$.start",
+          "act": "hlFirstStart",
+          "primary": true,
+          "disabled": "$.disabled"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
    "view.stream": {
     "vm": "hlStream",
     "blocks": [
      {
       "type": "chatpage",
+      "when": "!$.needMember",
       "key": "main.chat",
       "kind": "container",
       "bar": [
@@ -7179,22 +7327,13 @@
          "$.channel",
          "$.post"
         ]
-       },
-       {
-        "type": "empty",
-        "text": "t:hl.pdl.s209",
-        "when": "$.needMember",
-        "action": {
-         "type": "button",
-         "label": "t:hl.pdl.s161",
-         "primary": true,
-         "act": "hlGo",
-         "args": {
-          "a": "members"
-         }
-        }
        }
       ]
+     },
+     {
+      "type": "view",
+      "id": "view.firstMembers",
+      "when": "$.needMember"
      }
     ]
    },

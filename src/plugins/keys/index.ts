@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
@@ -514,6 +515,50 @@ export default function keysPlugin(home: Home): Plugin {
           return accountState(account, true);
         }),
       }));
+      function loginTerminal(id: string, method: Pick<ClientLoginMethod, 'login' | 'loginBrowser'>,
+        cwd: string, env: NodeJS.ProcessEnv, onExit?: () => void) {
+        if (!method.login) throw new HttpError(409, '这种登录方式没有终端登录');
+        const prior = terminals.get(id);
+        if (prior) return { path: prior.path };
+        const service = ctx.when('terminal');
+        if (!service) throw new HttpError(409, '请先启用工作台终端插件');
+        const browser = method.loginBrowser;
+        const open = browser && openLoginLink(browser.endpoint, (url) => entry.invoke('console.open_browser', { url }));
+        const login = typeof method.login === 'function' ? method.login(env) : method.login;
+        const terminal = service.command(login, cwd, { ...env, ...browser?.env }, open);
+        terminals.set(id, terminal);
+        void terminal.exited.then(() => {
+          terminals.delete(id);
+          onExit?.();
+        });
+        return { path: terminal.path };
+      }
+      // Local profiles have no registered key or managed directory. Only the client sees the native login details.
+      const localClient = object({ name: { type: 'string' } }, ['name']);
+      ctx.effect(entry.op({
+        name: 'keys.local_login_status', about: '检查客户端的本机默认登录状态。',
+        input: localClient, http: ['POST', '/api/adapters/:name/login/status'], localPage: true,
+        async run({ name }) {
+          const local = capability(name)?.local;
+          if (!local) return { loggedIn: null };
+          try {
+            const loggedIn = await local.checkLogin();
+            return { loggedIn: typeof loggedIn === 'boolean' ? loggedIn : null };
+          } catch {
+            // CLI diagnostics may contain personal data. A failed check is not a sign-out.
+            return { loggedIn: null };
+          }
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'keys.local_login', about: '在本机终端登录客户端的默认账号。',
+        input: localClient, http: ['POST', '/api/adapters/:name/login'], localPage: true,
+        run({ name }) {
+          const local = capability(name)?.local;
+          if (!local) throw new HttpError(409, '这个客户端不支持本机登录');
+          return loginTerminal('local:' + name, local, homedir(), {});
+        },
+      }));
       ctx.effect(entry.op({
         name: 'keys.account_login', about: '在本机终端用客户端自己的登录命令打开浏览器授权。',
         input: object({ id }, ['id']), http: ['POST', '/api/keys/:id/login'], localPage: true,
@@ -523,23 +568,11 @@ export default function keysPlugin(home: Home): Plugin {
           const method = methodOf(account, client);
           if (!method) throw new HttpError(409, `该账号${methodProblem(account, client)}`);
           if (method.token) throw new HttpError(409, '该账号使用订阅 Token，请在密钥页直接更新 Token');
-          if (!method.login) throw new HttpError(409, '这种登录方式没有终端登录');
-          const prior = terminals.get(id);
-          if (prior) return { path: prior.path };
-          const service = ctx.when('terminal');
-          if (!service) throw new HttpError(409, '请先启用工作台终端插件');
-          const env = await accountEnv(account, client, dir(account));
-          const browser = method.loginBrowser;
-          const open = browser && openLoginLink(browser.endpoint, (url) => entry.invoke('console.open_browser', { url }));
-          const login = typeof method.login === 'function' ? method.login(env) : method.login;
-          const terminal = service.command(login, dir(account), { ...env, ...browser?.env }, open);
-          terminals.set(id, terminal);
-          void terminal.exited.then(() => {
-            terminals.delete(id);
+          const cwd = dir(account);
+          return loginTerminal(id, method, cwd, await accountEnv(account, client, cwd), () => {
             ctx.runtime.emit('key.changed', { id });
             void refreshStatus(id);
           });
-          return { path: terminal.path };
         }),
       }));
       ctx.effect(entry.op({

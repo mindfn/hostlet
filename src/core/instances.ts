@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Disposer, Plugin } from '../runtime/runtime.ts';
+import type { CapabilityEntry, Disposer, Plugin } from '../runtime/runtime.ts';
 import {
   EMPTY_PARTS, Phase, STAMP_OWNER, createPartsList, promptFingerprintRuns,
   type PartsList, type PromptPart, type StampableContext,
@@ -475,18 +475,19 @@ export const instancesPlugin = (home: Home): Plugin => ({
       { key: 'instances.max', kind: 'number' as const, default: 8, minimum: 1, maximum: 64, unit: 'count' as const, presets: [1, 2, 4, 6, 8, 12, 16, 24, 32], section: 'runtime', label: { default: '最大并发实例数', translations: { zh: '最大并发实例数', en: 'Max active instances' } }, description: { default: '最多同时保留的实例数；超出时回收最久没用的空闲实例。', translations: { zh: '最多同时保留的实例数；超出时回收最久没用的空闲实例。', en: 'Maximum active instances kept at once; least-recently-used idle instances are recycled first.' } } },
     ]) ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [declaration] }));
 
-    const adapters = new Map<string, AdapterImplementation[]>();
-    const adapterOf = (name: string) => adapters.get(name)?.at(-1)?.adapter;
+    const adapters = new Map<string, CapabilityEntry<'adapter'>[]>();
+    const adapterOf = (name: string) => adapters.get(name)?.at(-1)?.value.adapter;
+    const currentAdapters = () => [...adapters.values()].map((stack) => stack.at(-1)!);
     ctx.guardCapability('adapter', ({ name, adapter }) => {
       if (adapter.account) {
         const problem = adapterAccountProblem(adapter.account);
         if (problem) throw new Error(`${adapter.title ?? name} 的账号声明不合契约：${problem}`);
       }
     });
-    for (const { value } of ctx.runtime.implementations('adapter')) {
-      const stack = adapters.get(value.name) ?? [];
-      stack.push(value);
-      adapters.set(value.name, stack);
+    for (const registration of ctx.runtime.implementations('adapter')) {
+      const stack = adapters.get(registration.value.name) ?? [];
+      stack.push(registration);
+      adapters.set(registration.value.name, stack);
     }
     const handles = new Map<string, Handle>();
     const externalMcpStarts = new Map<string, Map<string, string>>();
@@ -1220,7 +1221,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         return () => void workOwners.delete(entry);
       },
       work: (memberId) => [...workOwners].flatMap(({ read }) => read(memberId)),
-      adapters: () => [...adapters.entries()].map(([name, stack]) => ({ name, adapter: stack.at(-1)!.adapter })),
+      adapters: () => currentAdapters().map(({ value }) => ({ ...value })),
       detect(name, opts) {
         const adapter = adapterOf(name);
         if (!adapter) return Promise.resolve({ installed: false });
@@ -1431,14 +1432,14 @@ export const instancesPlugin = (home: Home): Plugin => ({
     ctx.phase(Phase.SESSION_INPUT, { title: '启动静态指纹', group: '一段会话', about: '非文本静态输入（如客户端自读 Skill 链接、原生 MCP 配置）的只读指纹，参与四维刷新比对。', order: 22, mode: 'pipeline' });
     ctx.phase(Phase.SESSION_PREPARE, { title: '启动前准备', group: '一段会话', about: '仅在真正拉起或重启实例前执行的准备工作（如同步工作目录软链、对账来源提示），变更检查阶段不触碰磁盘。', order: 25, mode: 'pipeline' });
     ctx.phase(Phase.SESSION_ENDED, { title: '会话结束', group: '一段会话', about: '某主题的成员客户端会话因封存、切换客户端或账号、失效或过期结束时触发。', order: 30, mode: 'event' });
-    ctx.on('capability.changed', ({ group, kind, value }) => {
+    ctx.on('capability.changed', ({ group, plugin, kind, value }) => {
       if (group !== 'adapter') return;
       const registration = value as AdapterImplementation;
       const { name } = registration;
       if (kind === 'added') {
         const stack = adapters.get(name) ?? [];
         const replacing = stack.length > 0;
-        stack.push(registration);
+        stack.push({ plugin, value: registration });
         adapters.set(name, stack);
         ctx.runtime.emit('adapter.changed', { name });
         if (replacing) void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器已替换' });
@@ -1446,7 +1447,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       }
       const stack = adapters.get(name);
       if (!stack) return;
-      const index = stack.indexOf(registration);
+      const index = stack.findIndex((item) => item.plugin === plugin && item.value === registration);
       if (index === -1) return;
       const active = index === stack.length - 1;
       stack.splice(index, 1);
@@ -1531,7 +1532,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const usableToken = !!token && typeof token.label === 'string' && !!token.label.trim() && typeof token.env === 'function';
       return login || usableToken;
     };
-    const adapterRow = (name: string, adapter: Adapter, found: AdapterDetection) => {
+    const adapterRow = ({ plugin, value: { name, adapter } }: CapabilityEntry<'adapter'>, found: AdapterDetection) => {
       const accountMethods = adapter.account && typeof adapter.account.env === 'function'
         ? adapter.account.methods.filter(usableAccountMethod).map((method) => ({
           id: method.id,
@@ -1548,6 +1549,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       return {
         name,
         title: adapter.title,
+        plugin,
         memberTemplate: adapter.memberTemplate,
         icon: adapter.icon,
         applies: adapter.applies,
@@ -1555,6 +1557,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         capabilities: {
           detect: !!adapter.detect, options: !!adapter.options, quota: !!adapter.quota, append: adapter.append === true,
           keys: adapter.protocols ?? [], account: accountMethods.length > 0,
+          ...(adapter.account?.local ? { localLogin: true } : {}),
           ...(accountMethods.length ? { accountMethods } : {}),
           command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
         },
@@ -1562,9 +1565,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
       };
     };
     const pushedAdapters = push.collection('adapters', {
-      list: () => instances.adapters().flatMap(({ name, adapter }) => {
+      list: () => currentAdapters().flatMap((registration) => {
+        const { name, adapter } = registration.value;
         const found = adapter.detect ? knownDetection(name) : { installed: true };
-        return found ? [adapterRow(name, adapter, found)] : [];
+        return found ? [adapterRow(registration, found)] : [];
       }),
       key: (row) => row.name,
     });
@@ -1606,10 +1610,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
       http: ['GET', '/api/adapters'], agent: true,
       run: async ({ fresh }) => {
         const force = fresh === true;
-        const active = instances.adapters();
-        return Promise.all(
-          active.map(async ({ name, adapter }) => adapterRow(name, adapter, await detectAdapter(name, adapter, force))),
-        );
+        return Promise.all(currentAdapters().map(async (registration) => {
+          const { name, adapter } = registration.value;
+          return adapterRow(registration, await detectAdapter(name, adapter, force));
+        }));
       },
     }));
     const OPTIONS_CACHE_TTL_MS = 600_000;

@@ -6,7 +6,7 @@ import {
 import type { Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { watchKimiFailure } from './failure.ts';
-import { KIMI_COMMAND, kimiQuota, kimiQuotaOptionsKey } from './quota.ts';
+import { KIMI_COMMAND, kimiLocalLogin, kimiQuota, kimiQuotaOptionsKey } from './quota.ts';
 
 /** Clears inherited Kimi auth variables for spawned child processes without touching host or system config. */
 const KIMI_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
@@ -51,6 +51,7 @@ const kimiClient: AcpClient = {
   memberTemplate: { color: { primary: '#2B2140' }, options: { handoffAt: 0.85 } },
   icon: '/clients/kimi.svg',
   account: {
+    local: { login: [KIMI_COMMAND, 'login'], checkLogin: kimiLocalLogin },
     env: (dir) => ({ ...KIMI_CLEAN_AUTH_ENV, KIMI_CODE_HOME: join(dir, '.kimi-code') }),
     // Its own cache and logs under KIMI_CODE_HOME. Sessions are not offered: losing one is not known to read as a gone session here.
     storage: () => [

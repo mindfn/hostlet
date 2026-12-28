@@ -93,7 +93,8 @@ async function webData(port: number, path: string, token: string, signal: AbortS
   return data;
 }
 
-async function queryOAuth(command: string, prefix: readonly string[], model: string, env?: NodeJS.ProcessEnv): Promise<QuotaWindow[]> {
+async function withKimiWeb<T>(command: string, prefix: readonly string[], env: NodeJS.ProcessEnv | undefined,
+  use: (read: (path: string) => Promise<Record<string, unknown>>) => Promise<T>): Promise<T> {
   const signal = AbortSignal.timeout(WEB_TIMEOUT_MS);
   const ready = Promise.withResolvers<{ port: number; token: string }>();
   const timedOut = () => ready.reject(new Error('Kimi Web 服务启动超时'));
@@ -119,7 +120,29 @@ async function queryOAuth(command: string, prefix: readonly string[], model: str
       ready.promise,
       child.exited.then(() => { throw new Error('Kimi Web 服务意外退出'); }),
     ]);
-    const read = (path: string) => webData(port, path, token, signal);
+    return await use((path) => webData(port, path, token, signal));
+  } finally {
+    signal.removeEventListener('abort', timedOut);
+    await child.stop();
+  }
+}
+
+/** Read the native authentication state only. Never request usage to check a login. */
+export function kimiLocalLogin(): Promise<boolean | null> {
+  return withKimiWeb(KIMI_COMMAND, [], undefined, async (read) => {
+    const auth = await read('auth');
+    const provider = record(auth.managed_provider);
+    if (provider?.name === MANAGED_PROVIDER) {
+      if (provider.status === 'authenticated') return true;
+      if (provider.status === 'unauthenticated' && !auth.models_ready) return false;
+    }
+    if (auth.models_ready === false && auth.providers_count === 0) return false;
+    return null;
+  });
+}
+
+async function queryOAuth(command: string, prefix: readonly string[], model: string, env?: NodeJS.ProcessEnv): Promise<QuotaWindow[]> {
+  return withKimiWeb(command, prefix, env, async (read) => {
     const [auth, config] = await Promise.all([read('auth'), read('config')]);
     const provider = record(auth.managed_provider);
     if (provider?.status !== 'authenticated' || provider.name !== MANAGED_PROVIDER) return [];
@@ -129,10 +152,7 @@ async function queryOAuth(command: string, prefix: readonly string[], model: str
     const data = await read(`oauth/usage?${new URLSearchParams({ provider: MANAGED_PROVIDER })}`);
     if (data.kind !== 'ok') throw new Error('Kimi 账号额度查询失败');
     return windowsOf(record(data.quota)?.usages);
-  } finally {
-    signal.removeEventListener('abort', timedOut);
-    await child.stop();
-  }
+  });
 }
 
 interface KimiQuotaOptions {

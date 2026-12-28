@@ -5,7 +5,12 @@ export default function (ui) {
   const tierList = ui.resource('keys.tiers', { key: (row) => row.key, read: () => ui.request('GET', '/api/keys/tiers') });
   const localList = ui.resource('keys.local_accounts', { key: (group) => group.key, read: () => ui.request('GET', '/api/keys/accounts/local') });
   [keyList, tierList, localList].forEach(function (list) { list.hold(function () { return showingAccounts(); }); });
-  ui.registerMemberCredentials(() => keyList.load().then(() => keyList.list()));
+  const localLoginPath = (name) => '/api/adapters/' + encodeURIComponent(name) + '/login';
+  ui.registerMemberCredentials({
+    list: () => keyList.load().then(() => keyList.list()),
+    checkLocalLogin: (name) => ui.request('POST', localLoginPath(name) + '/status', {}, AbortSignal.timeout(15000)),
+    openLocalLogin: (name) => ui.request('POST', localLoginPath(name), {}),
+  });
   const t = ui.t;
   const models = {}, actions = {}, inputs = {}, changes = {};
   const membersSig = () => JSON.stringify(ui.members().map((m) => [m.id, m.adapter, m.key, m.options, m.env, m.enabled]));

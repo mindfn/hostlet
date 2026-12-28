@@ -19,6 +19,7 @@ const CODEX_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
   CODEX_API_KEY: undefined,
 };
 const CODEX_FILE_STORE_ARGS = ['-c', 'cli_auth_credentials_store="file"'] as const;
+const codexLoginBrowser = { endpoint: 'https://auth.openai.com/oauth/authorize', env: { BROWSER: 'none' } };
 // Codex rebuilds a fresh TLS client per analytics event, causing connection storms across managed app-server instances.
 const CODEX_DISABLE_ANALYTICS_ARGS = ['-c', 'analytics.enabled=false'] as const;
 // The owner's Codex config can load desktop-control servers from the ChatGPT app (Computer Use, the CUA/node REPL)
@@ -657,13 +658,26 @@ export const codexAdapter: Adapter = {
   // Codex speaks only the responses API to a provider of its own (it refuses `wire_api = "chat"`).
   protocols: ['openai-responses'],
   account: {
+    local: {
+      login: ['codex', 'login'],
+      loginBrowser: codexLoginBrowser,
+      async checkLogin() {
+        try {
+          const { stdout, stderr } = await runCommand('codex', ['login', 'status'], { cwd: tmpdir(), timeout: 6000 });
+          return /^Logged in\b/im.test(stdout + '\n' + stderr) ? true : null;
+        } catch (error) {
+          const e = error as { code?: number; killed?: boolean; stdout?: string; stderr?: string };
+          return !e.killed && e.code === 1 && /^Not logged in\b/im.test(e.stdout + '\n' + e.stderr) ? false : null;
+        }
+      },
+    },
     env: (dir) => ({ ...CODEX_CLEAN_AUTH_ENV, CODEX_HOME: dir }),
     methods: [{
       id: 'login', name: '客户端登录（codex login）',
       credentialFile: (dir) => join(dir, 'auth.json'),
       login: ['codex', ...CODEX_FILE_STORE_ARGS, 'login'],
       logout: ['codex', ...CODEX_FILE_STORE_ARGS, 'logout'],
-      loginBrowser: { endpoint: 'https://auth.openai.com/oauth/authorize', env: { BROWSER: 'none' } },
+      loginBrowser: codexLoginBrowser,
     }],
   },
   async sessions(cwd, options, env) {
