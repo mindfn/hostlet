@@ -16799,7 +16799,7 @@ test('date picker shares the Monday-first calendar, honors bounds and emits both
   const html = nav.run(`
     const dateEvents = [], dateDialog = { fields: [{ id: 'day', type: 'date', value: '2028-02-29' }] };
     const carrier = {
-      id: 'day', type: 'date', value: '2028-02-29', min: '2028-01-31', max: '2028-03-03',
+      id: 'day', tagName: 'INPUT', type: 'date', value: '2028-02-29', min: '2028-01-31', max: '2028-03-03',
       isConnected: true, dataset: { placeholder: '选择日期' },
       nextElementSibling: {
         firstElementChild: {}, getAttribute: () => '起步日期', hasAttribute: () => false,
@@ -17028,7 +17028,7 @@ test('recovery console view applies recovery pushes in place without refetching 
 test('recovery settings page renders 3 tabs (policies, network, runs), hides policy IDs, supports policy keyIds & run delete/clear with native pagination', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
-    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/charts.js', 'pdl/library/label-search.js');
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/charts.js', 'pdl/library/label-search.js', 'pdl/library/overlays.js');
   nav.run('render = () => {}; Object.assign(PDL_VIEWS, pdl.views); Object.assign(PDL_ROWS, pdl.rows);');
   mountConsolePlugin(nav, 'keys');
   mountConsolePlugin(nav, 'recovery');
@@ -17125,6 +17125,64 @@ test('recovery settings page renders 3 tabs (policies, network, runs), hides pol
   assert.equal('grants' in saved, false, 'no grants sent on save');
   assert.equal(saved.policies[2]?.name, undefined, 'blank name omitted from persisted policy');
   assert.match(saved.policies[2]?.id ?? '', /^pol_/);
+
+  // The multi-select's "+ Add" button (or its disabled <div>) carries the field id: syncing the dialog must not clobber the picked arrays.
+  nav.run(`
+    globalThis.__recDom = {
+      'rec-p-adapters': { tagName: 'BUTTON', type: 'button', value: '' },
+      'rec-p-members': { tagName: 'DIV' },
+    };
+    const byIdRec = document.getElementById.bind(document);
+    document.getElementById = (id) => globalThis.__recDom[id] || byIdRec(id);
+  `);
+  nav.run("A['plugin:recovery/addPolicy']()");
+  await flushConsolePromises();
+  const field = (id: string) => JSON.parse(nav.run(`JSON.stringify(S.dialog.fields.find((f) => f.id === '${id}') ?? null)`) as string);
+  const fieldIds = () => JSON.parse(nav.run('JSON.stringify(S.dialog.fields.map((f) => f.id))') as string) as string[];
+  const setField = (id: string, value: unknown) => nav.run(`S.dialog.fields.find((f) => f.id === '${id}').value = ${JSON.stringify(value)}`);
+  assert.match(field('rec-p-topics').foot, /不能三项都是「全部」/, 'all-scope warning shows as soon as the dialog opens');
+  assert.match(JSON.stringify(field('rec-p-action').options), /仅通知 机主/, 'owner without a name falls back to the generic word');
+  nav.run("A['plugin:recovery/dlgToggleAdapter']({ v: 'codex' }); dlgSync();");
+  assert.deepEqual(field('rec-p-adapters').value, ['codex']);
+  assert.deepEqual(field('rec-p-members').value, []);
+  assert.equal(field('rec-p-topics').foot, '', 'warning clears once a scope is narrowed');
+  nav.run("A['plugin:recovery/dlgToggleAdapter']({ v: 'codex' })");
+  assert.deepEqual(field('rec-p-adapters').value, []);
+  assert.match(field('rec-p-topics').foot, /不能三项都是「全部」/);
+  setField('rec-p-enabled', false);
+  assert.equal(field('rec-p-topics').foot, '', 'a disabled policy may keep every scope at "All"');
+  setField('rec-p-enabled', true);
+  nav.run("A['plugin:recovery/dlgToggleAdapter']({ v: 'codex' }); A['plugin:recovery/dlgToggleKey']({ v: 'acc_2' });");
+
+  // Rows follow the primary action; hidden rows keep their values.
+  assert.ok(fieldIds().includes('rec-p-keys') && fieldIds().includes('rec-p-fallback'));
+  setField('rec-p-action', 'retry');
+  assert.equal(fieldIds().includes('rec-p-keys'), false, 'in-place retry does not switch credentials');
+  assert.ok(fieldIds().includes('rec-p-fallback'));
+  setField('rec-p-action', 'handoff');
+  assert.equal(fieldIds().includes('rec-p-keys'), false);
+  setField('rec-p-action', 'notify');
+  assert.equal(fieldIds().includes('rec-p-keys'), false);
+  assert.equal(fieldIds().includes('rec-p-fallback'), false, 'notify needs no notify fallback');
+  setField('rec-p-action', 'switch');
+  assert.deepEqual(field('rec-p-keys').value, ['acc_2'], 'switching back restores the picked credentials');
+
+  // In-place retry saves as { kind: 'retry' } and reopens as retry.
+  setField('rec-p-action', 'retry');
+  nav.run('S.dialog.on()');
+  await flushConsolePromises();
+  const retrySaved = JSON.parse(nav.run('JSON.stringify(globalThis.__recSaved)') as string) as { policies: Array<{ id: string; actions: unknown[]; guard: { adapters?: string[] } }> };
+  const retryPolicy = retrySaved.policies.at(-1)!;
+  assert.deepEqual(retryPolicy.actions, [{ kind: 'retry' }, { kind: 'notify' }]);
+  assert.deepEqual(retryPolicy.guard.adapters, ['codex']);
+  nav.run(`globalThis.__recPolicies = { ...globalThis.__recPolicies, policies: ${JSON.stringify(retrySaved.policies)} }; HL.owner = { ...HL.owner, name: 'Lang' };`);
+  nav.run(`A['plugin:recovery/editPolicy']({ id: ${JSON.stringify(retryPolicy.id)} })`);
+  await flushConsolePromises();
+  assert.equal(field('rec-p-action').value, 'retry');
+  assert.equal(fieldIds().includes('rec-p-keys'), false);
+  assert.match(JSON.stringify(field('rec-p-action').options), /仅通知 Lang/, 'notify names the owner');
+  assert.match(field('rec-p-fallback').label, /通知 Lang/);
+  nav.run('S.dialog = null; delete globalThis.__recDom;');
 
   // Tab 2: network detection & waiting queue
   nav.run("A['plugin:recovery/tab']({ v: 'network' })");
@@ -17593,6 +17651,21 @@ test('multi-select member picker shows the unrestricted scope as a fixed chip un
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(HU.topicSet.members)')), []);
   const restoredHtml = nav.run('pvControl(__memberCtl, {}, VM.hlTopicSet())') as string;
   assert.match(restoredHtml, /<span class="chip">不限制（所有成员）<\/span>/);
+});
+
+test('multi-selects with nothing picked show only the add trigger when empty means nothing, not a scope', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/identity.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js');
+  const threadHtml = nav.run(`pcfCtl({ kind: 'thread', multiple: true, id: 'cf-t', key: 't', options: [{ value: 'msg_a', label: 'A' }], value: [] }, 'p')`) as string;
+  assert.match(threadHtml, /data-act="selOpen"/);
+  assert.doesNotMatch(threadHtml, /class="chip"/, 'no prompt chip next to the add trigger');
+  const memberHtml = nav.run(`pcfCtl({ kind: 'member', multiple: true, id: 'cf-m', key: 'm', options: [], value: [] }, 'p')`) as string;
+  assert.doesNotMatch(memberHtml, /class="chip"/);
+  const singleHtml = nav.run(`pcfCtl({ kind: 'thread', multiple: false, id: 'cf-s', key: 's', options: [{ value: 'msg_a', label: 'A' }], value: '' }, 'p')`) as string;
+  assert.match(singleHtml, /请选择/, 'single selects keep the choose prompt as their empty option');
+  const plansView = readFileSync(new URL('../src/plugins/plans/console/view.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(plansView, /pickPrerequisites/, 'prerequisite picker no longer passes a prompt as its empty scope');
 });
 
 test('message actions render in a sticky rail with context-host metadata and danger delete styling', () => {

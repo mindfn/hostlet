@@ -1162,7 +1162,7 @@ export default function (ui) {
       id: 'plan-prerequisites', label, available, gone,
       control: {
         type: 'select', multi: true, id: '@id', label: '@label', options: '@choices', value: '@selected',
-        none: t('pickPrerequisites'), act: ui.key('hlPlanTogglePrerequisite'),
+        act: ui.key('hlPlanTogglePrerequisite'),
       },
     };
   }

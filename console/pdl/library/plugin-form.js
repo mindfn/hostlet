@@ -79,8 +79,8 @@ function pcfCtl(r, p) {
     const needChoose = r.value === '' && !options.some(function (x) { return x.v === ''; });
     return sel(r.id, needChoose ? [{ v: '', label: tc('pcf.choose') }].concat(options) : options, r.value, { change: r.record ? 'cfRecSel' : 'cfSel', data: d, invalid: !!r.err, label: label, disabled: disabled });
   }
-  if (r.kind === 'member') return memberPick({ id: r.id, pool: r.options, value: r.value, multi: r.multiple, none: tc('pcf.choose'), change: 'cfSel', data: d, label: label, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, disabled: disabled });
-  if (r.kind === 'thread') return sel(r.id, (r.multiple ? [] : [{ v: '', label: tc('pcf.choose') }]).concat(r.options.map(function (x) { return { v: x.value, label: x.label }; })), r.value, { change: 'cfSel', data: d, label: label, multi: r.multiple, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, key: 'id', none: tc('pcf.choose'), disabled: disabled });
+  if (r.kind === 'member') return memberPick({ id: r.id, pool: r.options, value: r.value, multi: r.multiple, none: r.multiple ? '' : tc('pcf.choose'), change: 'cfSel', data: d, label: label, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, disabled: disabled });
+  if (r.kind === 'thread') return sel(r.id, (r.multiple ? [] : [{ v: '', label: tc('pcf.choose') }]).concat(r.options.map(function (x) { return { v: x.value, label: x.label }; })), r.value, { change: 'cfSel', data: d, label: label, multi: r.multiple, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, key: 'id', none: r.multiple ? '' : tc('pcf.choose'), disabled: disabled });   /* 多选的 none 是「没选代表什么」，这里没选就是没选：只留「添加」 */
   if (r.kind === 'boolean') return sw(r.value, 'cfOp', d + ' data-op="' + (r.record ? 'recBool' : 'bool') + '"', label, disabled);
   if (r.kind === 'list') return kvEditor({ key: p + '|' + r.key, rows: r.items.map(function (v) { return { v: v }; }), single: true, ro: disabled, input: 'cfListIn', del: 'cfOp', add: tc('pcf.addItem') });
   if (r.kind === 'map') return kvEditor({ key: p + '|' + r.key, rows: r.items || [], single: false, ro: disabled, input: 'cfListIn', del: 'cfOp', eye: 'cfOp', add: tc('pcf.addItem') });

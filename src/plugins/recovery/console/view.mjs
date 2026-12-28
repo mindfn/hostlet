@@ -364,14 +364,14 @@ export default function (ui) {
         const enabled = !!enabledField.value;
         if (enabled && !adapters.length && !memberIds.length && !topicIds.length) throw new Error(t('scopeNeedOne'));
 
-        const condPick = ui.val('rec-p-cond') || initialCond;
+        const condPick = condField.value || initialCond;
         const when = condPick === 'quotaFull'
           ? { path: 'issue.quotaFull', equals: true }
           : condPick === 'anyFailure'
             ? { path: 'issue.topicId', exists: true }
             : existing.when;
 
-        const actionPick = ui.val('rec-p-action') || initialPrimary;
+        const actionPick = actionField.value || initialPrimary;
         const keyIds = keysField.value.filter(Boolean);
         const preserveSwitchModel = existingPrimary?.kind === 'switch_credential' && existingPrimary.model
           ? { model: existingPrimary.model } : {};

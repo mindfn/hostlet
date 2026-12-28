@@ -479,7 +479,7 @@
       "scopeMembersNone": "All",
       "scopeTopics": "Topics",
       "scopeTopicsNone": "All",
-      "scopeNeedOne": "An enabled policy cannot leave all three scopes as \"All\": narrow clients, members, or topics, or turn off \"Enabled\" first.",
+      "scopeNeedOne": "An enabled policy cannot leave all three scopes as \"All\": narrow clients, members, or topics, or turn off \"Enable policy\" first.",
       "condition": "Trigger condition",
       "condQuotaFull": "Active model quota pool full (issue.quotaFull)",
       "condAnyFailure": "Any failure (prefills handoff/notify without error classification)",
