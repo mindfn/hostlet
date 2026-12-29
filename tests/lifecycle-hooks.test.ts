@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Adapter, StartInput } from '../src/core/types.ts';
 import type { TurnEndContext } from '../src/core/a2a-types.ts';
@@ -501,11 +499,13 @@ test('TurnContext, turn.ended followUp window, async isolation, frozen snapshots
 test('GET /api/hooks hides internal a2a callbacks & message.appended, exposes built-in content, and leaks no private persona or summary', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
-  const member = t.members.save({ name: 'SecretAnn', handle: 'secret-ann', adapter: 'echo' });
+  const member = t.members.save({
+    name: 'SecretAnn', handle: 'secret-ann', adapter: 'echo',
+    prompt: 'TOP_SECRET_MEMBER_PERSONA_ABC\n',
+  });
   const topic = t.topics.create({ title: 'Private topic' });
   t.topics.setSummary(topic.id, 'TOP_SECRET_TOPIC_SUMMARY_XYZ');
-  mkdirSync(join(t.home, 'prompts'), { recursive: true });
-  writeFileSync(join(t.home, 'prompts', 'secret-ann.md'), 'TOP_SECRET_MEMBER_PERSONA_ABC\n');
+  assert.ok(member.prompt);
 
   const res = await fetch(`${t.host.url}/api/hooks`);
   assert.equal(res.status, 200);

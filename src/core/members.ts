@@ -7,12 +7,13 @@ import { removePathSync } from '#platform';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import type { ConfigField } from './config-schema.ts';
+import { writeDocuments } from './documents.ts';
 import { ArgsError, HANDLED, HttpError, type Caller } from './entry.ts';
 import type { Home } from './home.ts';
 import { array, object, type FromSchema } from './ops.ts';
 import { memberSchema } from './types.ts';
 import type { ApprovalInput, Member, Message, Sender } from './types.ts';
-import { newId, readJson, writeJson } from './util.ts';
+import { newId, readJson } from './util.ts';
 
 const { name, handle, avatarPath, color, enabled } = memberSchema.properties;
 const avatarPngInput = { type: ['string', 'null'], description: '方形 PNG 的 Base64，最长边 256 像素；null 清除，省略则保留' } as const;
@@ -36,11 +37,12 @@ export type Owner = FromSchema<typeof ownerOutput>;
 
 type PictureEdit = { avatarPng?: string | null };
 type OwnerEdit = Partial<Pick<Owner, 'name' | 'handle'>> & PictureEdit;
-type MemberFields = Omit<Partial<Member>, 'env' | 'options' | 'id' | 'name' | 'adapter' | 'key' | 'color' | 'avatarPath'> & PictureEdit & {
+type MemberFields = Omit<Partial<Member>, 'env' | 'options' | 'id' | 'name' | 'adapter' | 'key' | 'color' | 'avatarPath' | 'prompt'> & PictureEdit & {
   options?: Record<string, unknown> | null;
   env?: Record<string, string | null> | null;
   key?: string | null;
   color?: Member['color'] | null;
+  prompt?: string | null;
 };
 type MemberEdit = MemberFields & ({ id: string; name?: string; adapter?: string } | { id?: string; name: string; adapter: string });
 type StoredMember = Member & { avatarPng?: string };
@@ -229,7 +231,7 @@ export function membersPlugin(home: Home): Plugin {
         if (JSON.stringify(plugins.get(stored.id)?.stored) !== JSON.stringify(stored)) {
           const records = new Map([...plugins].map(([id, value]) => [id, value.stored]));
           records.set(stored.id, stored);
-          writeJson(pluginMembersFile, [...records.values()]);
+          writeDocuments(home, [{ path: pluginMembersFile, value: [...records.values()] }]);
         }
         plugins.set(stored.id, next);
         return next.profile.member;
@@ -257,10 +259,13 @@ export function membersPlugin(home: Home): Plugin {
       let picture = readPicture();
       const write = (next: Profile[]) => {
         // Write the image and the settings together. Only the image URL belongs in public member data.
-        writeJson(membersFile, next.map(({ member, picture }): StoredMember => {
-          const { avatarPath: _path, ...identity } = member;
-          return picture ? { ...identity, avatarPng: picture.png } : identity;
-        }));
+        writeDocuments(home, [{
+          path: membersFile,
+          value: next.map(({ member, picture }): StoredMember => {
+            const { avatarPath: _path, ...identity } = member;
+            return picture ? { ...identity, avatarPng: picture.png } : identity;
+          }),
+        }]);
         profiles = next;
       };
     ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{ key: 'owner.name', kind: 'string', default: '用户', managedBy: 'members.owner_set', label: { default: '你的名字', translations: { zh: '你的名字', en: 'Your name' } }, description: { default: '你的名字。成员在主题里看到的就是它。在「成员」页里改。', translations: { zh: '你的名字。成员在主题里看到的就是它。在「成员」页里改。', en: 'Your display name shown to members in topics. Edit on the Members page.' } } }] }));
@@ -290,10 +295,13 @@ export function membersPlugin(home: Home): Plugin {
       if (taken) throw new Error(`@${handle} 已经是「${taken.name}」的 @ 名，换一个`);
     };
     const prepareSave = ({
-      id, adapter, avatarPng, options: optionsInput, env: envInput, key: keyInput, color: colorInput, ...raw
+      id, adapter, avatarPng, options: optionsInput, env: envInput, key: keyInput, color: colorInput, prompt: promptInput, ...raw
     }: MemberEdit) => {
       const input = Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) as Partial<Member>;
       validateAppearance({ color: colorInput });
+      if (promptInput !== undefined && promptInput !== null && typeof promptInput !== 'string') {
+        throw new HttpError(400, '成员人设需要是字符串或 null');
+      }
       if (optionsInput !== undefined && optionsInput !== null) {
         if (Array.isArray(optionsInput) || typeof optionsInput !== 'object') throw new HttpError(400, '成员选项需要是对象');
         for (const key of Object.keys(optionsInput)) {
@@ -312,6 +320,7 @@ export function membersPlugin(home: Home): Plugin {
       if (id === OWNER_ID) throw new HttpError(400, '宿主所属人请用 members.owner_set 修改');
       const provided = id === undefined ? undefined : plugins.get(id);
       if (provided) {
+        if (promptInput !== undefined) throw new HttpError(400, '只有客户端成员才能设置人设');
         const name = input.name !== undefined ? input.name.trim() : provided.profile.member.name;
         const handle = input.handle !== undefined ? clean(input.handle) : provided.profile.member.handle;
         if (!name) throw new Error('名字不能为空');
@@ -390,6 +399,10 @@ export function membersPlugin(home: Home): Plugin {
         if (colorInput === null) delete member.color;
         else member.color = colorInput;
       }
+      if (promptInput !== undefined) {
+        if (promptInput === null || !promptInput.trim()) delete member.prompt;
+        else member.prompt = promptInput;
+      }
       if (!member.key) delete member.key;
       delete member.avatarPath;
       return { kind: 'agent' as const, existing, profile: withPicture(member, avatarPng === undefined ? existing?.picture : uploadedPicture) };
@@ -413,7 +426,7 @@ export function membersPlugin(home: Home): Plugin {
         if (input.avatarPng !== undefined) {
           const next = input.avatarPng === null ? null : profilePicture(input.avatarPng);
           if (input.avatarPng === null) removePathSync(ownerAvatarFile, { force: true });
-          else writeJson(ownerAvatarFile, input.avatarPng);
+          else writeDocuments(home, [{ path: ownerAvatarFile, value: input.avatarPng }]);
           picture = next;
           ownerNow = undefined;
         }
@@ -604,6 +617,7 @@ export function membersPlugin(home: Home): Plugin {
           key: { type: ['string', 'null'], description: '所选 API 密钥或客户端账号的编号；null 或留空清除，省略保留原值' },
           color: { ...color, type: ['string', 'object', 'null'], description: '成员的主题色（primary）或固定文字颜色；null 清除，省略保留原值' },
           avatarPng: avatarPngInput,
+          prompt: { type: ['string', 'null'], description: '成员专属人设提示词，仅对该成员在每段会话开头注入；null 或仅空白字符串清空，省略保留原值' },
           enabled: { ...enabled, description: '是否启用' },
         }),
         anyOf: [{ required: ['id'] }, { required: ['name', 'adapter'] }],
@@ -642,7 +656,7 @@ export function membersPlugin(home: Home): Plugin {
         const current = id ? service.get(id) : undefined;
         return current ? 'member:' + createHash('sha256').update(JSON.stringify(current)).digest('hex').slice(0, 24) : undefined;
       },
-      approval: ({ id, name, handle, adapter, enabled, options, env, key }) => {
+      approval: ({ id, name, handle, adapter, enabled, options, env, key, prompt }) => {
         const optionChanges = options === null
           ? ['清空全部选项']
           : options
@@ -663,6 +677,7 @@ export function membersPlugin(home: Home): Plugin {
           ...optionChanges,
           ...envChanges,
           ...(key !== undefined ? [key === null || !key ? '清空密钥或账号' : '密钥或账号已改'] : []),
+          ...(prompt !== undefined ? [prompt === null || !prompt.trim() ? '清空人设' : '修改人设'] : []),
           ...(enabled !== undefined ? [enabled ? '启用成员' : '停用成员'] : []),
         ];
         return { title: id ? '修改成员设置' : '添加成员', target: id ? memberLabel(id) : name, ...(changes.length ? { impact: changes.join('，') } : {}) };

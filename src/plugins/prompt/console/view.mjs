@@ -3,7 +3,6 @@ export default function (ui) {
   let promptMetrics = null;
   let stage = 0;
   let visible = false;
-  const personaReads = new WeakMap();
   /* The injection points and latest prompt metrics, each pushed in its query's shape; kept while the rules tab
      shows them. */
   const hookList = ui.resource('hooks');   /* the shell's resident list of injection points */
@@ -58,41 +57,9 @@ export default function (ui) {
     };
   }
 
-  function personaFields(context) {
-    if (!context?.member?.id || ui.signal.aborted) return [];
-    let fields = personaReads.get(context);
-    if (!fields) {
-      fields = [];
-      personaReads.set(context, fields);
-      const form = ui.dialogState();
-      ui.request('GET', '/api/prompts/persona?member=' + encodeURIComponent(context.member.id)).then(function (persona) {
-        if (ui.signal.aborted || !persona) return;
-        const visible = !!form && ui.dialogState() === form;
-        if (visible) ui.syncDialog();
-        fields.push({
-          id: 'hl-m-persona',
-          label: ui.t('personaLabel'),
-          area: true,
-          rows: 5,
-          value: persona.text,
-          original: persona.text,
-          help: ui.t('personaHelp', persona.file),
-          save: function (value) {
-            return ui.request('PUT', '/api/prompts/file', { edit: 'persona', member: context.member.id, text: value });
-          },
-        });
-        if (visible) ui.render('personaFields');
-      }, function (error) {
-        if (!!form && ui.dialogState() === form && !ui.signal.aborted) ui.fail(error);
-      });
-    }
-    return fields;
-  }
-
   return {
     models: {
       rules: rules,
-      personaFields: personaFields,
     },
     actions: {
       stage(d) {

@@ -10,9 +10,9 @@ import type { Section } from './opening.ts';
 import { openingTopicBlocks, summaryRefresh, summarySnapshot, type SummarySnapshot } from './summary-context.ts';
 
 /**
- * What members are told. Member-level text is put together once per session from plain files under
- * `prompts/`; turn-level text is the topic's new messages with the sender's name on each. Nothing else is
- * injected: what a member wants to know beyond that, it asks for.
+ * What members are told. Member-level text is put together once per session from shared `prompts/rules.md` and
+ * each member's `prompt` config; turn-level text is the topic's new messages with the sender's name on each. Nothing
+ * else is injected: what a member wants to know beyond that, it asks for.
  */
 const ATTRIBUTION_RULES = [
   '- 起草或修改 RFC、方案、评审或主题摘要时，在自己新增或修改的阶段结论旁署名。',
@@ -191,10 +191,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const ruleLines = new Set(rules.split(/\r?\n/).map((line) => line.trim()));
         const attribution = (en ? ATTRIBUTION_RULES_EN : ATTRIBUTION_RULES).filter((line) => !ruleLines.has(line));
         const persona = target
-          ? readPrompt(home.path('prompts', `${target.member.handle}.md`))
+          ? (target.member.prompt ?? '').trim()
           : (en
-            ? '(Member persona: prompts/<handle>.md — injected only for that member when non-empty)'
-            : '（成员专属人设：位于 prompts/<@名>.md，仅对该成员注入，未填写时不带）');
+            ? '(Member persona: stored in member config — injected only for that member when non-empty)'
+            : '（成员专属人设：保存在成员配置中，仅对该成员在会话开头注入，未填写时不带）');
         return [
           {
             key: 'identity',
@@ -268,7 +268,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
         get: () => ({
           title: '身份、环境锚点、平台说明、共同规则、这个成员的人设',
-          when: '每段会话开头。人设是数据目录 prompts/<@名>.md，没写就不带。',
+          when: '每段会话开头。人设保存在成员配置中，没写就不带。',
           content: sessionSegments(currentLang()).map((p) => p.text).filter(Boolean).join('\n\n'),
           actions: [{
             label: '编辑共同规则', icon: 'edit',
@@ -608,16 +608,15 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           };
         },
       }));
-      // The two files the owner writes: the rules every member shares, and one member's persona.
+      // Shared rules live in prompts/rules.md; each agent member's persona lives on its member config (`member.prompt`).
       ctx.effect(entry.op({
-        name: 'members.persona', about: '查看一个成员的人设及其文件路径。',
+        name: 'members.persona', about: '查看一个成员的人设。',
         input: object({ member: { type: 'string', member: true, description: '要查看人设的成员' } }, ['member']),
         http: ['GET', '/api/prompts/persona'], agent: true,
         run({ member: id }: { member: string }) {
           const member = members.get(id);
           if (!member) throw new HttpError(404, '没有这个成员');
-          const file = home.path('prompts', `${member.handle}.md`);
-          return { text: readText(file), file };
+          return { text: member.prompt ?? '' };
         },
       }));
       ctx.effect(entry.op({
@@ -629,15 +628,24 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }, ['edit', 'text']),
         http: ['PUT', '/api/prompts/file'], agent: 'approve',
         validate({ edit, member: id }) {
-          if (edit === 'persona' && !id) throw new ArgsError('改人设时需要指定 member');
-          if (edit === 'persona' && !members.get(id!)) throw new HttpError(404, '没有这个成员');
+          if (edit === 'persona') {
+            if (!id) throw new ArgsError('改人设时需要指定 member');
+            const member = members.get(id);
+            if (!member) throw new HttpError(404, '没有这个成员');
+            if (member.kind !== 'agent') throw new HttpError(400, '只有客户端成员才能设置人设');
+          }
         },
         approval: ({ edit }, asked) => edit === 'rules'
           ? { title: '替换共同规则' } : { title: '替换成员人设', target: asked.member },
         run({ edit, member: id = '', text }: { edit: 'rules' | 'persona'; member?: string; text: string }) {
-          const member = edit === 'persona' ? members.get(id) : undefined;
-          if (edit === 'persona' && !member) throw new HttpError(404, '没有这个成员');
-          writeFileSync(member ? home.path('prompts', `${member.handle}.md`) : rulesFile, text);
+          if (edit === 'persona') {
+            const member = members.get(id);
+            if (!member) throw new HttpError(404, '没有这个成员');
+            if (member.kind !== 'agent') throw new HttpError(400, '只有客户端成员才能设置人设');
+            members.save({ id: member.id, prompt: text.trim() ? text : null });
+            return;
+          }
+          writeFileSync(rulesFile, text);
         },
       }));
     },

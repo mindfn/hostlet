@@ -93,7 +93,7 @@ function hlMemberRenderPopup(popup) {
 function hlMemberBuildFields(popup) {
   const edit = popup.memberEdit, m = edit.member;
   dlgSync();
-  const current = new Map((popup.baseFields || []).filter(function (f) { return f.id; }).map(function (f) { return [f.id, f]; }));
+  const current = new Map((popup.fields || []).filter(function (f) { return f.id; }).map(function (f) { return [f.id, f]; }));
   const clients = edit.clients || HLP.adapters || [];
   const capabilities = hlMemberCapabilities(edit, edit.adapter);
   const protocols = capabilities?.keys || [];
@@ -121,10 +121,11 @@ function hlMemberBuildFields(popup) {
     where.footTone = 'danger';
     where.links = [{ label: tc('hl.common.refresh'), act: 'hlMemberRefresh' }];
   }
-  const base = ['hl-m-name', 'hl-m-handle', 'hl-m-photo', 'hl-m-color'].map(function (id) { return current.get(id); })
-    .concat(client, hasCredentials ? [key] : [], [{ block: { type: 'component', use: 'configForm', props: '$.memberConfigForm' } }]);
+  const persona = current.get('hl-m-persona');
+  const nextFields = ['hl-m-name', 'hl-m-handle', 'hl-m-photo', 'hl-m-color'].map(function (id) { return current.get(id); })
+    .concat(client, hasCredentials ? [key] : [], [{ block: { type: 'component', use: 'configForm', props: '$.memberConfigForm' } }], persona ? [persona] : []);
   if (clients.length) current.get('hl-m-photo').avatar.lead.icon = clients.find(function (a) { return a.name === edit.adapter; })?.icon;   /* shown until a picture is chosen */
-  popup.baseFields.splice(0, popup.baseFields.length, ...base);
+  popup.fields.splice(0, popup.fields.length, ...nextFields);
 }
 async function hlMemberEditSave(popup) {
   const edit = popup.memberEdit;
@@ -144,6 +145,10 @@ async function hlMemberEditSave(popup) {
     const name = fields.get('hl-m-name').value.trim(), handle = fields.get('hl-m-handle').value.trim();
     if (!name || !handle) return false;
     const photo = hlAvatarPng(fields.get('hl-m-photo')), color = fields.get('hl-m-color');
+    const persona = fields.get('hl-m-persona');
+    const promptValue = persona ? persona.value : '';
+    const promptOriginal = persona ? persona.original : '';
+    const promptChanged = !!persona && promptValue !== promptOriginal && (promptValue.trim() !== '' || promptOriginal.trim() !== '');
     const key = fields.get('hl-m-key')?.value ?? edit.key;
     const values = edit.configDetail ? cfValues(edit.configDetail) : {};
     const configFields = edit.configDetail?.fields || [];
@@ -178,6 +183,7 @@ async function hlMemberEditSave(popup) {
         const changes = { name: name, handle: handle, avatarPng: photo };
         if (color.value !== color.original) changes.color = { primary: color.value };
         else if (member.color) changes.color = member.color;
+        if (promptValue.trim()) changes.prompt = promptValue;
         const env = hasEnvField ? formEnv : undefined;
         await hlMemberSave(member, Object.assign(changes, { adapter: edit.adapter, options: next, key: key, env: env }));
         toast(tc('hl.members.addedToast', name));
@@ -188,6 +194,7 @@ async function hlMemberEditSave(popup) {
         if (photo !== undefined) patch.avatarPng = photo;
         if (color.value !== color.original) patch.color = { primary: color.value };
         if (key !== (member.key || '')) patch.key = key || null;
+        if (promptChanged) patch.prompt = promptValue.trim() ? promptValue : null;
         patch.env = hasEnvField && formEnv && Object.keys(formEnv).length ? formEnv : null;
         await hlFetch('POST', '/api/members', patch);
       }
@@ -198,6 +205,7 @@ async function hlMemberEditSave(popup) {
       if (photo !== undefined) patch.avatarPng = photo;
       if (color.value !== color.original) patch.color = { primary: color.value };
       if (key !== (member.key || '')) patch.key = key || null;
+      if (promptChanged) patch.prompt = promptValue.trim() ? promptValue : null;
 
       const baseOptions = member.options && typeof member.options === 'object' ? member.options : {};
       const optionsPatch = {};
@@ -256,14 +264,6 @@ async function hlMemberEditSave(popup) {
         await hlFetch('POST', '/api/members', patch);
       }
     }
-    for (const field of popup.fields) {
-      if (field.save && field.value !== field.original) {
-        if (!popup.fields.includes(field)) continue;
-        const value = field.value;
-        await field.save(value);
-        field.original = value;
-      }
-    }
     edit.closed = true;
     if (typeof cfResetPrefix === 'function') cfResetPrefix('member-edit:' + edit.editId + ':');
   } finally {
@@ -309,34 +309,24 @@ function hlMemberOpenForm(m, opts) {
     clients: HLP.adapters || null, allKeys: null, keysReading: null,
     metaPromise: null, configDetail: null,
   };
+  const originalPrompt = m.prompt || '';
   const popup = {
     title: creating ? tc('hl.members.addTitle', opts?.adapterTitle || m.adapter) : tc('hl.members.editTitle', m.name),
     ok: tc('hl.common.save'), form: 'hlMemberEdit', wide: true,
     text: creating ? tc('hl.members.addText') : tc('hl.members.editText'),
     body: '',
-    baseFields: [
+    fields: [
       { id: 'hl-m-name', label: tc('hl.common.name'), value: m.name, original: m.name, req: true },
       { id: 'hl-m-handle', label: tc('hl.common.handle'), value: m.handle, original: m.handle, req: true },
       photo,
       { id: 'hl-m-color', label: tc('hl.members.colorLabel'), value: original, original: original,
-        control: { type: 'color', id: '@id', value: '@value', label: '@label', slots: 'name', input: 'hlMemberColor' } }
+        control: { type: 'color', id: '@id', value: '@value', label: '@label', slots: 'name', input: 'hlMemberColor' } },
+      { id: 'hl-m-persona', label: tc('hl.members.personaLabel'), value: originalPrompt, original: originalPrompt,
+        area: true, rows: 5, help: tc('hl.members.personaHelp') }
     ],
     memberEdit: edit,
     on: function () { return hlMemberEditSave(popup); }
   };
-  const fieldContext = { member: m };
-  Object.defineProperty(popup, 'fields', {
-    get: function () {
-      if (creating) return this.baseFields;
-      const sources = pdlSlotDef('member.edit.fields')?.from || [];
-      return this.baseFields.concat(sources.flatMap(function (source) {
-        if (!source.vm || source.hidden) return [];
-        if (source.plugin) pdlPluginNeed(source.plugin);
-        return vmRead(source.vm, fieldContext) || [];
-      }));
-    },
-    configurable: true,
-  });
   Object.defineProperty(popup, 'memberConfigForm', { get: function () { return edit.configDetail ? cfModel(edit.configDetail) : null; }, configurable: true });
   dialog(popup);
   const optionsPromise = hlMemberReadOptions(popup, snapshot.adapter, snapshot.key || '');

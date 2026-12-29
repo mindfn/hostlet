@@ -132,7 +132,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
     Object.assign(PDL_LAYOUT, pdl.layout);
     Object.assign(PDL_SPACES, pdl.spaces);
     Object.assign(PDL_PAGES, pdl.pages);
-    Object.assign(PDL_SLOTS, JSON.parse(JSON.stringify({ 'nav.workspace': pdl.slots['nav.workspace'], 'nav.settings': pdl.slots['nav.settings'], 'ext.kinds': pdl.slots['ext.kinds'], 'member.edit.fields': pdl.slots['member.edit.fields'] })));
+    Object.assign(PDL_SLOTS, JSON.parse(JSON.stringify({ 'nav.workspace': pdl.slots['nav.workspace'], 'nav.settings': pdl.slots['nav.settings'], 'ext.kinds': pdl.slots['ext.kinds'] })));
     ['chat', 'system', 'plans', 'plugins', 'member'].forEach((route) => PAGES[route] = () => {});
     PLUG_ROUTES.set('plans', { space: 'workspace', item: true });
     if (!${withTopicViews}) ENGINE_PARTS.addressParam = (route, args) => route === 'chat' ? 'top_here' : args.p;
@@ -815,7 +815,6 @@ test('member edit opens immediately, loads options asynchronously, preserves dra
     globalThis.__pending = new Map();
     globalThis.__saved = [];
     hlFetch = (method, path, body) => {
-      if (method === 'GET' && path.startsWith('/api/prompts/persona')) return Promise.resolve({ text: 'Be helpful.', file: 'persona.md' });
       if (method === 'GET' && path.startsWith('/api/adapters/devin/options')) {
         let resolve, reject;
         const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
@@ -1132,7 +1131,6 @@ test('member edit scopes retries to current account and settles credentials and 
       { id: 'key_b', protocol: 'openai', name: 'Key B' },
     ]);
     hlFetch = (method, path, body) => {
-      if (method === 'GET' && path.startsWith('/api/prompts/persona')) return Promise.resolve(null);
       if (method === 'GET' && path.startsWith('/api/adapters/opencode/options')) {
         let resolve, reject;
         const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
@@ -1209,10 +1207,14 @@ test('member edit scopes retries to current account and settles credentials and 
   assert.deepEqual(settledB.suggestions.map((s: Record<string, any>) => s.value), ['B/only']);
 });
 
-test('member edit keeps draft and settles in-flight options when persona save fails after member save', async () => {
+test('member form edits persona atomically in one POST /api/members, supports create mode, preserves CRLF, and keeps draft on save failure', async () => {
   const nav = consoleNav(true);
-  nav.load('app/config-form.js');
-  mountConsolePlugin(nav, 'prompt');
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'app/config-form.js');
+
+  // The legacy member.edit.fields slot and prompt plugin persona insert are completely retired.
+  assert.equal('member.edit.fields' in pdl.slots, false);
+  assert.equal(((promptPdl as { inserts?: Array<{ id?: string; anchor?: string }> }).inserts || []).some((one) => one.id === 'persona' || one.anchor === 'member.edit.fields'), false);
+
   nav.run(`
     render = () => {};
     markDirty = () => {};
@@ -1222,35 +1224,94 @@ test('member edit keeps draft and settles in-flight options when persona save fa
     dialog = (spec) => { S.dialog = spec; };
     HL.members = [{
       id: 'm_persona', kind: 'agent', name: 'Persona', handle: 'persona', adapter: 'devin', key: '', enabled: true,
-      options: { model: 'old-model' }, env: {},
+      options: { model: 'old-model' }, env: {}, prompt: 'line1\\r\\nline2\\r\\n',
     }];
-    HLP.adapters = [{ name: 'devin', title: 'Devin', capabilities: { keys: [], account: true, command: 'devin acp' } }];
+    HLP.adapters = [
+      { name: 'devin', title: 'Devin', capabilities: { keys: [], account: true, command: 'devin acp' } },
+      { name: 'claude', title: 'Claude', capabilities: { keys: [], account: true, command: 'claude' } },
+    ];
     ENGINE_PARTS.memberCredentials = { list: async () => [] };
     globalThis.__pendingOpts = null;
+    globalThis.__requests = [];
     globalThis.__savedMembers = [];
-    globalThis.__personaCalls = 0;
-    globalThis.__failPersona = true;
+    globalThis.__failSave = false;
     hlFetch = (method, path, body) => {
-      if (method === 'GET' && path.startsWith('/api/prompts/persona')) return Promise.resolve({ text: 'old persona', file: 'persona.md' });
+      globalThis.__requests.push({ method, path });
       if (method === 'GET' && path.startsWith('/api/adapters/devin/options')) {
-        return new Promise((resolve) => { globalThis.__pendingOpts = resolve; });
+        if (globalThis.__holdOpts) return new Promise((resolve) => { globalThis.__pendingOpts = resolve; });
+        return Promise.resolve([]);
       }
+      if (method === 'GET' && path.startsWith('/api/adapters/claude/options')) return Promise.resolve([]);
       if (method === 'POST' && path === '/api/members') {
-        globalThis.__savedMembers.push(body);
+        globalThis.__savedMembers.push(pdlClone(body));
+        if (globalThis.__failSave) return Promise.reject(new Error('save failed'));
         return Promise.resolve(body);
-      }
-      if (method === 'PUT' && path === '/api/prompts/file') {
-        globalThis.__personaCalls++;
-        if (globalThis.__failPersona) return Promise.reject(new Error('persona write failed'));
-        return Promise.resolve({ ok: true });
       }
       return Promise.resolve(null);
     };
   `);
 
-  nav.run("globalThis.__openP = A.hlMemberEdit({ id: 'm_persona' })");
-  await Promise.resolve();
-  await Promise.resolve();
+  // 1. Create mode renders hl-m-persona synchronously, submits prompt in a single POST, and cancels cleanly without saving.
+  await nav.run("A.hlMemberAdd({ name: 'devin' })");
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), '');
+  nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value = 'Unsaved draft';");
+  nav.run("DIRTY.find((d) => d.form === 'hlMemberEdit').drop(); S.dialog = null;");
+  assert.equal(nav.run('globalThis.__savedMembers.length'), 0);
+
+  await nav.run("A.hlMemberAdd({ name: 'devin' })");
+  nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value = 'Created with persona';");
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog'), null);
+  assert.equal(nav.run('globalThis.__savedMembers.length'), 1);
+  assert.equal(nav.run('globalThis.__savedMembers[0].prompt'), 'Created with persona');
+
+  // 2. Edit mode hydrates m.prompt synchronously (zero /api/prompts/persona calls), preserves untouched CRLF via areaValue, and omits prompt when unchanged.
+  await nav.run("A.hlMemberEdit({ id: 'm_persona' })");
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'line1\r\nline2\r\n');
+  assert.equal(nav.run("areaValue('line1\\nline2\\n', areaBase(S.dialog.fields.find((f) => f.id === 'hl-m-persona')))"), 'line1\r\nline2\r\n');
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog'), null);
+  assert.equal(nav.run('globalThis.__savedMembers.length'), 1, 'unchanged member makes no POST');
+
+  // 3. Editing only persona sends a single minimal diff POST { id, prompt }; clearing sends { id, prompt: null }.
+  await nav.run("A.hlMemberEdit({ id: 'm_persona' })");
+  nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value = 'updated persona';");
+  await nav.run('dialogSubmit()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__savedMembers[1])')), {
+    id: 'm_persona',
+    prompt: 'updated persona',
+  });
+
+  await nav.run("A.hlMemberEdit({ id: 'm_persona' })");
+  nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value = '   ';");
+  await nav.run('dialogSubmit()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__savedMembers[2])')), {
+    id: 'm_persona',
+    prompt: null,
+  });
+
+  // 4. Switching adapter preserves edited persona draft in the dialog and submits it atomically; untouched persona is omitted so server keeps it.
+  await nav.run("A.hlMemberEdit({ id: 'm_persona' })");
+  nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value = 'kept across client switch';");
+  await nav.run("CHANGES.hlMemberClient({ target: { value: 'claude' } })");
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'kept across client switch');
+  await nav.run('dialogSubmit()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__savedMembers[3])')), {
+    id: 'm_persona',
+    adapter: 'claude',
+    options: {},
+    prompt: 'kept across client switch',
+    env: null,
+  });
+
+  await nav.run("A.hlMemberEdit({ id: 'm_persona' })");
+  await nav.run("CHANGES.hlMemberClient({ target: { value: 'claude' } })");
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run("Object.hasOwn(globalThis.__savedMembers[4], 'prompt')"), false, 'untouched persona omitted on adapter switch');
+
+  // 5. Failed atomic save keeps both model and persona draft, settles in-flight options cleanly, and retries in one POST.
+  nav.run('globalThis.__holdOpts = true; globalThis.__failSave = true;');
+  nav.run("globalThis.__openFail = A.hlMemberEdit({ id: 'm_persona' })");
   nav.run(`
     S.dialog.memberConfigForm;
     INPUTS.cfIn({ target: { value: 'private/with-persona', dataset: { p: S.dialog.memberEdit.configDetail.stateKey, k: 'model' }, removeAttribute() {} } });
@@ -1259,207 +1320,37 @@ test('member edit keeps draft and settles in-flight options when persona save fa
   `);
   await nav.run('globalThis.__sub1');
   assert.ok(nav.run('S.dialog'));
-  assert.match(String(nav.run('S.dialog.error')), /persona write failed/);
+  assert.match(String(nav.run('S.dialog.error')), /save failed/);
   assert.equal(nav.run('S.dialog.memberEdit.closed'), false);
   assert.equal(nav.run("cfValues(S.dialog.memberEdit.configDetail).model"), 'private/with-persona');
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'new persona');
 
-  // Options arriving after persona failure must settle cleanly without losing the draft.
   nav.run(`
     globalThis.__pendingOpts([
       { key: 'model', label: 'Model', kind: 'string', default: '', suggestions: [{ value: 'catalog/a', label: 'Catalog A' }] },
     ]);
   `);
-  await nav.run('globalThis.__openP');
+  await nav.run('globalThis.__openFail');
   const modelAfterFail = JSON.parse(nav.run("JSON.stringify(S.dialog.memberEdit.configDetail.fields.find((f) => f.key === 'model'))")) as Record<string, any>;
   assert.equal(modelAfterFail.refreshBusy, false);
   assert.deepEqual(modelAfterFail.suggestions.map((s: Record<string, any>) => s.value), ['catalog/a']);
   assert.equal(nav.run("cfValues(S.dialog.memberEdit.configDetail).model"), 'private/with-persona');
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'new persona');
 
-  // Retrying save persists the same new model (never old-model), succeeds persona, closes edit and clears draft.
-  nav.run('globalThis.__failPersona = false; globalThis.__sub2 = dialogSubmit();');
+  nav.run('globalThis.__failSave = false; globalThis.__sub2 = dialogSubmit();');
   await nav.run('globalThis.__sub2');
   assert.equal(nav.run('S.dialog'), null);
-  const saved = JSON.parse(nav.run('JSON.stringify(globalThis.__savedMembers)')) as Record<string, any>[];
-  assert.equal(saved.length, 2);
-  assert.equal(saved[1]!.options.model, 'private/with-persona');
-  assert.equal(nav.run('globalThis.__personaCalls'), 2);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__savedMembers[6])')), {
+    id: 'm_persona',
+    prompt: 'new persona',
+    options: { model: 'private/with-persona' },
+  });
   assert.equal(nav.run("CF_STATES.has('member-edit:m_persona:devin')"), false);
-});
-
-
-test('prompt persona field saves once, disappears while disabled, and never crosses dialogs', async () => {
-  const nav = consoleNav(true);
-  nav.load('app/config-form.js');
-  mountConsolePlugin(nav, 'prompt');
-  nav.run(`
-    render = () => {
-      globalThis.__renderCount = (globalThis.__renderCount || 0) + 1;
-      if (S.dialog?.fields?.some((f) => f.id === 'hl-m-persona') && globalThis.__shownResolve) {
-        const resolve = globalThis.__shownResolve;
-        globalThis.__shownResolve = null;
-        resolve(true);
-      }
-    };
-    markDirty = () => {};
-    hlEnsure = () => {};
-    getComputedStyle = () => ({ getPropertyValue: () => '#aabbcc' });
-    document.documentElement = {};
-    dialog = (spec) => { S.dialog = spec; };
-    HL.members = [
-      { id: 'm_a', kind: 'agent', name: 'A', handle: 'a', adapter: 'devin', key: '', enabled: true, options: {}, env: {} },
-      { id: 'm_b', kind: 'agent', name: 'B', handle: 'b', adapter: 'devin', key: '', enabled: true, options: {}, env: {} },
-    ];
-    HLP.adapters = [{ name: 'devin', title: 'Devin', capabilities: { keys: [], account: true, command: 'devin acp' } }];
-    ENGINE_PARTS.memberCredentials = { list: async () => [] };
-    globalThis.__personaReads = [];
-    globalThis.__personaPuts = [];
-    globalThis.__memberPosts = [];
-    globalThis.__shown = () => new Promise((resolve) => { globalThis.__shownResolve = resolve; });
-    hlFetch = (method, path, body) => {
-      if (method === 'GET' && path.startsWith('/api/prompts/persona')) {
-        return new Promise((resolve, reject) => globalThis.__personaReads.push({ path, resolve, reject }));
-      }
-      if (method === 'GET' && path.startsWith('/api/adapters/devin/options')) return Promise.resolve([]);
-      if (method === 'POST' && path === '/api/members') {
-        globalThis.__memberPosts.push(body);
-        return Promise.resolve(body);
-      }
-      if (method === 'PUT' && path === '/api/prompts/file') {
-        globalThis.__personaPuts.push(body);
-        return Promise.resolve({ ok: true });
-      }
-      return Promise.resolve(null);
-    };
-  `);
-
-  // Create mode never reads persona because the projected fields are just the stable base list.
-  await nav.run("A.hlMemberAdd({ name: 'devin' })");
-  nav.run('S.dialog.fields');
-  assert.equal(nav.run('globalThis.__personaReads.length'), 0);
-  nav.run('S.dialog = null');
-
-  // Edit mode reads once, keeps the same mutable field object, and an unchanged CRLF value has no PUT.
-  nav.run("globalThis.__openA = A.hlMemberEdit({ id: 'm_a' })");
-  nav.run('S.dialog.fields');
-  assert.equal(nav.run('globalThis.__personaReads.length'), 1);
-  nav.run(`
-    globalThis.__shownA = globalThis.__shown();
-    globalThis.__personaReads[0].resolve({ text: 'alpha\\r\\nbeta\\r\\n', file: 'personas/a.md' });
-  `);
-  await nav.run('globalThis.__shownA');
-  assert.equal(nav.run("S.dialog.fields.filter((f) => f && f.id === 'hl-m-persona').length"), 1);
-  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona') === S.dialog.fields.find((f) => f.id === 'hl-m-persona')"), true);
-  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'alpha\r\nbeta\r\n');
-  assert.match(String(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').help")), /personas\/a\.md/);
-  await nav.run('dialogSubmit()');
-  assert.equal(nav.run('S.dialog'), null);
-  assert.equal(nav.run('globalThis.__personaPuts.length'), 0);
-
-  // A dirty persona goes through the parent save path and its original is updated after a successful write.
-  nav.run("globalThis.__openA2 = A.hlMemberEdit({ id: 'm_a' })");
-  nav.run('S.dialog.fields');
-  assert.equal(nav.run('globalThis.__personaReads.length'), 2);
-  nav.run(`
-    globalThis.__shownA2 = globalThis.__shown();
-    globalThis.__personaReads[1].resolve({ text: 'alpha\\r\\nbeta\\r\\n', file: 'personas/a.md' });
-  `);
-  await nav.run('globalThis.__shownA2');
-  nav.run(`
-    globalThis.__fieldA = S.dialog.fields.find((f) => f.id === 'hl-m-persona');
-    globalThis.__fieldA.value = 'changed\\npersona\\n';
-  `);
-  await nav.run('dialogSubmit()');
-  assert.equal(nav.run('S.dialog'), null);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__personaPuts)')), [
-    { edit: 'persona', member: 'm_a', text: 'changed\npersona\n' },
-  ]);
-  assert.equal(nav.run('globalThis.__fieldA.original'), 'changed\npersona\n');
-
-  // Disabling the plugin removes the projected field from the open form, so its value cannot make a stale PUT.
-  nav.run("globalThis.__openA3 = A.hlMemberEdit({ id: 'm_a' })");
-  nav.run('S.dialog.fields');
-  assert.equal(nav.run('globalThis.__personaReads.length'), 3);
-  nav.run(`
-    globalThis.__shownA3 = globalThis.__shown();
-    globalThis.__personaReads[2].resolve({ text: 'before disable', file: 'personas/a.md' });
-  `);
-  await nav.run('globalThis.__shownA3');
-  nav.run(`
-    S.dialog.fields.find((f) => f.id === 'hl-m-persona').value = 'stale write';
-    hlPluginRemove('prompt');
-  `);
-  assert.equal(nav.run("S.dialog.fields.some((f) => f && f.id === 'hl-m-persona')"), false);
-  await nav.run('dialogSubmit()');
-  assert.equal(nav.run('globalThis.__personaPuts.length'), 1);
-
-  // Re-enabling registers the ordinary slot source again and reads through the fresh module instance.
-  mountConsolePlugin(nav, 'prompt');
-  nav.run("globalThis.__openA4 = A.hlMemberEdit({ id: 'm_a' })");
-  nav.run('S.dialog.fields');
-  assert.equal(nav.run('globalThis.__personaReads.length'), 4);
-  nav.run(`
-    globalThis.__shownA4 = globalThis.__shown();
-    globalThis.__personaReads[3].resolve({ text: 'after enable', file: 'personas/a.md' });
-  `);
-  await nav.run('globalThis.__shownA4');
-  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'after enable');
-
-  // A late read for a closed dialog is kept with that dialog's context and never appears in the replacement form.
-  nav.run(`
-    S.dialog = null;
-    globalThis.__openLate = A.hlMemberEdit({ id: 'm_a' });
-    S.dialog.fields;
-  `);
-  assert.equal(nav.run('globalThis.__personaReads.length'), 5);
-  nav.run(`
-    S.dialog = null;
-    globalThis.__openB = A.hlMemberEdit({ id: 'm_b' });
-    S.dialog.fields;
-  `);
-  assert.equal(nav.run('globalThis.__personaReads.length'), 6);
-  nav.run(`
-    globalThis.__shownB = globalThis.__shown();
-    globalThis.__personaReads[4].resolve({ text: 'late a', file: 'personas/a.md' });
-  `);
-  await nav.run('Promise.resolve()');
-  assert.equal(nav.run("S.dialog.fields.some((f) => f && f.id === 'hl-m-persona')"), false);
-  nav.run("globalThis.__personaReads[5].resolve({ text: 'current b', file: 'personas/b.md' })");
-  await nav.run('globalThis.__shownB');
-  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'current b');
-
-  // With no current dialog, late success does not sync/draw and late failure is not reported as a form error.
-  nav.run(`
-    globalThis.__syncCount = 0;
-    globalThis.__failCount = 0;
-    dlgSync = () => { globalThis.__syncCount++; };
-    hlFail = () => { globalThis.__failCount++; };
-    S.dialog = null;
-    globalThis.__openNullSuccess = A.hlMemberEdit({ id: 'm_a' });
-    S.dialog.fields;
-    S.dialog = null;
-  `);
-  assert.equal(nav.run('globalThis.__personaReads.length'), 7);
-  await flushConsolePromises();
-  nav.run('globalThis.__syncCount = 0; globalThis.__failCount = 0;');
-  const rendersBeforeNull = nav.run('globalThis.__renderCount') as number;
-  nav.run("globalThis.__personaReads[6].resolve({ text: 'null dialog success', file: 'personas/a.md' })");
-  await flushConsolePromises();
-  assert.equal(nav.run('globalThis.__syncCount'), 0);
-  assert.equal(nav.run('globalThis.__renderCount'), rendersBeforeNull);
-  assert.equal(nav.run('globalThis.__failCount'), 0);
-
-  nav.run(`
-    globalThis.__openNullFailure = A.hlMemberEdit({ id: 'm_a' });
-    S.dialog.fields;
-    S.dialog = null;
-  `);
-  assert.equal(nav.run('globalThis.__personaReads.length'), 8);
-  await flushConsolePromises();
-  nav.run('globalThis.__syncCount = 0; globalThis.__failCount = 0;');
-  nav.run("globalThis.__personaReads[7].reject(new Error('persona offline'))");
-  await flushConsolePromises();
-  assert.equal(nav.run('globalThis.__syncCount'), 0);
-  assert.equal(nav.run('globalThis.__failCount'), 0);
+  assert.equal(
+    nav.run("globalThis.__requests.some((r) => r.path.startsWith('/api/prompts/persona') || r.path === '/api/prompts/file')"),
+    false,
+    'member form never reads or writes prompt plugin endpoints',
+  );
 });
 
 test('managed config fields save through their declared business operation', async () => {

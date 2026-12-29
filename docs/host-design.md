@@ -216,7 +216,6 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 - 带模型目录的插件可用控制台组件 `modelInstallDialog` 展示设备环境、推荐选项和可选的自定义型号。组件负责选择与确认，插件提供候选模型、默认选择与安装操作。
 - `pdl.json` 用 `provides` 声明伴随模块登记的可选能力。成员表单读取凭据时，只加载声明了 `memberCredentials` 的片段。
 - `nav.settings` 和 `nav.workspace` 是普通入口插槽；插件 insert 可加入设置页入口或工作台操作。`inbox` 用 `nav.workspace` 提供角标入口，并声明自己的抽屉和动作；停用时一并撤销。
-- `member.edit.fields` 是普通 source-list 插槽；来源声明 `vm` 后，成员编辑框以该框稳定的 `{ member }` 上下文调用它取得稳定的可变字段数组，字段可带 `save(value)`，父级成员保存成功后只写已改字段，成功写入更新 `original`，插件卸下来源撤出且不单独注册保存路径。
 - 控制台片段可用 `documentTools` 声明同源模块、选区动作及支持的引用类型。阅读、文件树和内置产物查看器提供当前文档的来源、范围定位、回跳、事件流和按编号查成员或机主（`member(id)`，随 `members`、`owner` 推送更新）。查看器在读取原文前，请已登记的模块按引用编号提供当前来源和定位。模块在离开文档、停用插件或更换版本时撤下。
 - 工作台的产物概览、文件树的根目录和各文件夹列表按查询推送：`works`（范围是主题，即 `GET /api/topics/:id/works` 的行）、`works.roots`（范围是主题）、`works.files`（范围是 `queryScope({id, root, dir})`，即 `GET /api/topics/:id/files` 的行）。宿主在资源变化、主题改名或移动或进出垃圾桶、目录引用变化、查看器增减时，只重算受影响的范围（文件按路径落在哪些已打开的文件夹，概览按本主题、祖先和所引用的主题），主题已删时推空列表。`resource.changed` 仍推给控制台，但只作为「某资源新建、改动、移动或删除」的事实：草稿、选中、展开和页签跟着移动，打开中的文档正文由持有它的页面按需重读（正文体量不定，不走推送）；列表类不因它重读。打开中的文件只在推送的列表行里查看器能力变化时重读。Clay (@claude)。
 
@@ -754,7 +753,7 @@ manager.stop(scope, { force })
 | session 层 | 取决于起点：全新、交接、压缩后 | 第一轮输入 |
 | 回合层 | 这个成员上一轮之后的新消息和环境事件 | 每轮输入 |
 
-机主可以直接编辑数据目录的 `prompts/rules.md` 和 `prompts/<handle>.md`（例如 `prompts/astra.md`）。保存后，新会话读取改过的共同规则和人设。改了组装文字的插件代码，只需重载该插件。下一次 `turn.init` 会使用更新后的逐轮提示。每轮记录保留当时实际发出的文本（`8.3）。
+全员共同规则存放在数据目录的 `prompts/rules.md`，单成员人设收归 `members.json` 的成员 `prompt` 字段（成员表单与 `members.save` 一次原子保存，`members.prompt_set` 写共同规则文件或成员人设；Pollux (@pollux)）。保存后，新会话读取改过的共同规则和人设。改了组装文字的插件代码，只需重载该插件。下一次 `turn.init` 会使用更新后的逐轮提示。每轮记录保留当时实际发出的文本（`8.3）。
 
 新会话的身份段给出共享文档和主题摘要的短署名 `名字 (@handle)`。成员在自己新增或修改的阶段结论旁署名，修改他人文档或汇总进展时保留原作者署名和已完成的成果，按实际完成人写明归属。新生成的 `prompts/rules.md` 包含这两条约定，已有规则文件里缺少的条目由平台说明补充。普通聊天由宿主显示发送者，回复正文无需署名。
 
@@ -908,10 +907,10 @@ manager.stop(scope, { force })
 ~/.hostlet/
   .env                   需要重启才生效的少数几项
   settings.json          核心配置，运行期可改
-  members.json           成员
+  members.json           成员（含各成员人设 prompt）
   plugins.json           已安装外部插件、版本与安装来源
   secrets/               密钥，单独一个目录，只有本人可读；核心和每个插件各一个文件
-  prompts/               协作规则、各成员人设
+  prompts/               全员协作规则（rules.md）
   skills/
   topics/<id>/           主题目录：topic.json、summary.md、artifacts/、tmp/、channel.jsonl 与 traces/<turnId>.jsonl
   plugins/<id>/          外部插件的安装包；覆盖内置插件的代码在 .override/

@@ -1078,6 +1078,8 @@
      "avatarLabel": "头像",
      "pickAvatar": "选择头像",
      "colorLabel": "代表色",
+     "personaLabel": "人设",
+     "personaHelp": "只有这个成员在每段会话开头会收到：它的角色、说话方式、要守的规矩。保存后新开始的会话生效。",
      "ownerNameHelp": "成员在主题里看到的你的名字。",
      "ownerHandleHelp": "成员用它来找你：在回复里另起一行，以 @这个名字 开头。不能和成员的 @ 名一样。",
      "avatarReading": "正在读取头像，请稍候",
@@ -2614,6 +2616,8 @@
      "avatarLabel": "Avatar",
      "pickAvatar": "Choose avatar",
      "colorLabel": "Representative color",
+     "personaLabel": "Persona",
+     "personaHelp": "Sent only to this member at session start: role, style, and rules. Takes effect on new sessions.",
      "ownerNameHelp": "Your display name shown to members in topics.",
      "ownerHandleHelp": "Members call you by starting a line with @this-handle. Must differ from member handles.",
      "avatarReading": "Reading avatar, please wait",
@@ -3928,9 +3932,6 @@
     "cardinality": "keyed",
     "label": "t:hl.pdl.s043",
     "scope": "page"
-   },
-   "member.edit.fields": {
-    "from": []
    }
   },
   "views": {

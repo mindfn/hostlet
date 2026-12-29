@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { revealCommand } from '#platform';
@@ -1237,16 +1237,29 @@ test('signals: a topic follows a feed; what arrives can be marked, dropped or gi
   await t.close();
 });
 
-test('a member\'s persona is read and written through the prompt plugin and reaches the member when a session opens', async () => {
+test('a member\'s persona is stored in member config, read/written through the prompt plugin, survives handle renames, and reaches new sessions', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  const persona = async () => (await (await fetch(`${t.host.url}/api/prompts/persona?member=${ann.id}`)).json()) as { text: string; file: string };
-  assert.equal((await persona()).text, '');
+  const persona = async () => (await (await fetch(`${t.host.url}/api/prompts/persona?member=${ann.id}`)).json()) as Record<string, unknown>;
+  assert.deepEqual(await persona(), { text: '' });
   const source = '\n  说话简短，先给结论。  \n\n';
-  await fetch(`${t.host.url}/api/prompts/file`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ edit: 'persona', member: ann.id, text: source }) });
-  assert.equal((await persona()).text, source);
-  const opening = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n');
+  const res = await fetch(`${t.host.url}/api/prompts/file`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ edit: 'persona', member: ann.id, text: source }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await persona(), { text: source });
+  assert.equal(t.members.get(ann.id)?.prompt, source);
+  assert.equal(existsSync(join(t.home, 'prompts', 'ann.md')), false);
+
+  // Renaming handle keeps persona attached with zero file rename.
+  const renamed = t.members.save({ id: ann.id, handle: 'ann-new' });
+  assert.equal(renamed.prompt, source);
+  assert.deepEqual(await persona(), { text: source });
+  assert.equal(existsSync(join(t.home, 'prompts', 'ann-new.md')), false);
+
+  const opening = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: renamed })).systemPrompt.join('\n');
   assert.ok(opening.includes(source.trim()));
   assert.ok(!opening.includes(source));
   await t.close();
