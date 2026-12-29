@@ -242,7 +242,18 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     const fileCount = await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("file").files.length', returnByValue: true }, sidA);
     out.uploadInsideRootsAllowed = fileCount?.result?.value === 1;
 
-    // 10. Download attribution: active call -> saved in <topicADir>/tmp/browser; no active call -> user confirmation (not saved).
+    // 10. Causal download attribution:
+    //   10a) Timer-driven background download during an active lease (no user gesture, no Page.navigate) -> MUST NOT auto-save (`unattributed-download`).
+    const beforeTimerLen = downloadTelemetry.length;
+    await clientA.cdp('Runtime.evaluate', { expression: 'setTimeout(() => document.getElementById("dl").click(), 10); true' }, sidA);
+    for (let i = 0; i < 40; i++) {
+      if (downloadTelemetry.length > beforeTimerLen) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const timerRecord = downloadTelemetry.slice(beforeTimerLen).find((t) => t.action === 'user-confirmation');
+    out.timerDownloadNotAutoSaved = !!timerRecord && timerRecord.reason === 'unattributed-download';
+
+    //   10b) Causal Agent user-gesture action under active lease -> auto-saved in <topicADir>/tmp/browser.
     const beforeDlLen = downloadTelemetry.length;
     await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("dl").click(); true', userGesture: true }, sidA);
     for (let i = 0; i < 60; i++) {
@@ -254,6 +265,7 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     out.agentDownloadSaved = !!savedRecord && existsSync(savedRecord.savePath)
       && readFileSync(savedRecord.savePath, 'utf8') === 'agent-download-body';
 
+    //   10c) Download with no active lease -> user confirmation (`no-active-call`).
     await clientA.control('call.end', { callId: 'smoke-call-1' });
     const beforeUnattributed = downloadTelemetry.length;
     await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("dl").click(); true', userGesture: true }, sidA);

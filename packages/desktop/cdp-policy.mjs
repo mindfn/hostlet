@@ -4,7 +4,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 
 export const PERSIST_BROWSER_PARTITION = 'persist:browser';
 export const MAX_UNIX_SOCKET_BYTES = 100; // macOS sockaddr_un.sun_path limit is 104 bytes
@@ -196,15 +196,6 @@ export const CONTROL_OP_ALLOWLIST = Object.freeze(new Set([
   'setActiveTab',
 ]));
 
-export const INPUT_COMMANDS = Object.freeze(new Set([
-  'Input.dispatchDragEvent',
-  'Input.dispatchKeyEvent',
-  'Input.dispatchMouseEvent',
-  'Input.dispatchTouchEvent',
-  'Input.dispatchWheelEvent',
-  'Input.insertText',
-]));
-
 const ALLOWED_CHILD_TARGET_TYPES = Object.freeze(new Set([
   'iframe', 'worker', 'service_worker', 'shared_worker',
 ]));
@@ -308,11 +299,15 @@ export function canonicalPath(rawPath) {
   }
 }
 
+export function insideCanonicalRoot(canonTarget, canonRoot, pathSep = sep) {
+  if (typeof canonTarget !== 'string' || typeof canonRoot !== 'string' || !canonRoot || !canonTarget) return false;
+  if (canonTarget === canonRoot) return true;
+  const prefix = canonRoot.endsWith(pathSep) ? canonRoot : `${canonRoot}${pathSep}`;
+  return canonTarget.startsWith(prefix);
+}
+
 export function insideFileRoot(targetPath, rootPath) {
-  const canonTarget = canonicalPath(targetPath);
-  const canonRoot = canonicalPath(rootPath);
-  const rel = relative(canonRoot, canonTarget);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
+  return insideCanonicalRoot(canonicalPath(targetPath), canonicalPath(rootPath));
 }
 
 export function validatePathsInRoots(paths, roots) {

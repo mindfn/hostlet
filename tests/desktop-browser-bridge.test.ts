@@ -15,6 +15,7 @@ import {
   cdpCookieToElectron,
   CONTROL_OP_ALLOWLIST,
   electronCookieToCdp,
+  insideCanonicalRoot,
   insideFileRoot,
   isAllowedChildTarget,
   isAllowedPageUrl,
@@ -165,6 +166,8 @@ interface MockTabEntry {
   sessionId: string | null;
   childSessions: Map<string, { targetId: string | null; type: string; url: string }>;
   lastHumanInputAt: number;
+  lastAgentNavigation: { connId: number; callId: string; url: string; at: number } | null;
+  lastAgentGestureAction: { connId: number; callId: string; method: string; at: number } | null;
   getUrl: () => string;
   getTitle: () => string;
 }
@@ -200,6 +203,8 @@ function makeMockPool() {
       sessionId: null,
       childSessions: new Map(),
       lastHumanInputAt: 0,
+      lastAgentNavigation: null,
+      lastAgentGestureAction: null,
       getUrl() { return entry.url; },
       getTitle() { return entry.title; },
     };
@@ -450,11 +455,33 @@ test('file root containment blocks traversal, symlink escapes and sanitizes down
   assert.equal(validatePathsInRoots([join(topicDir, '..', 'outside', 'secret.txt')], [topicDir]).ok, false);
   assert.equal(validatePathsInRoots([`${insideFile}\0.png`], [topicDir]).ok, false);
 
-  // Distinct-case directories must NOT be blindly case-folded (protects case-sensitive APFS/Linux volumes).
-  const caseRoot = join(scratch, 'CaseTopic');
-  const caseOther = join(scratch, 'casetopic', 'secret.txt');
-  assert.equal(insideFileRoot(caseOther, caseRoot), false);
-  // Real canonicalization still matches an actual path on the mounted volume (e.g. Case-Insensitive APFS).
+  // Exact separator-based canonical comparison NEVER folds case (works identically on Windows, macOS & Linux).
+  assert.equal(insideCanonicalRoot('C:\\casetopic\\secret.txt', 'C:\\CaseTopic', '\\'), false);
+  assert.equal(insideCanonicalRoot('C:\\CaseTopic\\ok.txt', 'C:\\CaseTopic', '\\'), true);
+  assert.equal(insideCanonicalRoot('C:\\CaseTopicEvil\\ok.txt', 'C:\\CaseTopic', '\\'), false);
+  assert.equal(insideCanonicalRoot('D:\\CaseTopic\\ok.txt', 'C:\\CaseTopic', '\\'), false);
+  assert.equal(insideCanonicalRoot('/vol/casetopic/secret.txt', '/vol/CaseTopic', '/'), false);
+  assert.equal(insideCanonicalRoot('/vol/CaseTopic/ok.txt', '/vol/CaseTopic', '/'), true);
+
+  // Real created directories match the actual mounted volume's case-sensitivity semantics.
+  const realUpperDir = join(scratch, 'RealCaseDir');
+  const realLowerDir = join(scratch, 'realcasedir');
+  mkdirSync(realUpperDir, { recursive: true });
+  const upperFile = join(realUpperDir, 'ok.txt');
+  writeFileSync(upperFile, 'upper');
+  if (existsSync(realLowerDir)) {
+    // Case-insensitive volume (e.g. default APFS / NTFS): realpathSync.native resolves both to the same dir.
+    assert.equal(insideFileRoot(join(realLowerDir, 'ok.txt'), realUpperDir), true);
+    assert.equal(canonicalPath(join(realLowerDir, 'ok.txt')), canonicalPath(upperFile));
+  } else {
+    // Case-sensitive volume (e.g. Linux ext4 / case-sensitive APFS or NTFS): two distinct directories stay isolated!
+    mkdirSync(realLowerDir, { recursive: true });
+    const lowerSecret = join(realLowerDir, 'secret.txt');
+    writeFileSync(lowerSecret, 'lower');
+    assert.equal(insideFileRoot(lowerSecret, realUpperDir), false);
+    assert.equal(validatePathsInRoots([lowerSecret], [realUpperDir]).ok, false);
+  }
+
   const canonicalInside = canonicalPath(insideFile);
   const uploadCheck = validateTabCommand('DOM.setFileInputFiles', {
     nodeId: 1,
@@ -618,11 +645,13 @@ test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering,
   assert.deepEqual(await clientAOther.control('call.end', { callId: 'c1' }), { ok: false });
 
   // clientAOther starting a lease with the SAME callId ('c1') creates its own lease and triggers competing-calls on download!
+  await clientA.cdp('Page.navigate', { url: 'https://a.example/report.pdf' }, sidA);
+  const navDownload = { url: 'https://a.example/report.pdf', urlChain: ['https://a.example/report.pdf'], hasUserGesture: false };
   await clientAOther.control('call.begin', { callId: 'c1', tabId: tabA.tabId, roots: [topicADir] });
-  assert.equal(bridge.resolveDownloadAttribution(tabA).reason, 'competing-calls');
+  assert.equal(bridge.resolveDownloadAttribution(tabA, navDownload).reason, 'competing-calls');
   assert.deepEqual(await clientAOther.control('call.end', { callId: 'c1' }), { ok: true });
-  // After clientAOther ends its own 'c1', clientA's 'c1' is STILL intact!
-  assert.equal(bridge.resolveDownloadAttribution(tabA).attributed, true);
+  // After clientAOther ends its own 'c1', clientA's 'c1' is STILL intact and matches its Page.navigate download!
+  assert.equal(bridge.resolveDownloadAttribution(tabA, navDownload).attributed, true);
 
   await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [outsideFile] }, sidA), /outside authorized topic roots/i);
   const unnormalizedInside = join(topicADir, '..', 'topic-a', 'upload.txt');
@@ -633,28 +662,41 @@ test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering,
   assert.deepEqual(forwardedUpload.params.files, [canonicalPath(allowedFile)]);
   await clientA.cdp('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: topicADir }, sidA);
 
-  // 5. Download attribution: unambiguous -> attributed; human contention -> user confirmation; competing calls -> user confirmation; non-topic -> no-topic.
-  assert.equal(bridge.resolveDownloadAttribution(nonTopicHuman).attributed, false);
-  assert.equal(bridge.resolveDownloadAttribution(nonTopicHuman).reason, 'no-topic');
-  const attrOk = bridge.resolveDownloadAttribution(tabA);
-  assert.equal(attrOk.attributed, true);
-  assert.equal(attrOk.callId, 'c1');
+  // 5. Causal download attribution:
+  //   - non-topic -> no-topic
+  //   - unsolicited timer download during active lease (hasUserGesture: false, URL not navigated) -> unattributed-download!
+  //   - Page.navigate matching URL chain -> attributed!
+  //   - CDP user-gesture action + hasUserGesture: true -> attributed!
+  //   - human contention or competing calls -> user confirmation!
+  assert.equal(bridge.resolveDownloadAttribution(nonTopicHuman, navDownload).attributed, false);
+  assert.equal(bridge.resolveDownloadAttribution(nonTopicHuman, navDownload).reason, 'no-topic');
+  const timerDownload = { url: 'https://a.example/unsolicited.zip', urlChain: ['https://a.example/unsolicited.zip'], hasUserGesture: false };
+  assert.equal(bridge.resolveDownloadAttribution(tabA, timerDownload).attributed, false);
+  assert.equal(bridge.resolveDownloadAttribution(tabA, timerDownload).reason, 'unattributed-download');
+
+  const attrNav = bridge.resolveDownloadAttribution(tabA, navDownload);
+  assert.equal(attrNav.attributed, true);
+  assert.equal(attrNav.callId, 'c1');
+
+  await clientA.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left' }, sidA);
+  const gestureDownload = { url: 'https://a.example/clicked.bin', urlChain: ['https://a.example/clicked.bin'], hasUserGesture: true };
+  assert.equal(bridge.resolveDownloadAttribution(tabA, gestureDownload).attributed, true);
 
   // Concurrent human interaction on the same tab makes attribution ambiguous!
   tabA.lastHumanInputAt = Date.now() + 10;
-  const attrHuman = bridge.resolveDownloadAttribution(tabA);
+  const attrHuman = bridge.resolveDownloadAttribution(tabA, gestureDownload);
   assert.equal(attrHuman.attributed, false);
   assert.equal(attrHuman.reason, 'human-contention');
   tabA.lastHumanInputAt = 0;
 
   // Competing lease on the same connection/tab also makes attribution ambiguous!
   await clientA.control('call.begin', { callId: 'c2', tabId: tabA.tabId, roots: [topicADir] });
-  const attrCompeting = bridge.resolveDownloadAttribution(tabA);
+  const attrCompeting = bridge.resolveDownloadAttribution(tabA, gestureDownload);
   assert.equal(attrCompeting.attributed, false);
   assert.equal(attrCompeting.reason, 'competing-calls');
   await clientA.control('call.end', { callId: 'c2' });
   await clientA.control('call.end', { callId: 'c1' });
-  assert.equal(bridge.resolveDownloadAttribution(tabA).reason, 'no-active-call');
+  assert.equal(bridge.resolveDownloadAttribution(tabA, gestureDownload).reason, 'no-active-call');
   // Once clientA's lease ends, file upload on clientA is rejected again.
   await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA), /active call lease/i);
   await clientAOther.close();
@@ -758,11 +800,15 @@ test('browser-pool tracks real before-mouse-event adoption, protects adopted tab
       isAttached: () => this.attached,
       attach: () => { this.attached = true; },
       detach: () => { this.attached = false; },
-      sendCommand: async (method: string) => {
+      sendCommand: async (method: string, params: Record<string, unknown> = {}) => {
         if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: `t-${Math.random().toString(36).slice(2)}`, url: this.url, title: 'T' } };
-        if (method === 'Input.dispatchMouseEvent') {
-          // Simulate Chromium emitting before-mouse-event synchronously during CDP input dispatch.
-          this.emit('before-mouse-event', {}, { type: 'mouseDown' });
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+          // Simulate Chromium emitting before-mouse-event synchronously at the CDP coordinates.
+          this.emit('before-mouse-event', {}, { type: 'mouseDown', x: params.x, y: params.y });
+          if (params.x === 77) {
+            // Simulate an OVERLAPPING real human mouseDown at different coordinates while CDP dispatch is still in flight!
+            this.emit('before-mouse-event', {}, { type: 'mouseDown', x: 250, y: 180 });
+          }
         }
         return {};
       },
@@ -832,19 +878,22 @@ test('browser-pool tracks real before-mouse-event adoption, protects adopted tab
   const entry1 = pool.getEntry(meta1.tabId);
   pool.attachViewToHostWindow(meta1.tabId, hostWin);
 
-  // 1. CDP mouse click on visible tab must NOT adopt it (cdpInputInFlight filters it out).
+  // 1. Single CDP mouse click on visible tab matches its exact token and must NOT adopt it.
   await client.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left' }, meta1.sessionId);
   assert.equal(entry1.adoptedByHuman, false);
   assert.equal(entry1.lastHumanInputAt, 0);
 
-  // 2. Start an active call lease; trigger a download BEFORE human input -> unambiguously agent-saved.
+  // 2. Start an active call lease:
+  //   2a) Timer-driven download (no user gesture, no matching Page.navigate) -> MUST NOT auto-save (`unattributed-download`)!
   await client.control('call.begin', { callId: 'dl-1', tabId: meta1.tabId, roots: [topicDir] });
   const persistSess = sessions.get(PERSIST_BROWSER_PARTITION)!;
-  const makeDownloadItem = (name: string) => {
+  const makeDownloadItem = (name: string, hasUserGesture: boolean) => {
     const state = { savedTo: null as string | null, canceled: false };
     const item = Object.assign(new EventEmitter(), {
       getFilename: () => name,
       getURL: () => `https://a.example/${name}`,
+      getURLChain: () => [`https://a.example/${name}`],
+      hasUserGesture: () => hasUserGesture,
       getTotalBytes: () => 5,
       getReceivedBytes: () => 5,
       setSavePath: (p: string) => { state.savedTo = p; },
@@ -853,18 +902,28 @@ test('browser-pool tracks real before-mouse-event adoption, protects adopted tab
     return { item, state };
   };
 
-  const d1 = makeDownloadItem('agent.txt');
+  const dTimer = makeDownloadItem('timer.txt', false);
+  persistSess.emit('will-download', {}, dTimer.item, entry1.wc);
+  assert.equal(dTimer.state.savedTo, null);
+  assert.equal(dTimer.state.canceled, false);
+  assert.equal(telemetry.at(-1)?.action, 'user-confirmation');
+  assert.equal(telemetry.at(-1)?.reason, 'unattributed-download');
+
+  //   2b) Causal CDP click under active lease + hasUserGesture: true -> unambiguously agent-saved!
+  await client.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left' }, meta1.sessionId);
+  const d1 = makeDownloadItem('agent.txt', true);
   persistSess.emit('will-download', {}, d1.item, entry1.wc);
   assert.ok(d1.state.savedTo && insideFileRoot(d1.state.savedTo, topicDir));
   assert.equal(d1.state.canceled, false);
 
-  // 3. Real human mouseDown via Electron's `before-mouse-event` adopts the tab AND causes human-contention!
+  // 3. Overlapping real human mouseDown DURING an in-flight CDP mousePressed (x=77 triggers second mouseDown at 250,180)
+  //    MUST NOT be swallowed: it adopts the tab AND causes human-contention on subsequent download!
   await new Promise((r) => setTimeout(r, 15));
-  entry1.wc.emit('before-mouse-event', {}, { type: 'mouseDown' });
+  await client.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 77, y: 10, button: 'left' }, meta1.sessionId);
   assert.equal(entry1.adoptedByHuman, true);
   assert.ok(entry1.lastHumanInputAt > 0);
 
-  const d2 = makeDownloadItem('ambiguous.txt');
+  const d2 = makeDownloadItem('ambiguous.txt', true);
   persistSess.emit('will-download', {}, d2.item, entry1.wc);
   // Attribution is ambiguous -> MUST leave savePath unset for user confirmation and NOT cancel in non-smoke mode!
   assert.equal(d2.state.savedTo, null);

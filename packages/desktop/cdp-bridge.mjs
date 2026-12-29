@@ -19,6 +19,19 @@ import {
 const MAX_LINE_BYTES = 64 * 1024 * 1024;
 const AUTH_TIMEOUT_MS = 5_000;
 const DEFAULT_CALL_LEASE_TTL_MS = 6 * 60_000;
+const AGENT_GESTURE_METHODS = new Set([
+  'Input.dispatchMouseEvent',
+  'Input.dispatchKeyEvent',
+  'Input.dispatchTouchEvent',
+  'Input.dispatchDragEvent',
+]);
+const AGENT_GESTURE_WINDOW_MS = 5_000;
+const VISIBLE_HUMAN_CONTENTION_WINDOW_MS = 2_000;
+
+function normalizeHref(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  try { return new URL(raw).href; } catch { return raw; }
+}
 
 function keyMatches(candidate, expected) {
   if (typeof candidate !== 'string' || typeof expected !== 'string') return false;
@@ -117,18 +130,23 @@ export function createCdpBridge({
     return all;
   }
 
-  /** File operations on a CDP connection may ONLY use a single unambiguous lease owned by that same connection. */
-  function getActiveRootsForCommand(state, entry = null) {
+  function getActiveLeaseForCommand(state, entry = null) {
     const own = matchingLeasesOnConn(state, entry?.tabId ?? null);
     if (own.length !== 1) return null;
-    return own[0].roots;
+    return own[0];
+  }
+
+  /** File operations on a CDP connection may ONLY use a single unambiguous lease owned by that same connection. */
+  function getActiveRootsForCommand(state, entry = null) {
+    return getActiveLeaseForCommand(state, entry)?.roots ?? null;
   }
 
   /**
-   * Determine whether a Chromium `will-download` event on `entry` is unambiguously attributed
-   * to an active Agent tool call. Any ambiguity falls back to user confirmation.
+   * Determine whether a Chromium `will-download` event on `entry` is unambiguously caused by
+   * an active Agent tool call. Mere time overlap with a lease, timer-driven page downloads,
+   * or any human input contention fall back to user confirmation.
    */
-  function resolveDownloadAttribution(entry) {
+  function resolveDownloadAttribution(entry, downloadInfo = {}) {
     if (!entry || !entry.topicId) {
       return { attributed: false, reason: 'no-topic' };
     }
@@ -139,12 +157,43 @@ export function createCdpBridge({
     if (leases.length === 0) return { attributed: false, reason: 'no-active-call' };
     if (leases.length > 1) return { attributed: false, reason: 'competing-calls' };
     const [lease] = leases;
-    if (!entry.ephemeral && (entry.lastHumanInputAt ?? 0) >= lease.startedAt) {
+    const now = Date.now();
+    const lastHuman = entry.lastHumanInputAt ?? 0;
+    if (!entry.ephemeral && lastHuman > 0 && (
+      lastHuman >= lease.startedAt
+      || (entry.mode !== 'parked' && (now - lastHuman) < VISIBLE_HUMAN_CONTENTION_WINDOW_MS)
+    )) {
       return { attributed: false, reason: 'human-contention' };
     }
     if (!Array.isArray(lease.roots) || lease.roots.length === 0) {
       return { attributed: false, reason: 'no-roots' };
     }
+
+    // Require explicit causal evidence tying this download to a CDP action executed under THIS lease.
+    const chain = Array.isArray(downloadInfo.urlChain) && downloadInfo.urlChain.length > 0
+      ? downloadInfo.urlChain.map(normalizeHref)
+      : (downloadInfo.url ? [normalizeHref(downloadInfo.url)] : []);
+    const nav = entry.lastAgentNavigation;
+    const navMatch = !!nav
+      && nav.connId === lease.connId
+      && nav.callId === lease.callId
+      && nav.at >= lease.startedAt
+      && nav.url !== ''
+      && chain.includes(nav.url);
+
+    const gesture = entry.lastAgentGestureAction;
+    const gestureMatch = downloadInfo.hasUserGesture === true
+      && !!gesture
+      && gesture.connId === lease.connId
+      && gesture.callId === lease.callId
+      && gesture.at >= lease.startedAt
+      && (now - gesture.at) <= AGENT_GESTURE_WINDOW_MS
+      && (entry.ephemeral || lastHuman < gesture.at);
+
+    if (!navMatch && !gestureMatch) {
+      return { attributed: false, reason: 'unattributed-download' };
+    }
+
     return {
       attributed: true,
       callId: lease.callId,
@@ -416,6 +465,30 @@ export function createCdpBridge({
       return {};
     }
 
+    // Record causal evidence on `entry` when an active lease on THIS connection issues a navigation or user-gesture command.
+    const activeLease = getActiveLeaseForCommand(state, entry);
+    if (activeLease) {
+      const now = Date.now();
+      if (method === 'Page.navigate' && typeof forwardedParams.url === 'string') {
+        entry.lastAgentNavigation = {
+          connId: state.id,
+          callId: activeLease.callId,
+          url: normalizeHref(forwardedParams.url),
+          at: now,
+        };
+      } else if (
+        AGENT_GESTURE_METHODS.has(method)
+        || ((method === 'Runtime.evaluate' || method === 'Runtime.callFunctionOn') && forwardedParams.userGesture === true)
+      ) {
+        entry.lastAgentGestureAction = {
+          connId: state.id,
+          callId: activeLease.callId,
+          method,
+          at: now,
+        };
+      }
+    }
+
     return await pool.sendTabCommand(entry, method, forwardedParams, childSessionId);
   }
 
@@ -657,10 +730,10 @@ export function createCdpBridge({
       server = null;
       await new Promise((resolve) => s.close(() => resolve()));
     }
-    if (platform !== 'win32' && shouldUnlink) {
+    if (platform !== 'win32' && shouldUnlink && expectedIno != null) {
       try {
         const st = lstatSync(socketPath);
-        if (st.isSocket() && (expectedIno == null || st.ino === expectedIno)) {
+        if (st.isSocket() && st.ino === expectedIno) {
           rmSync(socketPath, { force: true });
         }
       } catch {}

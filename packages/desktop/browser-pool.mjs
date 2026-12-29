@@ -5,7 +5,6 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  INPUT_COMMANDS,
   isAllowedPageUrl,
   isAllowedSubresourceUrl,
   isWebUrl,
@@ -79,7 +78,12 @@ export function createBrowserPool({
     targetSession.on('will-download', (_event, item, webContents) => {
       const tabId = wcToTabId.get(webContents);
       const entry = tabId != null ? entries.get(tabId) : null;
-      const attribution = bridge?.resolveDownloadAttribution(entry) ?? { attributed: false, reason: 'no-bridge' };
+      const downloadInfo = {
+        url: item.getURL?.() ?? '',
+        urlChain: typeof item.getURLChain === 'function' ? item.getURLChain() : [],
+        hasUserGesture: typeof item.hasUserGesture === 'function' ? !!item.hasUserGesture() : false,
+      };
+      const attribution = bridge?.resolveDownloadAttribution(entry, downloadInfo) ?? { attributed: false, reason: 'no-bridge' };
 
       if (!attribution.attributed) {
         const telemetry = {
@@ -205,20 +209,43 @@ export function createBrowserPool({
       if (!isAllowedPageUrl(url)) event.preventDefault();
     });
 
+    const consumeExpectedCdpInput = (kind, coords) => {
+      const pending = entry.pendingCdpInputs;
+      if (!pending || pending.length === 0) return false;
+      for (let i = 0; i < pending.length; i++) {
+        const tok = pending[i];
+        if (tok.kind !== kind) continue;
+        if (kind === 'mouseDown' && coords && Number.isFinite(coords.x) && Number.isFinite(coords.y)
+            && Number.isFinite(tok.x) && Number.isFinite(tok.y)) {
+          if (Math.abs(coords.x - tok.x) > 2 || Math.abs(coords.y - tok.y) > 2) continue;
+        }
+        pending.splice(i, 1);
+        return true;
+      }
+      return false;
+    };
+
     const noteHumanInput = () => {
-      if (entry.mode === 'parked' || entry.cdpInputInFlight > 0) return;
+      if (entry.mode === 'parked') return;
       entry.lastHumanInputAt = Date.now();
       // Ephemeral (isolatedContext: true) tabs are NEVER adopted for persistent retention.
       if (!entry.ephemeral) entry.adoptedByHuman = true;
     };
 
     // Electron delivers keyboard events on `before-input-event` and mouse events on `before-mouse-event`.
+    // Match exact single-use CDP tokens instead of blindly dropping all concurrent inputs while a CDP call is in flight.
     wc.on('before-mouse-event', (_event, mouse) => {
-      if (mouse?.type === 'mouseDown') noteHumanInput();
+      if (mouse?.type !== 'mouseDown') return;
+      if (entry.mode === 'parked') return;
+      if (consumeExpectedCdpInput('mouseDown', mouse)) return;
+      noteHumanInput();
     });
 
     wc.on('before-input-event', (_event, input) => {
-      if (input?.type === 'keyDown') noteHumanInput();
+      if (input?.type !== 'keyDown') return;
+      if (entry.mode === 'parked') return;
+      if (consumeExpectedCdpInput('keyDown')) return;
+      noteHumanInput();
     });
 
     wc.setWindowOpenHandler(({ url }) => {
@@ -258,8 +285,11 @@ export function createBrowserPool({
         adoptedByHuman: entry.ephemeral ? false : entry.adoptedByHuman,
         popupOf: entry.tabId,
         mode: 'popup',
-        cdpInputInFlight: 0,
+        containerWindow: null,
+        pendingCdpInputs: [],
         lastHumanInputAt: 0,
+        lastAgentNavigation: null,
+        lastAgentGestureAction: null,
         debuggerWired: false,
       };
       entries.set(popupEntry.tabId, popupEntry);
@@ -352,8 +382,10 @@ export function createBrowserPool({
       popupOf: null,
       mode,
       containerWindow: null,
-      cdpInputInFlight: 0,
+      pendingCdpInputs: [],
       lastHumanInputAt: 0,
+      lastAgentNavigation: null,
+      lastAgentGestureAction: null,
       debuggerWired: false,
     };
     entries.set(entry.tabId, entry);
@@ -645,12 +677,20 @@ export function createBrowserPool({
     },
     async sendTabCommand(entry, method, params, childSessionId) {
       if (!entry || entry.wc.isDestroyed()) throw new Error('Tab is destroyed');
-      const isInput = INPUT_COMMANDS.has(method);
-      if (isInput) entry.cdpInputInFlight++;
+      let token = null;
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mousePressed') {
+        token = { kind: 'mouseDown', x: Math.round(Number(params.x)), y: Math.round(Number(params.y)) };
+      } else if (method === 'Input.dispatchKeyEvent' && (params?.type === 'keyDown' || params?.type === 'rawKeyDown')) {
+        token = { kind: 'keyDown' };
+      }
+      if (token) entry.pendingCdpInputs.push(token);
       try {
         return await entry.wc.debugger.sendCommand(method, params || {}, childSessionId);
       } finally {
-        if (isInput) entry.cdpInputInFlight = Math.max(0, entry.cdpInputInFlight - 1);
+        if (token) {
+          const idx = entry.pendingCdpInputs.indexOf(token);
+          if (idx !== -1) entry.pendingCdpInputs.splice(idx, 1);
+        }
       }
     },
     cancelDownload(guid, topicId) {
