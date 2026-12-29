@@ -33,7 +33,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
   const location = { hash: '', origin: 'http://localhost:4170' };
   const context = createContext({
     mentionSyntax,
-    pdl, themeI18n, location, navigator: { platform: 'MacIntel' }, AbortController, AbortSignal, URL, URLSearchParams, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
+    pdl, themeI18n, location, navigator: { platform: 'MacIntel' }, AbortController, AbortSignal, URL, URLSearchParams, TextEncoder, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
     EventTarget, CustomEvent, MessageChannel,
     CSS: { escape: (s: string) => String(s).replace(/([^\w-])/g, '\\$1') },
     DOMRect: class {
@@ -6496,6 +6496,310 @@ test('plugin identities keep their authorship and delivery roles outside member 
   `);
   assert.equal(nav.run("hlMentionItems('').map(m => m.id).join(',')"), 'agent,bridge:east');
   assert.equal(nav.run("hlMentionItems('west').length"), 0);
+});
+
+test('member page chat entry derives collision-free top_dm ids and lazily opens, unarchives, or restores 1v1 topics without overwriting user edits', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js');
+  const memberRow = pdlSource.views['page.members'].blocks[3].blocks[0].row;
+  const ownerRow = pdlSource.views['page.members'].blocks[1].blocks[0].row;
+  const chatAct = memberRow.acts.find((act: { act: string }) => act.act === 'hlMemberChat');
+  assert.deepEqual(chatAct, { label: 't:hl.members.chat', act: 'hlMemberChat', args: { id: '@id' }, icon: 'chat', when: '@canChat' });
+  assert.equal(ownerRow.acts.some((act: { act: string }) => act.act === 'hlMemberChat'), false);
+  assert.equal(tZh('t:hl.members.chat'), '聊天');
+  assert.equal(themeI18n.en.hl.members.chat, 'Chat');
+
+  // Pure deterministic ID rule: disjoint [1-9a-z] vs 0+hex spaces, always matching ^top_[0-9a-z]+$.
+  const derived = JSON.parse(nav.run(`JSON.stringify({
+    std: hlMemberChatTopicId('mem_mx1l256z2f2d2ad8'),
+    short: hlMemberChatTopicId('mem_1a'),
+    leadZero: hlMemberChatTopicId('mem_0abc'),
+    plain: hlMemberChatTopicId('agent'),
+    under: hlMemberChatTopicId('mem_a_b'),
+    upper: hlMemberChatTopicId('mem_AbC'),
+    utf8: hlMemberChatTopicId('成员'),
+    collideProbe: hlMemberChatTopicId('06167656e74'),
+  })`) as string) as Record<string, string>;
+  assert.equal(derived.std, 'top_dmmx1l256z2f2d2ad8');
+  assert.equal(derived.short, 'top_dm1a');
+  assert.equal(derived.leadZero, 'top_dm0' + Buffer.from('mem_0abc', 'utf8').toString('hex'));
+  assert.equal(derived.plain, 'top_dm0' + Buffer.from('agent', 'utf8').toString('hex'));
+  assert.equal(derived.under, 'top_dm0' + Buffer.from('mem_a_b', 'utf8').toString('hex'));
+  assert.equal(derived.upper, 'top_dm0' + Buffer.from('mem_AbC', 'utf8').toString('hex'));
+  assert.equal(derived.utf8, 'top_dm0' + Buffer.from('成员', 'utf8').toString('hex'));
+  assert.equal(new Set(Object.values(derived)).size, Object.keys(derived).length);
+  for (const id of Object.values(derived)) assert.match(id, /^top_[0-9a-z]+$/);
+
+  // Entry visibility: only enabled local agent members get canChat = true.
+  nav.run(`
+    hlEnsure = () => {};
+    HL.members = [
+      { id: 'mem_alpha1', name: 'Alpha', handle: 'alpha', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'mem_beta2', name: 'Beta', handle: 'beta', kind: 'agent', adapter: 'echo', options: {}, enabled: false, canReceive: false },
+      { id: 'mem_ext3', name: 'External', handle: 'ext', kind: 'agent', adapter: 'echo', external: true, options: {}, enabled: true, canReceive: true },
+      { id: 'plugin:bot', name: 'Bot', handle: 'bot', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true },
+      { id: 'mem_gamma4', name: 'Gamma', handle: 'gamma', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+    ];
+    HLP.adapters = [{ name: 'echo', title: 'Echo', capabilities: { command: 'echo-fixture' } }];
+    openAddress('members');
+  `);
+  const vmFlags = JSON.parse(nav.run('JSON.stringify(VM.hlMembers().members.map(m => [m.id, m.canChat]))') as string);
+  assert.deepEqual(vmFlags, [['mem_alpha1', true], ['mem_beta2', false], ['mem_ext3', false], ['mem_gamma4', true]]);
+
+  // Full lazy-create / reuse / unarchive / restore / race / dedup / stale-nav verification.
+  await nav.run(`(async () => {
+    const calls = [], opened = [], toasts = [];
+    let handler = async () => { throw new Error('unhandled'); };
+    hlFetch = async (method, path, body) => { calls.push([method, path, body]); return handler(method, path, body); };
+    hlOpen = (addr) => { opened.push(addr); return true; };
+    hlFail = (err) => { toasts.push(err?.message || String(err)); };
+    const httpErr = (status, msg) => Object.assign(new Error(msg), { status });
+
+    // Disabled, external, plugin, and unknown members make zero calls.
+    await A.hlMemberChat({ id: 'mem_beta2' });
+    await A.hlMemberChat({ id: 'mem_ext3' });
+    await A.hlMemberChat({ id: 'plugin:bot' });
+    await A.hlMemberChat({ id: 'missing' });
+    if (calls.length || opened.length) throw new Error('unexpected calls for non-chatable members');
+
+    // 1) First click: GET 404 -> POST /api/topics with deterministic id, members whitelist, and fix routing.
+    const dmAlpha = 'top_dmalpha1';
+    const created = { id: dmAlpha, title: 'Alpha', parentId: null, pinned: false, archivedAt: null, deletedAt: null, members: ['mem_alpha1'], routing: { mode: 'fix', target: 'mem_alpha1' } };
+    handler = async (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmAlpha) throw httpErr(404, 'missing');
+      if (method === 'POST' && path === '/api/topics') return created;
+      throw new Error('unexpected ' + method + ' ' + path);
+    };
+    await A.hlMemberChat({ id: 'mem_alpha1' });
+    if (JSON.stringify(calls) !== JSON.stringify([
+      ['GET', '/api/topics/' + dmAlpha, undefined],
+      ['POST', '/api/topics', { id: dmAlpha, title: 'Alpha', members: ['mem_alpha1'], routing: { mode: 'fix', target: 'mem_alpha1' } }],
+    ])) throw new Error('bad create sequence: ' + JSON.stringify(calls));
+    if (opened.at(-1) !== 'chat-' + dmAlpha || HL.topics.get(dmAlpha)?.title !== 'Alpha') throw new Error('did not remember/open created topic');
+
+    // 2) Active topic already renamed/moved/pinned: GET 200 -> direct jump, zero PATCH/POST overwrites.
+    calls.length = 0; opened.length = 0;
+    const customized = { ...created, title: '我的专属 Alpha', parentId: 'top_folder', pinned: true };
+    handler = async (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmAlpha) return customized;
+      throw new Error('unexpected write ' + method + ' ' + path);
+    };
+    await A.hlMemberChat({ id: 'mem_alpha1' });
+    if (calls.length !== 1 || opened[0] !== 'chat-' + dmAlpha || HL.topics.get(dmAlpha)?.title !== '我的专属 Alpha') {
+      throw new Error('active topic flow wrong: ' + JSON.stringify({ calls, opened }));
+    }
+
+    // 3) Archived topic: GET 200 archivedAt != null -> POST /unarchive -> jump.
+    calls.length = 0; opened.length = 0;
+    const archived = { ...customized, archivedAt: 1234 };
+    const unarchived = { ...customized, archivedAt: null };
+    handler = async (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmAlpha) return archived;
+      if (method === 'POST' && path === '/api/topics/' + dmAlpha + '/unarchive') return unarchived;
+      throw new Error('unexpected ' + method + ' ' + path);
+    };
+    await A.hlMemberChat({ id: 'mem_alpha1' });
+    if (calls.map(c => c[0] + ' ' + c[1]).join(',') !== 'GET /api/topics/' + dmAlpha + ',POST /api/topics/' + dmAlpha + '/unarchive') {
+      throw new Error('archived flow wrong: ' + JSON.stringify(calls));
+    }
+    if (opened[0] !== 'chat-' + dmAlpha || HL.topics.get(dmAlpha)?.archivedAt !== null) throw new Error('unarchived state not remembered');
+
+    // 4) Trashed (and previously archived) topic: GET 404 -> POST 409 -> POST /api/trash/:id/restore -> POST /unarchive -> jump.
+    calls.length = 0; opened.length = 0;
+    handler = async (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmAlpha) throw httpErr(404, 'missing');
+      if (method === 'POST' && path === '/api/topics') throw httpErr(409, '主题已在垃圾桶');
+      if (method === 'POST' && path === '/api/trash/' + dmAlpha + '/restore') return { topic: { ...customized, archivedAt: 555 }, restored: [dmAlpha], movedToRoot: false };
+      if (method === 'POST' && path === '/api/topics/' + dmAlpha + '/unarchive') return unarchived;
+      throw new Error('unexpected ' + method + ' ' + path);
+    };
+    await A.hlMemberChat({ id: 'mem_alpha1' });
+    if (calls.map(c => c[0] + ' ' + c[1]).join(',') !== [
+      'GET /api/topics/' + dmAlpha, 'POST /api/topics', 'POST /api/trash/' + dmAlpha + '/restore', 'POST /api/topics/' + dmAlpha + '/unarchive',
+    ].join(',')) throw new Error('trash+archive flow wrong: ' + JSON.stringify(calls));
+    if (opened[0] !== 'chat-' + dmAlpha) throw new Error('trash restore did not open');
+
+    // 5) Concurrent creation race: GET 404 -> POST 409 -> restore 409 (already live, not in trash) -> re-GET 200 -> jump.
+    calls.length = 0; opened.length = 0;
+    let gets = 0;
+    handler = async (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmAlpha) {
+        if (++gets === 1) throw httpErr(404, 'missing');
+        return customized;
+      }
+      if (method === 'POST' && path === '/api/topics') throw httpErr(409, '主题编号已存在');
+      if (method === 'POST' && path === '/api/trash/' + dmAlpha + '/restore') throw httpErr(409, '只能对垃圾桶里的主题执行此操作');
+      throw new Error('unexpected ' + method + ' ' + path);
+    };
+    await A.hlMemberChat({ id: 'mem_alpha1' });
+    if (calls.map(c => c[0] + ' ' + c[1]).join(',') !== [
+      'GET /api/topics/' + dmAlpha, 'POST /api/topics', 'POST /api/trash/' + dmAlpha + '/restore', 'GET /api/topics/' + dmAlpha,
+    ].join(',')) throw new Error('concurrent race flow wrong: ' + JSON.stringify(calls));
+    if (opened[0] !== 'chat-' + dmAlpha || toasts.length) throw new Error('concurrent race failed: ' + JSON.stringify({ opened, toasts }));
+
+    // 6) In-flight double-click dedupes network calls and reports only one toast on failure; clicking another member cancels stale navigation.
+    calls.length = 0; opened.length = 0; toasts.length = 0;
+    let releaseA, releaseB;
+    const dmGamma = 'top_dmgamma4';
+    handler = async (method, path) => {
+      if (path === '/api/topics/' + dmAlpha) return new Promise((_, reject) => { releaseA = () => reject(httpErr(409, '上级主题已归档')); });
+      if (path === '/api/topics/' + dmGamma) return new Promise((resolve) => { releaseB = () => resolve({ id: dmGamma, title: 'Gamma', archivedAt: null, deletedAt: null }); });
+      throw new Error('unexpected ' + method + ' ' + path);
+    };
+    const p1 = A.hlMemberChat({ id: 'mem_alpha1' });
+    const p2 = A.hlMemberChat({ id: 'mem_alpha1' });
+    releaseA();
+    await Promise.all([p1, p2]);
+    if (calls.length !== 1 || toasts.length !== 1 || toasts[0] !== '上级主题已归档') {
+      throw new Error('double-click dedup failed: ' + JSON.stringify({ calls, toasts }));
+    }
+
+    calls.length = 0; opened.length = 0; toasts.length = 0;
+    handler = async (method, path) => {
+      if (path === '/api/topics/' + dmAlpha) return new Promise((resolve) => { releaseA = () => resolve(customized); });
+      if (path === '/api/topics/' + dmGamma) return new Promise((resolve) => { releaseB = () => resolve({ id: dmGamma, title: 'Gamma', archivedAt: null, deletedAt: null }); });
+      throw new Error('unexpected ' + method + ' ' + path);
+    };
+    const pa = A.hlMemberChat({ id: 'mem_alpha1' });
+    const pb = A.hlMemberChat({ id: 'mem_gamma4' });
+    releaseB(); await pb;
+    releaseA(); await pa;
+    if (JSON.stringify(opened) !== JSON.stringify(['chat-' + dmGamma])) {
+      throw new Error('stale member click stole navigation: ' + JSON.stringify(opened));
+    }
+  })()`);
+});
+
+test('member chat navigation honors user click order against in-flight ordinary topic loads', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    HL.members = [
+      { id: 'mem_alpha1', name: 'Alpha', handle: 'alpha', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+    ];
+    fixtureTopics([
+      { id: 'top_ordinary', title: 'Ordinary', tags: [], members: [], archivedAt: null },
+    ]);
+    S.route = 'members';
+    const dmId = 'top_dmalpha1';
+    const dmRecord = { id: dmId, title: 'Alpha', members: ['mem_alpha1'], routing: { mode: 'fix', target: 'mem_alpha1' }, archivedAt: null, deletedAt: null };
+    const toasts = [];
+    const openedRoutes = [];
+    toast = (msg) => { toasts.push(String(msg)); };
+    go = (route, opts) => {
+      NAV.seq++;
+      S.route = route;
+      S.param = opts?.p || null;
+      openedRoutes.push(route + ':' + (opts?.p || ''));
+      opts?.after?.();
+    };
+
+    // 1) Click member chat, then click ordinary topic whose cold load is still pending (NAV.seq unchanged).
+    // Earlier 1v1 request resolves first -> must NOT cancel ordinary topic load; ordinary topic wins.
+    let releaseDm, releaseOrdinary;
+    let ordinarySignal = null;
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmId) {
+        return new Promise((resolve) => { releaseDm = () => resolve(dmRecord); });
+      }
+      throw new Error('unexpected hlFetch ' + method + ' ' + path);
+    };
+    hlOpenTopic = (id, signal) => {
+      if (id === 'top_ordinary') {
+        ordinarySignal = signal;
+        return new Promise((resolve) => {
+          releaseOrdinary = () => resolve(signal.aborted ? null : { id, messages: [], live: {} });
+        });
+      }
+      if (id === dmId) return Promise.resolve({ id, messages: [], live: {} });
+      throw new Error('unexpected hlOpenTopic ' + id);
+    };
+    const navSeqBefore = NAV.seq;
+    const dmJob = A.hlMemberChat({ id: 'mem_alpha1' });
+    const ordinaryJob = A.hlTopic({ id: 'top_ordinary' });
+    if (NAV.seq !== navSeqBefore) throw new Error('expected NAV.seq unchanged during cold load');
+    if (HL_TOPIC_OPEN?.id !== 'top_ordinary') throw new Error('expected ordinary topic open pending');
+    releaseDm();
+    await dmJob;
+    if (ordinarySignal.aborted || HL_TOPIC_OPEN?.id !== 'top_ordinary') {
+      throw new Error('earlier 1v1 response canceled newer ordinary topic load');
+    }
+    releaseOrdinary();
+    await ordinaryJob;
+    if (JSON.stringify(openedRoutes) !== JSON.stringify(['chat:top_ordinary'])) {
+      throw new Error('expected ordinary topic to win: ' + JSON.stringify(openedRoutes));
+    }
+
+    // 2) Click member chat, click ordinary topic which fails before 1v1 resolves (HL_TOPIC_OPEN clears, NAV.seq unchanged).
+    // Earlier 1v1 still must NOT steal navigation, and a stale 1v1 error must NOT toast.
+    openedRoutes.length = 0; toasts.length = 0; S.route = 'members';
+    let rejectOrdinary;
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmId) {
+        return new Promise((resolve) => { releaseDm = () => resolve(dmRecord); });
+      }
+      throw new Error('unexpected hlFetch ' + method + ' ' + path);
+    };
+    hlOpenTopic = (id) => {
+      if (id === 'top_ordinary') return new Promise((_, reject) => { rejectOrdinary = () => reject(new Error('load failed')); });
+      throw new Error('stale 1v1 should not open ' + id);
+    };
+    const dmJob2 = A.hlMemberChat({ id: 'mem_alpha1' });
+    const failJob = A.hlTopic({ id: 'top_ordinary' });
+    rejectOrdinary();
+    await failJob;
+    if (HL_TOPIC_OPEN !== null) throw new Error('expected HL_TOPIC_OPEN cleared after failure');
+    releaseDm();
+    await dmJob2;
+    if (openedRoutes.length !== 0) {
+      throw new Error('stale 1v1 opened after failed later topic navigation: ' + JSON.stringify(openedRoutes));
+    }
+
+    // 3) Reverse order: slow ordinary topic starts first, then user clicks member chat -> newer member chat cancels ordinary load and wins.
+    openedRoutes.length = 0; toasts.length = 0; S.route = 'members';
+    let slowSignal = null;
+    hlOpenTopic = (id, signal) => {
+      if (id === 'top_ordinary') {
+        slowSignal = signal;
+        return new Promise((resolve) => { releaseOrdinary = () => resolve(signal.aborted ? null : { id, messages: [], live: {} }); });
+      }
+      if (id === dmId) return Promise.resolve({ id, messages: [], live: {} });
+      throw new Error('unexpected hlOpenTopic ' + id);
+    };
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmId) {
+        return new Promise((resolve) => { releaseDm = () => resolve(dmRecord); });
+      }
+      throw new Error('unexpected hlFetch ' + method + ' ' + path);
+    };
+    const slowOrdinary = A.hlTopic({ id: 'top_ordinary' });
+    const newerDm = A.hlMemberChat({ id: 'mem_alpha1' });
+    if (!slowSignal.aborted) throw new Error('newer member chat click must cancel older pending topic load');
+    releaseOrdinary();
+    await slowOrdinary;
+    releaseDm();
+    await newerDm;
+    if (JSON.stringify(openedRoutes) !== JSON.stringify(['chat:' + dmId])) {
+      throw new Error('expected newer member chat to win: ' + JSON.stringify(openedRoutes));
+    }
+
+    // 4) Stale 1v1 error after a newer ordinary topic click stays silent.
+    openedRoutes.length = 0; toasts.length = 0; S.route = 'members';
+    let rejectDm;
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/topics/' + dmId) {
+        return new Promise((_, reject) => { rejectDm = () => reject(new Error('dm boom')); });
+      }
+      throw new Error('unexpected hlFetch ' + method + ' ' + path);
+    };
+    hlOpenTopic = (id) => Promise.resolve({ id, messages: [], live: {} });
+    const staleErrDm = A.hlMemberChat({ id: 'mem_alpha1' });
+    const winningOrdinary = A.hlTopic({ id: 'top_ordinary' });
+    rejectDm();
+    await Promise.all([staleErrDm, winningOrdinary]);
+    if (toasts.length !== 0 || JSON.stringify(openedRoutes) !== JSON.stringify(['chat:top_ordinary'])) {
+      throw new Error('stale 1v1 error leaked over newer navigation: ' + JSON.stringify({ toasts, openedRoutes }));
+    }
+  })()`);
 });
 
 test('a plugin member registered for some topics is offered in those alone and in no global list, and stays the default there', async () => {

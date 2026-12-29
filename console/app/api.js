@@ -1659,7 +1659,9 @@ function hlNewerStreamPart(part, before) {
 }
 /* Repeated picks share the read; a different destination takes its place. The topic on screen stays editable while it loads. */
 let HL_TOPIC_OPEN = null;
+let HL_TOPIC_OPEN_SEQ = 0;
 function hlCancelTopicOpen() {
+  HL_TOPIC_OPEN_SEQ++;
   const pending = HL_TOPIC_OPEN;
   HL_TOPIC_OPEN = null;
   if (pending) {
