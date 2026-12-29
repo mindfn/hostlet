@@ -115,12 +115,27 @@ export function createBrowserPool({
   const persistSession = wireBrowserSession(session.fromPartition(PERSIST_BROWSER_PARTITION));
 
   function detachEntry(entry) {
+    entry.attachGeneration = (entry.attachGeneration ?? 0) + 1;
+    entry.attachPromise = null;
     if (!entry.sessionId) return;
     const sid = entry.sessionId;
     const tid = entry.targetInfo?.targetId ?? null;
     entry.sessionId = null;
     entry.childSessions.clear();
     bridge?.onTabDetached(entry, sid, tid);
+  }
+
+  function detachTopicDebuggers(topicId) {
+    if (!topicId) return;
+    for (const entry of entries.values()) {
+      if (entry.topicId !== topicId || entry.wc.isDestroyed()) continue;
+      entry.attachGeneration = (entry.attachGeneration ?? 0) + 1;
+      entry.attachPromise = null;
+      if (entry.wc.debugger.isAttached()) {
+        try { entry.wc.debugger.detach(); } catch {}
+      }
+      detachEntry(entry);
+    }
   }
 
   function removeFromContainer(entry) {
@@ -236,6 +251,8 @@ export function createBrowserPool({
         pendingCdpInputs: [],
         lastHumanInputAt: 0,
         debuggerWired: false,
+        attachPromise: null,
+        attachGeneration: 0,
       };
       entries.set(popupEntry.tabId, popupEntry);
       wireWebContents(popupEntry);
@@ -254,32 +271,47 @@ export function createBrowserPool({
   async function attachTab(entry) {
     if (!entry || entry.wc.isDestroyed()) throw new Error('Tab is destroyed');
     if (entry.sessionId && entry.targetInfo) return entry;
-    const { wc } = entry;
-    if (!wc.debugger.isAttached()) {
-      wc.debugger.attach('1.3');
-    }
-    // Keeps parked / tray-hidden tabs responsive to Playwright click()/hover() without OS focus stealing.
-    await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
-    const infoRes = await wc.debugger.sendCommand('Target.getTargetInfo');
-    entry.targetInfo = {
-      ...infoRes.targetInfo,
-      type: 'page',
-      ...(entry.browserContextId ? { browserContextId: entry.browserContextId } : {}),
-    };
-    entry.sessionId = `hl-tab-${nextSessionId++}`;
+    if (entry.attachPromise) return entry.attachPromise;
 
-    if (!entry.debuggerWired) {
-      entry.debuggerWired = true;
-      wc.debugger.on('message', (_event, method, params, childSessionId) => {
-        bridge?.onTabEvent(entry, method, params, childSessionId);
-      });
-      wc.debugger.on('detach', () => {
-        detachEntry(entry);
-      });
-    }
+    const gen = (entry.attachGeneration ?? 0) + 1;
+    entry.attachGeneration = gen;
+    const stillValid = () => entry.attachGeneration === gen && !entry.wc.isDestroyed() && entries.has(entry.tabId);
 
-    bridge?.onTabAttached(entry);
-    return entry;
+    const pending = (async () => {
+      const { wc } = entry;
+      if (!entry.debuggerWired) {
+        entry.debuggerWired = true;
+        wc.debugger.on('message', (_event, method, params, childSessionId) => {
+          bridge?.onTabEvent(entry, method, params, childSessionId);
+        });
+        wc.debugger.on('detach', () => {
+          detachEntry(entry);
+        });
+      }
+      if (!wc.debugger.isAttached()) {
+        wc.debugger.attach('1.3');
+      }
+      // Keeps parked / tray-hidden tabs responsive to Playwright click()/hover() without OS focus stealing.
+      await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      if (!stillValid() || !wc.debugger.isAttached()) throw new Error('Tab detached during attach');
+      const infoRes = await wc.debugger.sendCommand('Target.getTargetInfo');
+      if (!stillValid() || !wc.debugger.isAttached()) throw new Error('Tab detached during attach');
+      entry.targetInfo = {
+        ...infoRes.targetInfo,
+        type: 'page',
+        ...(entry.browserContextId ? { browserContextId: entry.browserContextId } : {}),
+      };
+      entry.sessionId = `hl-tab-${nextSessionId++}`;
+      bridge?.onTabAttached(entry);
+      return entry;
+    })();
+
+    entry.attachPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (entry.attachPromise === pending) entry.attachPromise = null;
+    }
   }
 
   function createTab({
@@ -330,6 +362,8 @@ export function createBrowserPool({
       pendingCdpInputs: [],
       lastHumanInputAt: 0,
       debuggerWired: false,
+      attachPromise: null,
+      attachGeneration: 0,
     };
     entries.set(entry.tabId, entry);
     wireWebContents(entry);
@@ -609,6 +643,7 @@ export function createBrowserPool({
       return null;
     },
     attachTab,
+    detachTopicDebuggers,
     createTab,
     closeTab,
     closeAgentTabsForTopic,

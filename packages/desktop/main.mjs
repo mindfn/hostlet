@@ -150,7 +150,14 @@ function loginShellEnv() {
 function startHost(shellEnv, recordedDataDir) {
   if (quitting) return;
   hostReady = false;
-  const env = { ...process.env, ...shellEnv, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
+  const env = {
+    ...process.env,
+    ...shellEnv,
+    HOSTLET_LISTEN: socket,
+    HOSTLET_LISTEN_KEY: KEY,
+    HOSTLET_DESKTOP_BROWSER: browserBridge.socketPath,
+    HOSTLET_DESKTOP_BROWSER_KEY: BROWSER_KEY,
+  };
   // The folder is passed as --home, not HOSTLET_HOME: the host treats an environment home as fixed, while a --home one
   // can be moved in Settings -> Storage (the host then records the new place in that folder's .env and migrates). An
   // explicit HOSTLET_HOME still wins.
@@ -454,6 +461,22 @@ async function smoke() {
     return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events, clients,
     };
   })()`);
+  // Keep bridge credentials strictly in the main process: fetch parsed host responses from the renderer
+  // and inspect every decoded string/key here (so JSON-escaped Windows named pipes are checked accurately).
+  const hostApiSnapshots = await mainWindow.webContents.executeJavaScript(`Promise.all([
+    fetch('/api/host/status').then((r) => r.json()),
+    fetch('/api/host/paths').then((r) => r.json()),
+  ])`);
+  const containsSecret = (value, needle) => {
+    if (typeof value === 'string') return value.includes(needle);
+    if (Array.isArray(value)) return value.some((item) => containsSecret(item, needle));
+    if (value && typeof value === 'object') {
+      return Object.entries(value).some(([k, v]) => k.includes(needle) || containsSecret(v, needle));
+    }
+    return false;
+  };
+  result.browserKeyLeaked = containsSecret(hostApiSnapshots, BROWSER_KEY);
+  result.browserSocketLeaked = containsSecret(hostApiSnapshots, browserBridge.socketPath);
   // The page of another origin goes in a frame of the console. The console may still replace its page once (see
   // above), which drops the frame: put it in again until it is there and loaded.
   const otherOrigin = new URL(otherUrl).origin;
@@ -533,6 +556,7 @@ async function smoke() {
     && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
     && result.otherHost === 404 && result.browserBridge?.ok === true && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
+    && result.browserKeyLeaked === false && result.browserSocketLeaked === false
     && result.eventsAfterRestart === 'open'
     && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
     && Array.isArray(result.shellAfterCloseListening) && result.shellAfterCloseListening.length === 0

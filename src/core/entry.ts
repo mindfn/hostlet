@@ -328,6 +328,12 @@ export interface Entry {
   readonly socket?: string;
   /** The key every request over the socket carries (HOSTLET_LISTEN_KEY), for the host's own clients of it. */
   readonly socketKey?: string;
+  /**
+   * Private desktop built-in browser bridge endpoint (HOSTLET_DESKTOP_BROWSER[_KEY]), only present when launched by
+   * the desktop shell on a local socket. Same in-process trusted-plugin boundary as `socketKey`; never exposed to
+   * public operations, logs or member subprocess environments.
+   */
+  readonly desktopBrowser?: { readonly socket: string; readonly key: string };
 }
 
 type StaticTarget = { dir: string; path: string; append?: (file: string, mime: string) => string | undefined };
@@ -456,6 +462,18 @@ export function entryPlugin(home: Home): Plugin {
       // The key is read once and not passed on to what the host starts.
       const key = socket ? process.env.HOSTLET_LISTEN_KEY || undefined : undefined;
       delete process.env.HOSTLET_LISTEN_KEY;
+      const browserSocket = socket ? process.env.HOSTLET_DESKTOP_BROWSER || undefined : undefined;
+      const browserKey = socket ? process.env.HOSTLET_DESKTOP_BROWSER_KEY || undefined : undefined;
+      delete process.env.HOSTLET_DESKTOP_BROWSER;
+      delete process.env.HOSTLET_DESKTOP_BROWSER_KEY;
+      let desktopBrowser: { readonly socket: string; readonly key: string } | undefined;
+      if (browserSocket || browserKey) {
+        if (!browserSocket || !browserKey?.trim()) {
+          throw new Error('HOSTLET_DESKTOP_BROWSER and HOSTLET_DESKTOP_BROWSER_KEY must both be set. / HOSTLET_DESKTOP_BROWSER 和 HOSTLET_DESKTOP_BROWSER_KEY 必须成对提供。');
+        }
+        checkSocketPath(browserSocket, true, 'HOSTLET_DESKTOP_BROWSER');
+        desktopBrowser = Object.freeze({ socket: browserSocket, key: browserKey });
+      }
       if (socket) checkSocketPath(socket, !!key);
       else if (host !== requested) log('entry', 'Only loopback listeners are supported, using 127.0.0.1');
       const keyBytes = key ? Buffer.from(key) : undefined;
@@ -1012,6 +1030,7 @@ export function entryPlugin(home: Home): Plugin {
         url,
         ...(socket ? { socket } : {}),
         ...(key ? { socketKey: key } : {}),
+        ...(desktopBrowser ? { desktopBrowser } : {}),
         route,
         group(name, about) {
           if (groups.has(name)) throw new Error(`group already declared: ${name}`);
@@ -1192,17 +1211,17 @@ export const LISTEN_KEY_HEADER = 'x-hostlet-key';
  * user's own and closed to everyone else (0700) before the socket exists. Windows named pipes are not supported yet:
  * their default access is not limited to this machine and user.
  */
-function checkSocketPath(path: string, keyed: boolean): void {
+function checkSocketPath(path: string, keyed: boolean, envName = 'HOSTLET_LISTEN'): void {
   if (process.platform === 'win32') {
-    if (!/^\\\\[.?]\\pipe\\[^\\]+$/i.test(path)) throw new Error(`HOSTLET_LISTEN must be a named pipe (\\\\.\\pipe\\<name>) on Windows: ${path} / Windows 上 HOSTLET_LISTEN 必须是命名管道。`);
-    if (!keyed) throw new Error('HOSTLET_LISTEN on Windows needs HOSTLET_LISTEN_KEY. / Windows 上使用 HOSTLET_LISTEN 必须同时给 HOSTLET_LISTEN_KEY。');
+    if (!/^\\\\[.?]\\pipe\\[^\\]+$/i.test(path)) throw new Error(`${envName} must be a named pipe (\\\\.\\pipe\\<name>) on Windows: ${path} / Windows 上 ${envName} 必须是命名管道。`);
+    if (!keyed) throw new Error(`${envName} on Windows needs ${envName}_KEY. / Windows 上使用 ${envName} 必须同时给 ${envName}_KEY。`);
     return;
   }
-  if (!isAbsolute(path)) throw new Error(`HOSTLET_LISTEN must be an absolute path: ${path} / HOSTLET_LISTEN 必须是绝对路径。`);
+  if (!isAbsolute(path)) throw new Error(`${envName} must be an absolute path: ${path} / ${envName} 必须是绝对路径。`);
   const dir = dirname(path);
   const info = existsSync(dir) ? statSync(dir) : undefined;
   if (!info?.isDirectory() || info.uid !== process.getuid!() || (info.mode & 0o077) !== 0) {
-    throw new Error(`HOSTLET_LISTEN needs ${dir} to be a directory of this user with mode 0700. / ${dir} 必须是当前用户自己的目录，权限 0700。`);
+    throw new Error(`${envName} needs ${dir} to be a directory of this user with mode 0700. / ${dir} 必须是当前用户自己的目录，权限 0700。`);
   }
 }
 
