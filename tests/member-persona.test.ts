@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import fs, { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -146,6 +146,24 @@ test('atomic writeDocuments failure leaves in-memory member state unchanged and 
   assert.deepEqual(events, []);
   const onDisk = JSON.parse(readFileSync(join(t.home, 'members.json'), 'utf8')) as Array<Record<string, unknown>>;
   assert.equal(onDisk.find((m) => m.id === ann.id)?.prompt, 'before');
+});
+
+test('members.save writes members.json privately with mode 0600 even under umask 022', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const membersFile = join(t.home, 'members.json');
+  const prevUmask = process.platform === 'win32' ? undefined : process.umask(0o022);
+  suite.after(() => { if (prevUmask !== undefined) process.umask(prevUmask); });
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo', prompt: 'v1', env: { TOKEN: 'secret' } });
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(membersFile).mode & 0o777, 0o600, 'newly written members.json must be 0600');
+    chmodSync(membersFile, 0o600);
+  }
+  t.members.save({ id: ann.id, prompt: 'v2' });
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(membersFile).mode & 0o777, 0o600, 'existing 0600 members.json must stay 0600 after atomic save');
+  }
 });
 
 test('updating member.prompt refreshes the prompt fingerprint on the next turn without reading prompts/<handle>.md', async (suite) => {

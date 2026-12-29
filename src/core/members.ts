@@ -265,6 +265,7 @@ export function membersPlugin(home: Home): Plugin {
             const { avatarPath: _path, ...identity } = member;
             return picture ? { ...identity, avatarPng: picture.png } : identity;
           }),
+          mode: 0o600,
         }]);
         profiles = next;
       };

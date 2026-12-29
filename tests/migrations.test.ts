@@ -599,3 +599,69 @@ test('v4 migration moves per-member personas into members.json, preserves raw te
   // Re-running v4 step explicitly is a clean no-op (only conflict.md remains and stays untouched).
   assert.deepEqual(pendingMigrations(roots(home), v4Steps), []);
 });
+
+test('v4 migration resolves filesystem-equivalent filenames (case-folded and NFD Unicode) with actual spelling backup/retirement and skips symlinks', () => {
+  const home = copyOf('v4-fs-equiv');
+  migrate(roots(home), [...v1Steps, ...v2Steps]);
+  withDb(home, (db) => db.exec('PRAGMA user_version = 3'));
+  rmSync(join(home, 'backups'), { recursive: true, force: true });
+
+  const annMixedText = 'Mixed-case Ann persona\n';
+  const cafeNfdText = 'Decomposed NFD cafe persona\n';
+  const rulesText = '# Shared Rules\n';
+  const nfcHandle = 'caf\u00e9';
+  const nfdFilename = 'cafe\u0301.md';
+  const outsideFile = join(home, 'outside-secret.md');
+  save(outsideFile, 'do not follow symlink\n');
+
+  save(join(home, 'members.json'), [
+    { id: 'mem_ann', kind: 'agent', name: 'Ann', handle: 'ann', adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_cafe', kind: 'agent', name: 'Cafe', handle: nfcHandle, adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_link', kind: 'agent', name: 'Link', handle: 'linked', adapter: 'echo', options: {}, enabled: true },
+  ]);
+  save(join(home, 'prompts', 'rules.md'), rulesText);
+  save(join(home, 'prompts', 'Ann.MD'), annMixedText);
+  save(join(home, 'prompts', nfdFilename), cafeNfdText);
+  fs.symlinkSync(outsideFile, join(home, 'prompts', 'linked.md'));
+
+  // Determine which filenames this host OS filesystem actually resolves via the legacy lookup path.
+  const resolvesMixed = existsSync(join(home, 'prompts', 'ann.md'));
+  const resolvesNfd = existsSync(join(home, 'prompts', `${nfcHandle}.md`));
+  const before = tree(home);
+
+  if (resolvesMixed || resolvesNfd) {
+    assert.throws(
+      () => migrate(roots(home), [...v4Steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]),
+      /BOOM.*数据已全部还原/s,
+    );
+    assert.deepEqual(tree(home), before, 'rollback restores actual on-disk filenames');
+  }
+
+  migrate(roots(home));
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+
+  const migrated = read(home, 'members.json') as Json[];
+  const byId = new Map(migrated.map((m) => [m.id, m]));
+  const remaining = readdirSync(join(home, 'prompts'));
+
+  // Symlink is never migrated or removed, and rules.md stays intact.
+  assert.equal('prompt' in byId.get('mem_link')!, false);
+  assert.equal(lstatSync(join(home, 'prompts', 'linked.md')).isSymbolicLink(), true);
+  assert.equal(readFileSync(join(home, 'prompts', 'rules.md'), 'utf8'), rulesText);
+
+  if (resolvesMixed) {
+    assert.equal(byId.get('mem_ann')!.prompt, annMixedText);
+    assert.equal(remaining.some((name) => name.toLowerCase() === 'ann.md'), false);
+    const [backup] = readdirSync(join(home, 'backups'));
+    const backupNames = readdirSync(join(home, 'backups', backup!, 'home', 'prompts'));
+    assert.ok(backupNames.includes('Ann.MD'), `backup should keep exact on-disk name Ann.MD, got: ${backupNames.join(', ')}`);
+  }
+  if (resolvesNfd) {
+    assert.equal(byId.get('mem_cafe')!.prompt, cafeNfdText);
+    assert.equal(remaining.some((name) => name.normalize('NFC') === `${nfcHandle}.md`), false);
+    const [backup] = readdirSync(join(home, 'backups'));
+    const backupNames = readdirSync(join(home, 'backups', backup!, 'home', 'prompts'));
+    assert.ok(backupNames.includes(nfdFilename), `backup should keep exact on-disk NFD name, got: ${backupNames.join(', ')}`);
+  }
+});

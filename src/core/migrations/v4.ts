@@ -1,5 +1,5 @@
 /* Version 4: per-member personas move from `prompts/<handle>.md` into `members.json`. Pure file steps only. */
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DataRoots, FileChanges, Step } from '../migrations.ts';
 import { errorText, log } from '../util.ts';
@@ -32,9 +32,11 @@ function isSafePromptHandle(handle: unknown): handle is string {
 /**
  * Per-member personas now live on each agent record (`member.prompt`) in `members.json` so edits save atomically and
  * handle renames never detach persona text. Shared `prompts/rules.md` and unrelated files stay untouched.
- * If a previous run exited after updating `members.json` and before removing an old `<handle>.md`, a file whose
- * content matches `member.prompt` byte-for-byte is treated as already migrated and retired; conflicting copies are
- * both preserved untouched.
+ * Paths are resolved by the host filesystem just as the previous runtime did (handling case-insensitive and NFD/NFC
+ * filesystems such as macOS APFS), then canonicalized via `realpathSync.native` so backups and retirement use the
+ * actual on-disk filename. If a previous run exited after updating `members.json` and before removing an old
+ * `<handle>.md`, a file whose content matches `member.prompt` byte-for-byte is treated as already migrated and
+ * retired; conflicting copies are both preserved untouched.
  */
 const memberPersonasIntoConfig: Step = ({ root }: DataRoots) => {
   const membersFile = join(root, 'members.json');
@@ -43,16 +45,26 @@ const memberPersonasIntoConfig: Step = ({ root }: DataRoots) => {
   const members = document(membersFile);
   if (!Array.isArray(members)) return;
 
+  const realPromptsDir = realpathSync.native(promptsDir);
   let membersChanged = false;
   let migrated = 0;
-  const promptFiles = new Set(readdirSync(promptsDir));
   const filesToRemove = new Set<string>();
   const nextMembers = members.map((entry) => {
     if (!isData(entry) || !isSafePromptHandle(entry.handle)) return entry;
     const expectedName = `${entry.handle}.md`;
-    if (!promptFiles.has(expectedName)) return entry;
-    const file = join(promptsDir, expectedName);
-    if (dirname(file) !== promptsDir || basename(file) !== expectedName || !isRegularFile(file)) return entry;
+    const candidate = join(promptsDir, expectedName);
+    if (dirname(candidate) !== promptsDir || basename(candidate) !== expectedName || !isRegularFile(candidate)) return entry;
+
+    let actualReal: string;
+    try {
+      actualReal = realpathSync.native(candidate);
+    } catch {
+      return entry;
+    }
+    if (dirname(actualReal) !== realPromptsDir) return entry;
+    const actualName = basename(actualReal);
+    if (!actualName || actualName.toLowerCase() === 'rules.md') return entry;
+    const file = join(promptsDir, actualName);
 
     const content = readFileSync(file, 'utf8');
     const existingPrompt = typeof entry.prompt === 'string' && entry.prompt.trim().length > 0 ? entry.prompt : undefined;
