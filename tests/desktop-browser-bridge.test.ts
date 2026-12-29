@@ -97,6 +97,10 @@ function connectBridge(socketPath: string): Promise<BridgeClient> {
         }
       }
     });
+    sock.once('close', () => {
+      for (const [, p] of pending) p.rej(new Error('Bridge client socket closed'));
+      pending.clear();
+    });
     sock.once('error', (err) => {
       if (authReject) {
         const r = authReject;
@@ -1025,4 +1029,157 @@ test('cdp-bridge detaches debuggers when last topic client leaves so reconnectin
     reconnected.cdp('Runtime.enable', {}, tabMeta2.sessionId),
   ]);
   assert.deepEqual(order, ['getFrameTree:done', 'runtimeEnable:start']);
+});
+
+test('browser-pool coalesces concurrent attachTab calls and cancels stale in-flight attach on disconnect before reconnect', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-bridge-attach-race-'));
+  const key = randomBytes(32).toString('base64url');
+  const socketPath = resolveBrowserSocketPath(dir);
+  let attachCalls = 0;
+  let getTargetInfoGate: (() => void) | null = null;
+  let getTargetInfoEntered: (() => void) | null = null;
+
+  class FakeBaseWindow extends EventEmitter {
+    destroyed = false;
+    contentView = { addChildView() {}, removeChildView() {} };
+    isDestroyed() { return this.destroyed; }
+    close() { this.destroyed = true; this.emit('closed'); }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+  }
+  class FakeDebugger extends EventEmitter {
+    attached = false;
+    attach() { this.attached = true; attachCalls++; }
+    detach() { this.attached = false; this.emit('detach'); }
+    isAttached() { return this.attached; }
+    async sendCommand(method: string) {
+      if (method === 'Target.getTargetInfo') {
+        if (getTargetInfoGate) {
+          getTargetInfoEntered?.();
+          await new Promise<void>((resolve) => {
+            const release = getTargetInfoGate!;
+            getTargetInfoGate = null;
+            void release;
+            (this as unknown as { _releaseGate?: () => void })._releaseGate = resolve;
+          });
+        }
+        return { targetInfo: { targetId: 'T-race', type: 'page', title: 'Race', url: 'https://race.example/', browserContextId: 'persist-ctx' } };
+      }
+      return {};
+    }
+  }
+  class FakeWebContents extends EventEmitter {
+    debugger = new FakeDebugger();
+    destroyed = false;
+    url = 'about:blank';
+    isDestroyed() { return this.destroyed; }
+    getURL() { return this.url; }
+    getTitle() { return 'Race'; }
+    setWindowOpenHandler() {}
+    async loadURL(u: string) { this.url = u; }
+    close() { this.destroyed = true; this.emit('destroyed'); }
+  }
+  class FakeWebContentsView {
+    webContents = new FakeWebContents();
+    setBounds() {}
+  }
+  const fakeSession = {
+    fromPartition() {
+      return Object.assign(new EventEmitter(), {
+        setPermissionRequestHandler() {},
+        setPermissionCheckHandler() {},
+        setDevicePermissionHandler() {},
+        webRequest: { onBeforeRequest() {} },
+        getUserAgent: () => 'FakeElectron',
+        cookies: { get: async () => [], set: async () => {} },
+        clearStorageData: async () => {},
+        clearCache: async () => {},
+      });
+    },
+  };
+
+  const pool = createBrowserPool({
+    BaseWindow: FakeBaseWindow,
+    WebContentsView: FakeWebContentsView,
+    session: fakeSession,
+    shell: { openExternal() {} },
+    here: dir,
+    smoke: true,
+  });
+  const bridge = createCdpBridge({ pool, key, socketPath });
+  await bridge.start();
+  t.after(async () => {
+    await bridge.close();
+    pool.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Create a tab without attaching yet, then issue two parallel Target.setAutoAttach(true) calls
+  //    while Target.getTargetInfo is held open: both MUST coalesce into ONE attach & ONE sessionId!
+  const entry = pool.createTab({ url: 'https://race.example/', topicId: 'top_race', origin: 'agent', mode: 'parked' });
+  const c1 = await connectBridge(socketPath);
+  const c2 = await connectBridge(socketPath);
+  t.after(() => { c1.close(); c2.close(); });
+  await Promise.all([
+    c1.auth({ key, role: 'cdp', topicId: 'top_race' }),
+    c2.auth({ key, role: 'cdp', topicId: 'top_race' }),
+  ]);
+
+  let releaseTargetInfo!: () => void;
+  const entered = new Promise<void>((resolve) => { getTargetInfoEntered = resolve; });
+  getTargetInfoGate = () => {};
+  const auto1 = c1.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  const auto2 = c2.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  await entered;
+  releaseTargetInfo = (entry.wc.debugger as unknown as { _releaseGate: () => void })._releaseGate;
+  releaseTargetInfo();
+  await Promise.all([auto1, auto2]);
+
+  assert.equal(attachCalls, 1, 'parallel attachTab must attach debugger only once');
+  const attached1 = c1.events.filter((e: Record<string, unknown>) => e.method === 'Target.attachedToTarget');
+  const attached2 = c2.events.filter((e: Record<string, unknown>) => e.method === 'Target.attachedToTarget');
+  assert.equal(attached1.length, 1, `c1 should receive exactly one attachedToTarget: ${JSON.stringify(attached1)}`);
+  assert.equal(attached2.length, 1, `c2 should receive exactly one attachedToTarget: ${JSON.stringify(attached2)}`);
+  const sid1 = (attached1[0]!.params as { sessionId: string }).sessionId;
+  const sid2 = (attached2[0]!.params as { sessionId: string }).sessionId;
+  assert.equal(sid1, sid2, 'both clients must receive the exact same sessionId');
+  // Both clients can route commands using that single sessionId!
+  await c1.cdp('Page.enable', {}, sid1);
+  await c2.cdp('Page.enable', {}, sid2);
+
+  // Cleanly detach by closing both clients.
+  c1.close();
+  c2.close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(entry.wc.debugger.isAttached(), false);
+  assert.equal(entry.sessionId, null);
+
+  // 2. Disconnect WHILE attachTab is still in flight (awaiting Target.getTargetInfo), then reconnect:
+  //    the stale attach must not publish a zombie sessionId, and the reconnecting client must attach cleanly!
+  const c3 = await connectBridge(socketPath);
+  await c3.auth({ key, role: 'cdp', topicId: 'top_race' });
+  const enteredMid = new Promise<void>((resolve) => { getTargetInfoEntered = resolve; });
+  getTargetInfoGate = () => {};
+  const inFlightAuto = c3.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }).catch(() => {});
+  await enteredMid;
+  const releaseStale = (entry.wc.debugger as unknown as { _releaseGate: () => void })._releaseGate;
+  // Disconnect c3 BEFORE Target.getTargetInfo returns!
+  c3.close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(entry.wc.debugger.isAttached(), false);
+  // Now resolve the stale Target.getTargetInfo promise.
+  releaseStale();
+  await inFlightAuto;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(entry.sessionId, null, 'stale mid-disconnect attach must not publish a sessionId');
+
+  // Reconnect with c4: must attach cleanly with a single valid, routable sessionId!
+  const c4 = await connectBridge(socketPath);
+  t.after(() => c4.close());
+  await c4.auth({ key, role: 'cdp', topicId: 'top_race' });
+  await c4.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  const attached4 = c4.events.filter((e: Record<string, unknown>) => e.method === 'Target.attachedToTarget');
+  assert.equal(attached4.length, 1);
+  const sid4 = (attached4[0]!.params as { sessionId: string }).sessionId;
+  assert.equal(sid4, entry.sessionId);
+  await c4.cdp('Page.enable', {}, sid4);
 });

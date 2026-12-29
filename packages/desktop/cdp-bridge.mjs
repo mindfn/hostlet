@@ -231,8 +231,10 @@ export function createCdpBridge({
         if (enable && !wasEnabled) {
           const existing = pool.listTabsForTopic(state.topicId);
           for (const entry of existing) {
+            if (state.closed) return {};
             await pool.attachTab(entry);
           }
+          if (state.closed) return {};
           state.autoAttach = true;
           for (const entry of pool.listTabsForTopic(state.topicId)) {
             sendAttachedToConn(state, entry);

@@ -305,12 +305,20 @@ test('desktopBrowser env vars are validated only on a local socket, scrubbed fro
     assert.equal(srv.env?.HOSTLET_DESKTOP_BROWSER, undefined);
     assert.equal(srv.env?.HOSTLET_DESKTOP_BROWSER_KEY, undefined);
   }
+  const containsSecret = (value: unknown, needle: string): boolean => {
+    if (typeof value === 'string') return value.includes(needle);
+    if (Array.isArray(value)) return value.some((item) => containsSecret(item, needle));
+    if (value && typeof value === 'object') {
+      return Object.entries(value).some(([k, v]) => k.includes(needle) || containsSecret(v, needle));
+    }
+    return false;
+  };
   const statusRes = await overSocket(listenSocket, 'GET', '/api/host/status', { 'x-hostlet-key': listenKey });
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.text.includes(browserKey), false);
-  assert.equal(statusRes.text.includes(browserSocket), false);
+  assert.equal(containsSecret(JSON.parse(statusRes.text), browserKey), false);
+  assert.equal(containsSecret(JSON.parse(statusRes.text), browserSocket), false);
   const pathsRes = await overSocket(listenSocket, 'GET', '/api/host/paths', { 'x-hostlet-key': listenKey });
   assert.equal(pathsRes.status, 200);
-  assert.equal(pathsRes.text.includes(browserKey), false);
-  assert.equal(pathsRes.text.includes(browserSocket), false);
+  assert.equal(containsSecret(JSON.parse(pathsRes.text), browserKey), false);
+  assert.equal(containsSecret(JSON.parse(pathsRes.text), browserSocket), false);
 });

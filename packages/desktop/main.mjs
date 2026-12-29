@@ -457,14 +457,26 @@ async function smoke() {
     // Which members' clients the host finds (the version line it read, or false), as the console's member setup shows.
     const adapters = await fetch('/api/adapters').then((r) => r.json());
     const clients = Object.fromEntries(adapters.map((one) => [one.name, one.detected?.installed ? one.detected.version ?? true : false]));
-    const hostStatusText = await fetch('/api/host/status').then((r) => r.text());
-    const hostPathsText = await fetch('/api/host/paths').then((r) => r.text());
     await window.hostletDesktop.openView(${JSON.stringify(otherUrl)});
     return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events, clients,
-      browserKeyLeaked: hostStatusText.includes(${JSON.stringify(BROWSER_KEY)}) || hostPathsText.includes(${JSON.stringify(BROWSER_KEY)}),
-      browserSocketLeaked: hostStatusText.includes(${JSON.stringify(browserBridge.socketPath)}) || hostPathsText.includes(${JSON.stringify(browserBridge.socketPath)}),
     };
   })()`);
+  // Keep bridge credentials strictly in the main process: fetch parsed host responses from the renderer
+  // and inspect every decoded string/key here (so JSON-escaped Windows named pipes are checked accurately).
+  const hostApiSnapshots = await mainWindow.webContents.executeJavaScript(`Promise.all([
+    fetch('/api/host/status').then((r) => r.json()),
+    fetch('/api/host/paths').then((r) => r.json()),
+  ])`);
+  const containsSecret = (value, needle) => {
+    if (typeof value === 'string') return value.includes(needle);
+    if (Array.isArray(value)) return value.some((item) => containsSecret(item, needle));
+    if (value && typeof value === 'object') {
+      return Object.entries(value).some(([k, v]) => k.includes(needle) || containsSecret(v, needle));
+    }
+    return false;
+  };
+  result.browserKeyLeaked = containsSecret(hostApiSnapshots, BROWSER_KEY);
+  result.browserSocketLeaked = containsSecret(hostApiSnapshots, browserBridge.socketPath);
   // The page of another origin goes in a frame of the console. The console may still replace its page once (see
   // above), which drops the frame: put it in again until it is there and loaded.
   const otherOrigin = new URL(otherUrl).origin;
