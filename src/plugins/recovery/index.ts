@@ -293,6 +293,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           relay.recordOutageRetry(ref, policyId);
         },
         hasNetworkPolicy: () => relay.hasNetworkPolicy(),
+        needsNetworkProbe: (item, canWait) => relay.needsNetworkProbe(item, canWait),
         matchOutagePolicy: (item) => relay.matchOutagePolicy(item),
       });
       relay = startRelay(home, plugin, ctx, failures, outage, () => outage.reconcilePolicies());

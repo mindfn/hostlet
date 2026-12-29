@@ -9,7 +9,7 @@ import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
 import type { OutageController, OutagePolicyMatch, ReleasedFailure } from './outage.ts';
 import {
-  bundleDigest, DEFAULT_OUTAGE_MAX_WAIT_MINUTES, defaultOutagePolicy, readBundle,
+  bundleDigest, conditionUsesIssueField, DEFAULT_OUTAGE_MAX_WAIT_MINUTES, DEFAULT_OUTAGE_POLICY_ID, defaultOutagePolicy, readBundle,
 } from './policy.ts';
 import type { Action, Bundle, Filter, Policy, Work } from './policy.ts';
 
@@ -76,8 +76,13 @@ export type RecoveryOutcome =
 export interface RelayController {
   /** Synchronous pre-close check: whether an approved non-dryRun instant policy wants to route this failure. */
   canTakeOverFailure(info: TurnFailureTakeOver, networkUnreachable?: boolean): boolean;
-  /** Whether any active enabled policy inspects `issue.networkUnreachable`. */
+  /** Whether any active enabled policy structurally inspects `issue.networkUnreachable` or uses `wait_network_retry`. */
   hasNetworkPolicy(): boolean;
+  /** Whether a failure needs a connectivity probe before policy evaluation (based on scope and policy dependency). */
+  needsNetworkProbe(
+    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
+    canWait: (maxRetries: number, maxWaitMs: number) => boolean,
+  ): boolean;
   /** Evaluate active policies in list order for an offline failure (`issue.networkUnreachable === true`). */
   matchOutagePolicy(item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null }): OutagePolicyMatch;
   /** Record a run entry when outage recovery automatically retries a reply after connectivity returns. */
@@ -116,36 +121,17 @@ export function startRelay(
   let stopped = false;
   ctx.effect(() => { stopped = true; });
 
-  const policyIsNetwork = (policy: Policy) =>
-    JSON.stringify(policy.when).includes('networkUnreachable')
+  const policyUsesQuota = (policy: Policy) =>
+    conditionUsesIssueField(policy.when, 'quotaFull', { includeWholeIssue: true });
+  const policyUsesNetwork = (policy: Policy) =>
+    conditionUsesIssueField(policy.when, 'networkUnreachable', { includeWholeIssue: true })
+    || policy.actions.some((act) => act.kind === 'wait_network_retry');
+  const policyHasOutageWait = (policy: Policy) =>
+    policy.id === DEFAULT_OUTAGE_POLICY_ID
     || policy.actions.some((act) => act.kind === 'wait_network_retry');
 
-  const readLegacyOutage = (): Policy => {
-    const raw = readJson<Record<string, unknown>>(legacySettingsFile, {});
-    const legacyAutoRetry = raw.autoRetry !== false && raw.autoRetry !== 'false';
-    const parseNonNeg = (value: unknown, fallback: number) => {
-      if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.floor(value));
-      if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Math.max(0, Math.floor(Number(value)));
-      return fallback;
-    };
-    const legacyMaxRetries = parseNonNeg(raw.maxAutoRetries, 1);
-    const legacyMaxWait = parseNonNeg(raw.maxWaitMinutes, DEFAULT_OUTAGE_MAX_WAIT_MINUTES);
-    return defaultOutagePolicy({
-      enabled: legacyAutoRetry && legacyMaxRetries > 0,
-      maxAttemptsPerReply: legacyMaxRetries > 0 ? legacyMaxRetries : 1,
-      maxWaitMinutes: legacyMaxWait,
-    });
-  };
-
-  const builtInOutage = readLegacyOutage();
-  const defaultBundle: Bundle = { policies: [builtInOutage] };
-  const defaultApproved: Stored & { approved: { by: string; at: number; digest: string } } = {
-    bundle: defaultBundle,
-    approved: { by: OWNER_ID, at: 0, digest: bundleDigest(defaultBundle) },
-    outageMigrated: true,
-  };
-
-  const cleanLegacyOutageSettings = () => {
+  // One-time legacy migration boundary: reads retired settings.json outage keys only until policies.json is migrated.
+  const stripLegacyOutageSettings = () => {
     if (home.checkOnly) return;
     const raw = readJson<Record<string, unknown>>(legacySettingsFile, {});
     if (!('autoRetry' in raw) && !('maxAutoRetries' in raw) && !('maxWaitMinutes' in raw)) return;
@@ -153,28 +139,76 @@ export function startRelay(
     writeJson(legacySettingsFile, rest);
   };
 
-  let stored = readJson<Stored | undefined>(storedFile, undefined);
-  if (stored && !stored.outageMigrated) {
-    const policies = Array.isArray(stored.bundle?.policies) ? stored.bundle.policies : [];
-    const hasOutage = policies.some(policyIsNetwork);
-    const wasApproved = !!stored.approved
-      && stored.approved.by === OWNER_ID
-      && stored.approved.digest === bundleDigest(stored.bundle);
+  const loadAndMigratePolicies = (): {
+    stored: Stored | undefined;
+    defaultApproved: Stored & { approved: { by: string; at: number; digest: string } };
+    unmigratedOutageFallback: Policy | undefined;
+  } => {
+    const parseNonNeg = (value: unknown, fallback: number) => {
+      if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.floor(value));
+      if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Math.max(0, Math.floor(Number(value)));
+      return fallback;
+    };
+    const buildLegacyOutagePolicy = (): Policy => {
+      const raw = readJson<Record<string, unknown>>(legacySettingsFile, {});
+      const legacyAutoRetry = raw.autoRetry !== false && raw.autoRetry !== 'false';
+      const legacyMaxRetries = parseNonNeg(raw.maxAutoRetries, 1);
+      const legacyMaxWait = parseNonNeg(raw.maxWaitMinutes, DEFAULT_OUTAGE_MAX_WAIT_MINUTES);
+      return defaultOutagePolicy({
+        enabled: legacyAutoRetry && legacyMaxRetries > 0,
+        maxAttemptsPerReply: legacyMaxRetries > 0 ? legacyMaxRetries : 1,
+        maxWaitMinutes: legacyMaxWait,
+      });
+    };
+
+    const existing = readJson<Stored | undefined>(storedFile, undefined);
+    if (existing?.outageMigrated) {
+      const fallbackBundle: Bundle = { policies: [defaultOutagePolicy()] };
+      return {
+        stored: existing,
+        defaultApproved: { bundle: fallbackBundle, approved: { by: OWNER_ID, at: 0, digest: bundleDigest(fallbackBundle) }, outageMigrated: true },
+        unmigratedOutageFallback: undefined,
+      };
+    }
+
+    const legacyOutage = buildLegacyOutagePolicy();
+    const defaultBundle: Bundle = { policies: [legacyOutage] };
+    const defaultApproved: Stored & { approved: { by: string; at: number; digest: string } } = {
+      bundle: defaultBundle,
+      approved: { by: OWNER_ID, at: 0, digest: bundleDigest(defaultBundle) },
+      outageMigrated: true,
+    };
+    if (!existing) {
+      return { stored: undefined, defaultApproved, unmigratedOutageFallback: undefined };
+    }
+
+    const policies = Array.isArray(existing.bundle?.policies) ? existing.bundle.policies : [];
+    const hasOutage = policies.some(policyHasOutageWait);
+    const wasApproved = !!existing.approved
+      && existing.approved.by === OWNER_ID
+      && existing.approved.digest === bundleDigest(existing.bundle);
     if (hasOutage) {
-      stored = { ...stored, outageMigrated: true };
-      if (!home.checkOnly) writeJson(storedFile, stored);
-      cleanLegacyOutageSettings();
-    } else if (wasApproved) {
-      const nextBundle: Bundle = { policies: [builtInOutage, ...policies] };
-      stored = {
+      const migrated: Stored = { ...existing, outageMigrated: true };
+      if (!home.checkOnly) writeJson(storedFile, migrated);
+      stripLegacyOutageSettings();
+      return { stored: migrated, defaultApproved, unmigratedOutageFallback: undefined };
+    }
+    if (wasApproved) {
+      const nextBundle: Bundle = { policies: [legacyOutage, ...policies] };
+      const migrated: Stored = {
         bundle: nextBundle,
-        approved: { ...stored.approved!, digest: bundleDigest(nextBundle) },
+        approved: { ...existing.approved!, digest: bundleDigest(nextBundle) },
         outageMigrated: true,
       };
-      if (!home.checkOnly) writeJson(storedFile, stored);
-      cleanLegacyOutageSettings();
+      if (!home.checkOnly) writeJson(storedFile, migrated);
+      stripLegacyOutageSettings();
+      return { stored: migrated, defaultApproved, unmigratedOutageFallback: undefined };
     }
-  }
+    // Unapproved pre-migration bundle stays fail-closed for its own rules while keeping outage recovery active until saved.
+    return { stored: existing, defaultApproved, unmigratedOutageFallback: legacyOutage };
+  };
+
+  let { stored, defaultApproved, unmigratedOutageFallback } = loadAndMigratePolicies();
   const attempts = home.checkOnly
     ? new Map<string, { turnId: string; count: number; limit?: string }>()
     : new Map(Object.entries(readJson<Record<string, { turnId: string; count: number; limit?: string }>>(attemptsFile, {})));
@@ -200,8 +234,8 @@ export function startRelay(
     // Preserve an unapproved bundle (e.g. stripped during migration from disabled member-relay) for owner inspection;
     // runtime execution still fails closed until the owner explicitly saves again.
     const existing = stored?.bundle?.policies ?? [];
-    const preview = !stored?.outageMigrated && !existing.some(policyIsNetwork)
-      ? [builtInOutage, ...existing]
+    const preview = unmigratedOutageFallback && !existing.some(policyHasOutageWait)
+      ? [unmigratedOutageFallback, ...existing]
       : existing;
     return {
       policies: preview,
@@ -730,8 +764,9 @@ export function startRelay(
       const digest = bundleDigest(bundle);
       const next: Stored = { bundle, approved: { by: OWNER_ID, at: Date.now(), digest }, outageMigrated: true };
       if (!home.checkOnly) writeJson(storedFile, next);
-      cleanLegacyOutageSettings();
+      stripLegacyOutageSettings();
       stored = next;
+      unmigratedOutageFallback = undefined;
       if (!stopped && !home.checkOnly) policiesPush.replace();
       record({ at: Date.now(), kind: 'policy_save', memberId: '-', outcome: `${bundle.policies.length} 条策略` });
       onPoliciesChanged?.();
@@ -833,18 +868,51 @@ export function startRelay(
     && (!policy.guard.adapters || policy.guard.adapters.includes(member.adapter ?? ''))
     && (!policy.guard.topicIds || policy.guard.topicIds.includes(topicId));
   const drySeen = new Set<string>();
-  const policyUsesQuota = (policy: Policy) => JSON.stringify(policy.when).includes('quotaFull');
-  const policyUsesNetwork = (policy: Policy) => JSON.stringify(policy.when).includes('networkUnreachable');
 
   const outagePolicies = (): readonly Policy[] => {
     const approved = active();
     if (approved) return approved.bundle.policies;
     // Unapproved legacy bundle (e.g. disabled member-relay migration) still keeps built-in outage recovery until owner saves.
-    return stored && !stored.outageMigrated ? [builtInOutage] : [];
+    return unmigratedOutageFallback ? [unmigratedOutageFallback] : [];
   };
 
   const hasNetworkPolicy = (): boolean =>
     !stopped && outagePolicies().some((policy) => policy.enabled && policyUsesNetwork(policy));
+
+  const needsNetworkProbe = (
+    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
+    canWait: (maxRetries: number, maxWaitMs: number) => boolean,
+  ): boolean => {
+    if (stopped) return false;
+    const list = outagePolicies();
+    if (!list.length) return false;
+    const member = members.get(item.memberId);
+    if (!member?.adapter || !member.enabled) return false;
+    for (const policy of list) {
+      if (!policy.enabled || !inScope(policy, member, item.topicId)) continue;
+      if (policyUsesNetwork(policy)) {
+        const primary = policy.actions[0];
+        if (policy.actions.length === 1 && primary?.kind === 'wait_network_retry' && !policy.dryRun) {
+          const maxWaitMs = (primary.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES) * 60_000;
+          if (canWait(policy.guard.maxAttemptsPerReply, maxWaitMs)) return true;
+          continue;
+        }
+        return true;
+      }
+      if (!policyUsesQuota(policy)) {
+        let staticMatch = false;
+        try {
+          staticMatch = evaluateCondition({
+            member: { id: member.id, adapter: member.adapter },
+            issue: { networkUnreachable: false, quotaFull: null, reason: item.reason, topicId: item.topicId },
+            topic: { id: item.topicId },
+          }, policy.when);
+        } catch { staticMatch = false; }
+        if (staticMatch) return false;
+      }
+    }
+    return false;
+  };
 
   const matchOutagePolicy = (
     item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
@@ -1288,5 +1356,5 @@ export function startRelay(
     }
   }
 
-  return { canTakeOverFailure, hasNetworkPolicy, matchOutagePolicy, recordOutageRetry, recoverItem, handlePassiveFailure };
+  return { canTakeOverFailure, hasNetworkPolicy, needsNetworkProbe, matchOutagePolicy, recordOutageRetry, recoverItem, handlePassiveFailure };
 }

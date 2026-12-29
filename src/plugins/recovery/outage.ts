@@ -75,6 +75,10 @@ export interface OutagePolicyHooks {
   onEnteredOutage?(replyId: string, turnId: string): void;
   onRetried?(item: ReleasedFailure, policyId: string): void;
   hasNetworkPolicy(): boolean;
+  needsNetworkProbe(
+    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
+    canWait: (maxRetries: number, maxWaitMs: number) => boolean,
+  ): boolean;
   matchOutagePolicy(item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null }): OutagePolicyMatch;
 }
 
@@ -183,22 +187,18 @@ export function startOutage(
     const limit = effectiveMaxWaitMs(policyMaxWaitMs);
     return limit > 0 && now - item.failedAt > limit;
   };
+  const canWait = (item: Failure, maxRetries: number, maxWaitMs: number) =>
+    (retryCounts.get(item.replyId) ?? 0) < maxRetries && !outageExpired(item, maxWaitMs);
   const matchWait = (item: Failure): Extract<OutagePolicyMatch, { kind: 'wait' }> | undefined => {
     if (!endpoints.length) return undefined;
     const matched = hooks.matchOutagePolicy(item);
     if (matched.kind !== 'wait') return undefined;
-    if ((retryCounts.get(item.replyId) ?? 0) >= matched.maxRetries) return undefined;
-    if (outageExpired(item, matched.maxWaitMs)) return undefined;
+    if (!canWait(item, matched.maxRetries, matched.maxWaitMs)) return undefined;
     return matched;
   };
   const needsProbe = (item: Failure): boolean => {
     if (!detects()) return false;
-    const matched = hooks.matchOutagePolicy(item);
-    if (matched.kind === 'none') return false;
-    if (matched.kind === 'wait') {
-      return (retryCounts.get(item.replyId) ?? 0) < matched.maxRetries && !outageExpired(item, matched.maxWaitMs);
-    }
-    return true;
+    return hooks.needsNetworkProbe(item, (maxRetries, maxWaitMs) => canWait(item, maxRetries, maxWaitMs));
   };
   const isFloorProgress = (message: Message) => message.from.kind === 'member' && hasContent(message)
     && message.status !== 'failed' && message.status !== 'canceled' && message.status !== 'processing';

@@ -1267,4 +1267,28 @@ test('legacy settings.json outage fields migrate cleanly into default network-ou
   assert.equal('maxAutoRetries' in cleanedSettings, false);
   assert.equal('maxWaitMinutes' in cleanedSettings, false);
   assert.deepEqual(cleanedSettings.endpoints, []);
+
+  // 3) Legacy approved policy whose issue.reason literal contains "networkUnreachable" MUST NOT skip default outage migration.
+  const home3 = testDirectory('recovery-legacy-literal-');
+  writePluginSettings(home3, 'recovery', { endpoints: [], maxAutoRetries: 2, maxWaitMinutes: 90, autoRetry: true });
+  const literalBundle = {
+    policies: [{
+      id: 'legacy-alert', enabled: true, dryRun: false,
+      when: { path: 'issue.reason', contains: 'networkUnreachable' },
+      actions: [{ kind: 'notify' }],
+      guard: { adapters: ['agy'], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+    }],
+  };
+  writeJson(join(home3, 'data', 'recovery', 'policies.json'), {
+    bundle: literalBundle,
+    approved: { by: 'owner', at: Date.now(), digest: bundleDigest(literalBundle) },
+  });
+  const t3 = await testHost(home3);
+  ctx.after(() => t3.close());
+  const pol3 = await api<{ approved: boolean; policies: Array<{ id: string; guard: { maxAttemptsPerReply: number }; actions: Array<{ kind: string; maxWaitMinutes?: number }> }> }>(t3, 'GET', '/api/recovery/policies');
+  assert.equal(pol3.approved, true);
+  assert.deepEqual(pol3.policies.map((p) => [p.id, p.guard.maxAttemptsPerReply]), [['network-outage-retry', 2], ['legacy-alert', 1]]);
+  assert.deepEqual(pol3.policies[0]!.actions, [{ kind: 'wait_network_retry', maxWaitMinutes: 90 }]);
+  const cleanedSettings3 = readJson<Record<string, unknown>>(join(home3, 'data', 'recovery', 'settings.json'), {});
+  assert.equal('maxAutoRetries' in cleanedSettings3, false);
 });

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readCondition } from 'hostlet/sdk';
+import { parseConditionPath, readCondition } from 'hostlet/sdk';
 import type { Condition } from 'hostlet/sdk';
 
 /** What a relay action acts on: one member's failure or plan (or bare global member credential switch for owner). */
@@ -194,6 +194,31 @@ const sortValue = (value: unknown): unknown => {
   }
   return value;
 };
+
+/**
+ * Structurally inspect whether a condition references `issue.<field>` by walking `all`/`any`/`not`
+ * and parsing leaf `path` values (never matching comparison literals such as `issue.reason`).
+ * When `includeWholeIssue` is true, leaves inspecting root or `issue` as a whole also count.
+ */
+export function conditionUsesIssueField(
+  condition: Condition | undefined,
+  field: 'networkUnreachable' | 'quotaFull',
+  options?: { includeWholeIssue?: boolean },
+): boolean {
+  if (!condition || typeof condition !== 'object') return false;
+  if (Array.isArray(condition.all)) return condition.all.some((one) => conditionUsesIssueField(one, field, options));
+  if (Array.isArray(condition.any)) return condition.any.some((one) => conditionUsesIssueField(one, field, options));
+  if (condition.not) return conditionUsesIssueField(condition.not, field, options);
+  if (typeof condition.path !== 'string') return !!options?.includeWholeIssue;
+  try {
+    const segments = parseConditionPath(condition.path);
+    if (segments[0] !== 'issue') return false;
+    if (segments.length === 1) return !!options?.includeWholeIssue;
+    return segments[1] === field;
+  } catch {
+    return false;
+  }
+}
 
 /** Canonical digest of an approved bundle: any edit, enable toggle or dryRun change invalidates it.
  *  Accepts generic JSON objects so previously approved bundles on disk remain verifiable until re-saved. */

@@ -1390,3 +1390,50 @@ test('unified outage policy respects topic scope, dryRun suggestions, and custom
   assert.equal(snapAfterDry.outage, false);
   assert.deepEqual(snapAfterDry.items, []);
 });
+
+test('online-only policy (networkUnreachable === false) probes before deciding and never retries when offline', async (ctx) => {
+  let probes = 0;
+  let reachable = false;
+  const { t, entry } = await boot({
+    probe: async () => {
+      probes += 1;
+      return reachable;
+    },
+    backoffMs: [60_000],
+  });
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  const excludedTopic = t.topics.create({ title: 'outside online-only scope' });
+
+  await entry.invoke('recovery.policy_save', {
+    policies: [{
+      id: 'online-only-retry', enabled: true, dryRun: false,
+      when: { path: 'issue.networkUnreachable', equals: false },
+      actions: [{ kind: 'retry' }],
+      guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+    }],
+  });
+
+  // 1) Offline failure inside scope MUST probe once and NEVER retry.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail offline online-only', targets: [ann.id] });
+  await until(() => probes === 1, 'connectivity probed for network-dependent online-only policy');
+  await until(() => t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.length > 0, 'failure settled on member health');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(probes, 1);
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'no retry while network is unreachable');
+
+  // 2) Failure outside policy scope does NOT waste a probe.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: excludedTopic.id, from: owner, content: '!fail out of scope', targets: [ann.id] });
+  await until(() => t.a2a.turns(excludedTopic.id, { memberId: ann.id })[0]?.status === 'failed', 'excluded topic failed');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(probes, 1, 'out-of-scope failure does not trigger connectivity probe');
+
+  // 3) Once network is reachable, a fresh in-scope failure probes and DOES retry online.
+  reachable = true;
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail online retry works', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((one) => one.status === 'completed').length === 1, 'online failure retried and completed');
+  assert.equal(probes, 2);
+});
