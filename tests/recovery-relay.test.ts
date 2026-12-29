@@ -1519,3 +1519,124 @@ test('offline failure with an earlier quota rule uses one shared decision to rea
   assert.equal(snap2.outage, false);
   assert.deepEqual(snap2.items, []);
 });
+
+test('cancelling an outage wait while automatic retry dispatch awaits quota prevents the retry', async (ctx) => {
+  let reachable = false;
+  let quotaGate: PromiseWithResolvers<void> | undefined;
+  let quotaEntered: PromiseWithResolvers<void> | undefined;
+  const { t, entry } = await boot({ probe: async () => reachable, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+  t.registerAdapter('gated-quota', {
+    ...echo,
+    title: 'Gated quota fixture',
+    protocols: ['openai'],
+    append: false,
+    open: fixtureOpen,
+    quota: async () => {
+      if (quotaGate) {
+        quotaEntered?.resolve();
+        await quotaGate.promise;
+      }
+      return [{ label: 'A', usedPercent: 100, models: ['fixture-x'] }];
+    },
+  } as never);
+  const ann = t.members.save({ name: 'Ann', handle: 'anngated', adapter: 'gated-quota', options: { model: 'fixture-x' } });
+  const bob = t.members.save({ name: 'Bob', handle: 'bobgated', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const topic = t.topics.create({ title: 'cancel during retryAll quota' });
+
+  await entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'not-full-handoff', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+        guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      defaultOutagePolicy({ enabled: true, maxAttemptsPerReply: 1 }),
+    ],
+  });
+
+  // 1) Offline failure enters outage pending cleanly.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail wait then cancel', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'entered outage');
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1);
+
+  // 2) Network recovers -> retryAll suspends inside quota check -> owner clicks cancel -> unblock quota.
+  quotaGate = Promise.withResolvers<void>();
+  quotaEntered = Promise.withResolvers<void>();
+  reachable = true;
+  await fetch(`${t.host.url}/api/recovery/probe`, { method: 'POST' });
+  await quotaEntered.promise;
+  const canceled = await (await fetch(`${t.host.url}/api/recovery/cancel`, { method: 'POST' })).json() as { outage: boolean; items: unknown[] };
+  assert.equal(canceled.outage, false);
+  assert.deepEqual(canceled.items, []);
+  quotaGate.resolve();
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'cancelled wait must not dispatch an automatic retry after quota resolves');
+  assert.equal((await readRuns(entry)).filter((r) => r.kind === 'wait_network_retry').length, 0);
+});
+
+test('overlapping policy saves do not drop pending outage items when superseded reconciliation aborts', async (ctx) => {
+  let quotaGate: PromiseWithResolvers<void> | undefined;
+  let quotaEntered: PromiseWithResolvers<void> | undefined;
+  let quotaCalls = 0;
+  const { t, entry } = await boot({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+  t.registerAdapter('gated-reconcile', {
+    ...echo,
+    title: 'Gated reconcile fixture',
+    protocols: ['openai'],
+    append: false,
+    open: fixtureOpen,
+    quota: async () => {
+      quotaCalls += 1;
+      if (quotaGate && quotaCalls === 1) {
+        quotaEntered?.resolve();
+        await quotaGate.promise;
+      }
+      return [{ label: 'A', usedPercent: 100, models: ['fixture-x'] }];
+    },
+  } as never);
+  const ann = t.members.save({ name: 'Ann', handle: 'annrec', adapter: 'gated-reconcile', options: { model: 'fixture-x' } });
+  const bob = t.members.save({ name: 'Bob', handle: 'bobrec', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const topic1 = t.topics.create({ title: 'reconcile wait 1' });
+  const topic2 = t.topics.create({ title: 'reconcile wait 2' });
+
+  // Both topic1 and topic2 enter outage pending under default outage policy.
+  failuresLeft = 2;
+  t.a2a.send({ topicId: topic1.id, from: owner, content: '!fail first wait', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'topic1 entered outage');
+  t.a2a.send({ topicId: topic2.id, from: owner, content: '!fail second wait', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic2.id, { memberId: ann.id })[0]?.status === 'failed', 'topic2 failed');
+  const before = await (await fetch(`${t.host.url}/api/recovery`)).json() as { items: Array<{ topicId: string }> };
+  assert.equal(before.items.length, 2);
+
+  // Save 1 would drop topic1 (wait scoped only to topic2) and pauses on topic2's quota check.
+  quotaGate = Promise.withResolvers<void>();
+  quotaEntered = Promise.withResolvers<void>();
+  const save1 = entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'topic2-quota-handoff', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+        guard: { topicIds: [topic2.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      { ...defaultOutagePolicy(), guard: { topicIds: [topic2.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 } },
+    ],
+  });
+  await quotaEntered.promise;
+
+  // Save 2 supersedes Save 1 and restores global default outage policy -> MUST keep BOTH topic1 and topic2 in pending!
+  await entry.invoke('recovery.policy_save', { policies: [defaultOutagePolicy()] });
+  quotaGate.resolve();
+  await save1;
+
+  const after = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: Array<{ topicId: string }> };
+  assert.equal(after.outage, true);
+  assert.deepEqual(after.items.map((one) => one.topicId).sort(), [topic1.id, topic2.id].sort(), 'latest save keeps both pending outage items intact');
+});

@@ -205,7 +205,7 @@ export function startOutage(
   const matchWait = async (item: Failure, networkUnreachable: boolean | null): Promise<WaitPolicy | undefined> => {
     if (!endpoints.length) return undefined;
     const matched = await hooks.decideWait(item, networkUnreachable);
-    if (!matched) return undefined;
+    if (!endpoints.length || !matched) return undefined;
     if (!canWait(item, matched.maxRetries, matched.maxWaitMs)) return undefined;
     return matched;
   };
@@ -352,6 +352,7 @@ export function startOutage(
   const retryAll = (automatic = false): Promise<void> => {
     if (dispatching) return dispatching.task;
     if (!pending.size || stopped || home.checkOnly) return Promise.resolve();
+    reconcileSeq++;
     const wasOutage = outage;
     abortProbe();
     leaveOutage();
@@ -368,14 +369,17 @@ export function startOutage(
       const released: ReleasedFailure[] = [];
       for (const [index, group] of [...groups.values()].entries()) {
         if (index > 0) await wait(staggerMs, undefined, { signal, ref: false });
-        if (signal.aborted) return;
+        if (signal.aborted || stopped) return;
         for (const item of group) {
+          if (signal.aborted || stopped) return;
+          if (pending.get(item.replyId) !== item) continue;
+          // Re-validate the matched wait policy as an offline failure (for which it was queued) before dispatching retry.
+          const waitMatch = automatic ? await matchWait(item, true) : undefined;
+          if (signal.aborted || stopped) return;
           if (pending.get(item.replyId) !== item) continue;
           const reply = failedReply(item.replyId);
           const advanced = !!reply && floorAdvanced(reply, item.afterSeq);
           const valid = current(item);
-          // Re-validate the matched wait policy as an offline failure (for which it was queued) before dispatching retry.
-          const waitMatch = automatic ? await matchWait(item, true) : undefined;
           let handedOff = false;
           if (valid && (!automatic || (!advanced && !!waitMatch))) {
             try {
@@ -395,7 +399,7 @@ export function startOutage(
           save();
         }
       }
-      notifyReleased(released);
+      if (!signal.aborted && !stopped) notifyReleased(released);
     }).catch((error: unknown) => {
       if (!signal.aborted) throw error;
     }).finally(() => {
@@ -454,6 +458,7 @@ export function startOutage(
 
   const cancel = () => {
     if (home.checkOnly) return;
+    reconcileSeq++;
     const wasOutage = outage;
     abortProbe();
     dispatching?.control.abort();
@@ -485,31 +490,37 @@ export function startOutage(
     }
     return { droppedCandidates, released };
   };
-  const dropIneligiblePending = async (seq: number) => {
-    const released: ReleasedFailure[] = [];
-    let droppedPending = false;
-    const wasOutage = outage;
+  // Phase 1 (pure async evaluation): collect pending items to drop without mutating `pending` or `recovery_gave_up`.
+  const collectIneligiblePending = async (seq: number, wasOutage: boolean): Promise<Failure[] | null> => {
+    const toDrop: Failure[] = [];
     for (const [replyId, item] of [...pending.entries()]) {
       const keep = endpoints.length > 0 ? !!(await matchWait(item, wasOutage ? true : false)) : false;
-      if (stopped || seq !== reconcileSeq) return { droppedPending: false, released: [] as ReleasedFailure[] };
+      if (stopped || seq !== reconcileSeq) return null;
       if (pending.get(replyId) !== item) continue;
-      if (keep) continue;
-      pending.delete(replyId);
-      abandon(item);
-      released.push(toReleased(item, wasOutage ? true : false));
-      droppedPending = true;
+      if (!keep) toDrop.push(item);
     }
-    return { droppedPending, released };
+    if (stopped || seq !== reconcileSeq) return null;
+    return toDrop;
   };
   const reconcileState = async (probeChanged: boolean) => {
     if (stopped || home.checkOnly) return;
     const seq = ++reconcileSeq;
+    const wasOutage = outage;
+    const pendingDrops = await collectIneligiblePending(seq, wasOutage);
+    if (!pendingDrops || stopped || seq !== reconcileSeq) return;
+    // Phase 2 (atomic synchronous commit): still the latest reconcile pass, commit all drops and releases together.
+    const released: ReleasedFailure[] = [];
+    let droppedPending = false;
+    for (const item of pendingDrops) {
+      if (pending.get(item.replyId) !== item) continue;
+      pending.delete(item.replyId);
+      abandon(item);
+      released.push(toReleased(item, wasOutage ? true : false));
+      droppedPending = true;
+    }
     const cand = dropIneligibleCandidates();
-    const pend = await dropIneligiblePending(seq);
-    if (stopped || seq !== reconcileSeq) return;
     const droppedCandidates = cand.droppedCandidates;
-    const droppedPending = pend.droppedPending;
-    const released = [...cand.released, ...pend.released];
+    released.push(...cand.released);
     const activeDetect = detects();
     const needReset = probeChanged || !endpoints.length
       || ((!pending.size && !candidates.size) && (droppedPending || droppedCandidates || outage || !!poll));
