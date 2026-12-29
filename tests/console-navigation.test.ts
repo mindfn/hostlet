@@ -137,7 +137,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
     Object.assign(PDL_SLOTS, JSON.parse(JSON.stringify({ 'nav.workspace': pdl.slots['nav.workspace'], 'nav.settings': pdl.slots['nav.settings'], 'ext.kinds': pdl.slots['ext.kinds'] })));
     ['chat', 'system', 'plans', 'plugins', 'member'].forEach((route) => PAGES[route] = () => {});
     PLUG_ROUTES.set('plans', { space: 'workspace', item: true });
-    if (!${withTopicViews}) ENGINE_PARTS.addressParam = (route, args) => route === 'chat' ? 'top_here' : args.p;
+    if (!${withTopicViews}) ENGINE_PARTS.addressOf = (route) => route === 'chat' ? 'chat-top_here' : undefined;
     const main = ctPages();
     CT_SHOWN[main] = true;
     const content = { dataset: { lc: main, c: main }, parentElement: document.body, closest() { return null; } };
@@ -5782,6 +5782,27 @@ test('pushed address labels repaint the addresses the page shows, without readin
   });
 });
 
+test('a plugin adds to the settings of a topic, and is told which topic they are of', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, { 'dlg.hlTopicSet': pdl.views['dlg.hlTopicSet'] });
+    pdlBaseTake();
+    const topic = { id: 'top_set', title: '实施', tags: [], archivedAt: null };
+    fixtureTopics([topic]);
+    HU.topicSet = { id: topic.id, members: [], tab: 'basic' };
+    S.plugins.fixture = { installed: true, on: true };
+    fetch = () => new Promise(() => {});
+    pdlRegister({
+      views: { 'fixture.part': { blocks: [{ type: 'text', text: '$.id' }] } },
+      inserts: [{ id: 'part', anchor: 'topic.settings', at: 'inside', node: { type: 'view', id: 'fixture.part', data: '@' } }],
+    }, 'fixture');
+    pdlTree();
+  `);
+  assert.match(nav.run("pdlViewOf('dlg.hlTopicSet', VM.hlTopicSet())") as string, />top_set</);
+});
+
 test('the overview uses the home icon and leaves parent changes in topic settings', async () => {
   assert.deepEqual(JSON.parse(consoleNav().run("JSON.stringify([pdlText(VIEW_ENTRIES.get('overview').title), VIEW_ENTRIES.get('overview').icon])")), ['概览', 'home']);
   assert.deepEqual(pdl.layout.regions.panel.chrome.home, { key: 'overview' });
@@ -6462,7 +6483,7 @@ test('member details show the owning person and keep their actions apart from ag
 
 test('plugin identities keep their authorship and delivery roles outside member settings', async () => {
   const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js');
+  nav.load('pdl/library/icons.js', 'app/config-form.js');
   nav.run(`
     hlEnsure = () => {};
     IO.port = { file: path => path };
@@ -6825,7 +6846,7 @@ test('a plugin member registered for some topics is offered in those alone and i
     const agent = (id) => ({ id, name: id, handle: id, kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true });
     const plugin = (id, extra) => ({ id, name: id, handle: id, kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, ...extra });
     HL.members = [agent('ann'), agent('ben'), plugin('open'), plugin('guest', { topics: ['here'] }), plugin('hidden', { topics: [] })];
-    fixtureTopics([{ id: 'here', title: 'Here', tags: [], members: ['ann'], routing: { mode: 'fix', target: 'guest' } }, { id: 'other', title: 'Other', tags: [] }]);
+    fixtureTopics([{ id: 'here', title: 'Here', tags: [], members: ['ann'], routing: { mode: 'fix', target: 'guest' } }, { id: 'other', title: 'Other', tags: [] }, { id: 'share:f1/topic/top_far', title: 'Far', tags: [] }, { id: 'share:f1/topic/top_named', title: 'Named', tags: [], members: ['ann'] }]);
     HL.topic = { id: 'here', messages: [], live: {} };
     await fixtureAbout('here', undefined, []);
     HL_TOPIC_CATALOG = new Set(['here', 'other']);
@@ -6836,6 +6857,8 @@ test('a plugin member registered for some topics is offered in those alone and i
   assert.equal(offered('here'), 'ann,guest', 'whatever the topic\'s own list says');
   assert.equal(offered('other'), 'ann,ben,open');
   assert.equal(offered(), 'ann,ben,open');
+  assert.equal(offered('share:f1/topic/top_far'), '', 'nobody of this host works in a topic living elsewhere unless named');
+  assert.equal(offered('share:f1/topic/top_named'), 'ann');
   assert.equal(nav.run("cfMembers().join(',')"), 'ann,ben,open');
   assert.equal(nav.run("hlMentionItems('').map(m => m.id).join(',')"), 'ann,guest');
 
@@ -8333,6 +8356,33 @@ test('a plugin read declared pushed is read once, then taken from the view pushe
   assert.deepEqual(shown(), { version: 3 });
 });
 
+test('a pushed plugin read of a topic on another host is read again when that host tells of a change', async () => {
+  const nav = consoleNav(), far = 'share:f1/topic/top_far';
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    PDL_PLUGIN_REQ.board = { view: { path: 'view', pushed: 'board.view', query: { topic: 'state.topic' } } };
+    S.plug.board = { top_here: { topic: '${far}' } };
+    let version = 0;
+    globalThis.requests = [];
+    hlFetch = async (_method, path) => { requests.push(path); return { version }; };
+    globalThis.boardModel = () => VM.plugin('board', { view: 'view' }, {});
+    boardModel();
+    __paintPlugins();
+  `);
+  const read = async () => { nav.run('__paintPlugins()'); await nav.run('new Promise(resolve => setTimeout(resolve, 20))'); return nav.run('requests.length'); };
+  assert.equal(await read(), 1);
+  nav.run("version = 1; plugInvalidate('board.view', { op: 'stale', topic: 'share:f1/topic/top_other' })");
+  assert.equal(await read(), 1, 'another topic there makes no difference');
+  nav.run(`plugInvalidate('board.view', { op: 'stale', topic: '${far}' })`);
+  assert.equal(await read(), 2);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(boardModel().view)') as string), { version: 1 });
+  const lets = async (...ops: string[]) => {
+    await nav.run(`hlFetch = async (_method, path) => path.endsWith('/ops') ? { ops: ${JSON.stringify(ops)}, reachable: true } : (requests.push(path), { version }); HL_TOPIC_OPS.refresh('${far}')`);
+    return read();
+  };
+  assert.deepEqual([await lets('channel.messages', 'board.view'), await lets('channel.messages'), await lets('channel.messages', 'board.view')], [2, 2, 3], 'and once that host lets more of it be done');
+});
+
 test('the file tree carries no refresh button, roots caption or empty hint', () => {
   const text = JSON.stringify(worksPdl.views['ws.files']);
   assert.doesNotMatch(text, /hlFilesRefresh/);
@@ -8358,10 +8408,10 @@ test('the rendered project tree exposes the actions granted to each row', () => 
       return JSON.stringify(menuItems(key).map(item => item.data.op));
     };
   `);
-  assert.equal(nav.run('ops({ dir: true, canEdit: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","rename","mkdir","remove"]');
-  assert.equal(nav.run('ops({ canEdit: true, revealLabel: "在访达中显示" })'), '["copy","reveal","rename","remove"]');
-  assert.equal(nav.run('ops({ dir: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","mkdir"]');
-  assert.equal(nav.run('ops({ revealLabel: "在访达中显示" })'), '["copy","reveal"]');
+  assert.equal(nav.run('ops({ canLocate: true, canReveal: true, dir: true, canEdit: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","rename","mkdir","remove"]');
+  assert.equal(nav.run('ops({ canLocate: true, canReveal: true, canEdit: true, revealLabel: "在访达中显示" })'), '["copy","reveal","rename","remove"]');
+  assert.equal(nav.run('ops({ canLocate: true, canReveal: true, dir: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","mkdir"]');
+  assert.equal(nav.run('ops({ canLocate: true, canReveal: true, revealLabel: "在访达中显示" })'), '["copy","reveal"]');
 });
 
 test('file tree rows expose platform-appropriate reveal labels and post to /reveal for roots, folders and files', async () => {
@@ -9160,6 +9210,9 @@ test('receipt pushes update only affected avatars, with live and pending deliver
   assert.equal(run('delivery().state'), 'read');
   assert.equal(run('delivery().open'), undefined);
   assert.equal(run("HL.topic.messages.some(m => m.id === 'offPage')"), false);
+
+  assert.equal(run("hlItem({ m: { ...HL.topic.messages.find(m => m.id === 'asked'), topicId: 'share:f1/topic/top_far' } }).delivery[0].state"), 'delivered',
+    'who has read it is not known here when the topic lives elsewhere');
 });
 
 test('both views draw delivery marks from one judgement: stalled attempts, items for the person and a card handed back', () => {
@@ -9888,12 +9941,11 @@ test('the restart console fragment reads its status once and waits on restart ev
       fail: hlFail,
       shown: () => false,
       render: () => render(true),
-      vm: vmRead,
-      member: hlMember,
-      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       owner: () => HL.owner,
       topic: hlPluginTopicSnapshot,
       topicById: hlTopic,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       toast: toast,
       closePop: popClose,
     });
@@ -9976,12 +10028,11 @@ async function restartRacePanel() {
       fail: hlFail,
       shown: () => false,
       render: () => render(true),
-      vm: vmRead,
-      member: hlMember,
-      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       owner: () => HL.owner,
       topic: hlPluginTopicSnapshot,
       topicById: hlTopic,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       toast: toast,
       closePop: popClose,
     });
@@ -10048,12 +10099,11 @@ test('the restart waiting dialog follows the waiting detail and its actions call
       fail: hlFail,
       shown: () => false,
       render: () => render(true),
-      vm: vmRead,
-      member: hlMember,
-      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       owner: () => HL.owner,
       topic: hlPluginTopicSnapshot,
       topicById: hlTopic,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       toast: toast,
       closePop: popClose,
     });
@@ -14257,7 +14307,7 @@ test('a floor head becomes a subtopic: the composer starts it under this topic, 
   nav.run("HL.topic.chatView = 'timeline'");
   assert.deepEqual(promotable(), [['H', true], ['R', false], ['S', false]], 'the time-ordered view offers it on the same head');
   const kid = pdl.slots['chat.msg'].kids.find((k: { id: string }) => k.id === 'msg.promote');
-  assert.deepEqual(kid, { id: 'msg.promote', title: 't:hl.msg.promote', icon: 'branch', open: { action: 'hlPromote', args: { mid: '@mid' } }, when: '@canPromote' });
+  assert.deepEqual(kid, { id: 'msg.promote', title: 't:hl.msg.promote', icon: 'branch', open: { action: 'hlPromote', args: { mid: '@mid' } }, when: '@canPromote', guard: ['hereOp', 'topics.create'] });
 
   nav.run("A.hlPromote({ mid: 'H' })");
   assert.equal(nav.run('HL.topic'), null, 'the composer is for the new subtopic');
@@ -14355,6 +14405,80 @@ test('the conversation is not repeated beside itself, and comes back as a side t
   assert.equal(run('hlEffectiveMain()'), 'files');
   assert.equal(run("REGION_TABS.panel.exists('chat')"), true, 'the side conversation sits beside a view');
   assert.equal(run('S.panel'), 'chat');
+});
+
+test('files of a topic on another host show what it opens at the time, and ask for nothing else', async () => {
+  const artifacts = { root: '0', name: 'Far', dir: '/far' }, work = { root: 'share:f1/ref/ref_a', name: 'Work', dir: '/ref_a' };
+  const files = async (roots: object[], last = '') => {
+    const nav = consoleNav(true, new Map(), ['pdl/library/rows.js']);
+    const { run } = nav;
+    run(`
+      fixtureTopics([{ id: 'share:f1/topic/top_far', title: 'Far', view: { main: 'files' } }]);
+      HL.topic = { id: 'share:f1/topic/top_far', text: '' };
+      ENGINE_PARTS.tabVisible = () => [];
+      globalThis.__roots = ${JSON.stringify(roots)}; globalThis.__asked = [];
+      hlFetch = async (_method, url) => {
+        if (url.endsWith('/roots')) return __roots.slice();
+        if (url.includes('/files?')) {
+          const query = new URLSearchParams(url.slice(url.indexOf('?') + 1)), root = query.get('root'), dir = query.get('dir') || '';
+          __asked.push(root + ':' + dir);
+          if (!__roots.some((one) => one.root === root)) throw new Error('no such directory');
+          return dir ? [{ name: 'note.md', path: dir + '/note.md', dir: false, size: 1 }] : [{ name: root === '0' ? 'artifacts' : 'src', path: root === '0' ? 'artifacts' : 'src', dir: true }, { name: 'README.md', path: 'README.md', dir: false, size: 1 }];
+        }
+        return { kind: 'text', text: 'read' };
+      };
+      render = () => {};
+    `);
+    run(`store.set('reading-file:share:f1/topic/top_far', ${JSON.stringify(last)})`);
+    mountConsolePlugin(nav, 'works');
+    run("hlMainReset('share:f1/topic/top_far'); hlPanelApplyTopic('share:f1/topic/top_far');");
+    const shown = async () => {
+      for (let i = 0; i < 4; i++) { run("VM['plugin:works/hlFiles']()"); await flushConsolePromises(); }
+      const { problem, file, compare, tree } = JSON.parse(run('JSON.stringify(VM["plugin:works/hlFiles"]())')) as { problem: string; file?: { key: string }; compare?: { key: string }; tree: Record<string, object[]> };
+      assert.equal(problem, '');
+      const asked = JSON.parse(run('JSON.stringify(__asked.splice(0))')) as string[];
+      return { asked, file: file?.key, compare: compare?.key, listed: Object.keys(tree).filter(Boolean).sort() };
+    };
+    const change = (items: object[]) => { run(`__roots = ${JSON.stringify(items)}`); corePush(nav, 'works.roots', { op: 'replace', scope: 'share:f1/topic/top_far', items }); return shown(); };
+    const fold = () => { run("foldTree({ l: 'hl-files', p: 'share:f1/ref/ref_a:' }, null)"); return shown(); };
+    return { run, shown, change, fold };
+  };
+  const nothing = { asked: [], file: undefined, compare: undefined, listed: [] };
+
+  // Nothing of its own: Files opens at the first directory, and never asks for the artifacts it was not given.
+  const far = await files([work]);
+  assert.deepEqual(await far.shown(), { ...nothing, asked: ['share:f1/ref/ref_a:'], file: 'share:f1/ref/ref_a:README.md', listed: ['share:f1/ref/ref_a:'] });
+  // Nothing is pushed for a folder there, so it is read again each time it is unfolded.
+  assert.deepEqual((await far.fold()).asked, []);
+  assert.deepEqual((await far.fold()).asked, ['share:f1/ref/ref_a:']);
+  // Taken back, it leaves with all that was open of it, by its place in the tree or by its address. Given again, it opens again.
+  await far.run("A['plugin:works/hlFileOpen']({ p: 'share:f1/ref/ref_a/src/note.md' })");
+  far.run("A['plugin:works/hlFileTreeAction']({ op: 'compare', k: 'share:f1/ref/ref_a:README.md' })");
+  const two = await far.shown();
+  assert.deepEqual([two.file, two.compare], ['share:f1/ref/ref_a/src/note.md', 'share:f1/ref/ref_a:README.md']);
+  assert.deepEqual(await far.change([]), nothing);
+  assert.deepEqual(await far.change([work]), { ...nothing, asked: ['share:f1/ref/ref_a:'], file: 'share:f1/ref/ref_a:README.md', listed: ['share:f1/ref/ref_a:'] });
+  // Its own files come first once they are there, and what was open stays.
+  const both = await far.change([artifacts, work]);
+  assert.deepEqual([both.asked, both.file, both.listed], [['0:', '0:artifacts'], 'share:f1/ref/ref_a:README.md', ['0:', '0:artifacts', 'share:f1/ref/ref_a:']]);
+  const own = await far.change([artifacts]);
+  assert.deepEqual([own.asked, own.file, own.listed], [[], '0:artifacts/note.md', ['0:', '0:artifacts']]);
+
+  // The file read last is not asked for where nothing is given any more.
+  assert.deepEqual(await (await files([work], '0:artifacts/note.md')).shown(), { ...nothing, asked: ['share:f1/ref/ref_a:'], file: 'share:f1/ref/ref_a:README.md', listed: ['share:f1/ref/ref_a:'] });
+  assert.deepEqual(await (await files([], 'share:f1/ref/ref_a:README.md')).shown(), nothing);
+  // Nor when it is kept by its address. One attached to the conversation is under no directory, and stays.
+  for (const last of ['share:f1/ref/ref_gone/note.md', 'share:f1/topic/top_far/artifacts/note.md']) assert.equal((await (await files([work], last)).shown()).file, 'share:f1/ref/ref_a:README.md', last);
+  for (const last of ['share:f1/ref/ref_a/src/note.md', 'share:f1/topic/top_far/attachments/a.png']) assert.equal((await (await files([work], last)).shown()).file, last);
+
+  // Taken back and given again while something else is in the main pane, it is unfolded there again.
+  const aside = await files([work]);
+  await aside.shown();
+  aside.run("ENGINE_MAIN = hlEffectiveMain; hlEffectiveMain = () => 'chat';");
+  await aside.change([]);
+  assert.deepEqual((await aside.change([work])).listed, []);
+  aside.run('hlEffectiveMain = ENGINE_MAIN;');
+  assert.deepEqual((await aside.shown()).listed, ['share:f1/ref/ref_a:']);
 });
 
 test('files in the main pane opens the target directory and first file, and never overrides manual sidebar expansion', async () => {
@@ -14680,6 +14804,7 @@ test('the project file tree switches between side-by-side and taking turns by th
     A['plugin:works/hlFileOpen']({ p: '0:artifacts/02.pdf' });
   `);
   assert.equal(run('opened[1]'), 'file:0:artifacts/02.pdf', 'outside the files view a file still gets its tab');
+  assert.equal(run('VIEW_ENTRIES.get(opened[1]).requireOp'), 'files.read', 'an attachment can be opened where no directory can be listed');
   const filePanes = (worksPdl.views['ws.files'].blocks.find((b: { type: string }) => b.type === 'panes') as { panes: Array<any> }).panes;
   assert.deepEqual([filePanes[0].max, filePanes[1].min, !!filePanes[1].fill, filePanes[1].back.act], [300, 520, false, 'plugin:works/hlFilePickClose']);
 });
@@ -16196,11 +16321,11 @@ test('Markdown delegates unrecognized schemes through MD_REF.link and opens cano
   const work = 'res:work/top_other/work_123';
 
   nav.run(`
-    HL.topics = [
+    fixtureTopics([
       { id: 'top_here', title: '当前主题', archivedAt: null },
       { id: 'top_research', title: '检索示例', archivedAt: null },
       { id: 'top_other', title: '其他主题', archivedAt: null },
-    ];
+    ]);
     HL.topic = { id: 'top_here', messages: [], live: {}, turns: {}, unread: [], attach: [], text: '' };
   `);
 
@@ -17236,6 +17361,127 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
   assert.equal(navOv.run("__ovComposer.value"), '[概览进行中](#plans/plan_ov) ');
 });
 
+/** A topic on another host on screen, with its plans beside one of this host; `ops` is what that host lets this one do there. */
+function farPlans(plans: unknown[], ops: string[]) {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    fixtureTopics([{ id: '${FAR_PLANS}', title: 'Far', tags: [], archivedAt: null, createdAt: 1 }, { id: 'top_here', title: 'Here', tags: [], archivedAt: null, createdAt: 2 }]);
+    hlTopicCatalog = () => [...HL.topics.values()];
+    HL.topic = { id: '${FAR_PLANS}', title: 'Far' };
+    globalThis.__asked = []; globalThis.__ops = ${JSON.stringify(ops)}; globalThis.__plans = ${JSON.stringify(plans)};
+    globalThis.__own = ${JSON.stringify([farPlan('plan_own', 'doing', { id: 'plan_own', topicId: 'top_here' })])};
+    hlFetch = (method, path, body) => {
+      if (path.endsWith('/ops')) return Promise.resolve({ ops: [...__ops], reachable: true });
+      if (path.startsWith('/api/plans/history?')) return Promise.resolve({ items: [], total: 0 });
+      __asked.push(body ? [method, path, body] : path);
+      const asked = new URLSearchParams(path.split('?')[1]), state = asked.get('state'), all = asked.has('topic') ? __plans : __own;
+      return Promise.resolve(path.startsWith('/api/plans?') ? JSON.parse(JSON.stringify(all.filter((p) => (!state || p.state === state) && (!asked.has('topic') || p.topicId === asked.get('topic'))))) : {});
+    };
+    render = () => {}; hlFail = (error) => { __asked.push('failed: ' + error.message); };
+  `);
+  mountConsolePlugin(nav, 'plans');
+  const draw = async (view: string, times = 3) => {
+    /* Drawn again as answers arrive: first what that host allows, then the plans. */
+    for (let i = 0; i < times; i++) {
+      nav.run(`pdlView(${JSON.stringify(view)})`);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    return nav.run(`pdlView(${JSON.stringify(view)})`) as string;
+  };
+  return {
+    nav,
+    overview: () => { nav.run("go('chat', { p: HL.topic.id }); S.panel = 'overview';"); return draw('hl.plans.overview'); },
+    board: async () => {
+      nav.run("go('plans'); S.panel = null; A['plugin:plans/hlPlansState']({ v: 'doing' });");
+      return [...(await draw('ws.plans')).matchAll(/Title (plan_\w+)/g)].map(([, id]) => id).filter((id, i, all) => all.indexOf(id) === i).sort();
+    },
+    allow: async (...ops: string[]) => { nav.run(`__ops = ${JSON.stringify(ops)}; HL_TOPIC_OPS.again('${FAR_PLANS}');`); await new Promise((resolve) => setTimeout(resolve, 30)); },
+    asked: () => JSON.parse(nav.run("JSON.stringify(__asked.filter((one) => String(one).includes('/api/plans') || String(one).startsWith('failed')))")),
+  };
+}
+const FAR_PLANS = 'share:f1/topic/top_far';
+const farPlan = (name: string, state: string, over: object = {}) => ({
+  id: `${FAR_PLANS}/plans/${name}`, title: 'Title ' + name, description: 'What ' + name + ' is about', state, topicId: FAR_PLANS, from: {}, prerequisites: [], createdBy: '',
+  jump: { kind: 'home', url: FAR_PLANS },
+  trail: [{ at: 100, by: '', what: 'noted' }, ...(state === 'later' ? [] : [{ at: 200, by: '', what: state === 'doing' ? 'started' : state }])], ...over,
+});
+
+test('the plans of a topic on another host are asked for only while that host shows them', async () => {
+  const { nav, overview, board, allow, asked } = farPlans([farPlan('plan_doing', 'doing'), farPlan('plan_later', 'later')], ['channel.messages']);
+  await overview();
+  assert.deepEqual([asked(), await board()], [[], ['plan_own']]);
+  nav.run('__asked.length = 0');
+  await allow('plans.list');
+  const html = await overview();
+  assert.match(html, /Title plan_doing/);
+  assert.doesNotMatch(html, /plan_later/);
+  assert.deepEqual(asked(), ['/api/plans?topic=share%3Af1%2Ftopic%2Ftop_far&state=doing']);
+  assert.deepEqual(await board(), ['plan_doing', 'plan_own'], 'they are on the one board there is');
+  await allow('channel.messages');
+  assert.doesNotMatch(await overview(), /plan_doing/);
+  assert.deepEqual(await board(), ['plan_own']);
+  await allow('plans.list');
+  assert.match(await overview(), /Title plan_doing/);
+});
+
+test('each host tells of its own plans, and what it tells leaves those of the others', async () => {
+  const { nav, overview, board, asked } = farPlans([farPlan('plan_doing', 'doing')], ['plans.list']);
+  assert.match(await overview(), /Title plan_doing/);
+  assert.deepEqual(await board(), ['plan_doing', 'plan_own']);
+  nav.run('__asked.length = 0');
+  corePush(nav, 'plans', { op: 'replace', items: [farPlan('plan_here', 'doing', { id: 'plan_here', topicId: 'top_here' })] });
+  assert.deepEqual(await board(), ['plan_doing', 'plan_here']);
+  assert.match(await overview(), /Title plan_doing/);
+  assert.doesNotMatch(await overview(), /plan_here/);
+  assert.deepEqual(asked(), []);
+  // Of a topic there it is only told that its plans are no longer what they were: those are read again, and no others.
+  nav.run(`__plans = ${JSON.stringify([farPlan('plan_doing', 'done'), farPlan('plan_next', 'doing')])}`);
+  corePush(nav, 'plans', { op: 'stale', topic: FAR_PLANS });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const after = await overview();
+  assert.match(after, /Title plan_next/);
+  assert.doesNotMatch(after, /Title plan_doing/);
+  assert.deepEqual([await board(), asked()], [['plan_here', 'plan_next'], ['/api/plans?closed=true&summary=true&topic=share%3Af1%2Ftopic%2Ftop_far']]);
+
+  nav.run(`fixtureTopics([...HL.topics.values(), { id: 'share:f1/topic/top_far2', title: 'Far too', tags: [], archivedAt: null, createdAt: 3 }]); HL.topic = { id: 'share:f1/topic/top_far2', title: 'Far too' };`);
+  assert.doesNotMatch(await overview(), /plan_next/, 'nor are those of one topic shown beside another');
+});
+
+test('a plan of another host is changed as one of this host as far as that host allows, and stays in its topic', async () => {
+  const { nav, board, allow, asked } = farPlans([farPlan('plan_doing', 'doing', { at: FAR_PLANS })], ['plans.list']);
+  nav.run(`
+    globalThis.Event = class Event { constructor(type) { this.type = type; } };
+    globalThis.__composer = { id: 'hl-input', value: '', disabled: false, readOnly: false, dispatchEvent() {}, setSelectionRange() {} };
+    const byId = document.getElementById.bind(document);
+    document.getElementById = (id) => (id === 'hl-input' ? __composer : byId(id));
+    focusField = () => {}; hlOpen = (address, after) => { after?.(); return true; };
+  `);
+  await board();
+  const id = `${FAR_PLANS}/plans/plan_doing`, row = () => {
+    nav.run(`S.folds[FOLD_ROW + 'hl-plans'] = '${id}'`);
+    const { canEdit, canDone, canDefer, description } = JSON.parse(nav.run(`JSON.stringify(VM['plugin:plans/hlPlans']().groups.flatMap((g) => g.items).find((r) => r.id === '${id}'))`));
+    return [canEdit, canDone, canDefer, description];
+  };
+  assert.deepEqual(row(), [false, false, false, 'What plan_doing is about']);
+  nav.run(`A['plugin:plans/hlPlanGo']({ id: '${id}' })`);
+  assert.equal(nav.run('__composer.value'), `[Title plan_doing](${id}) `);
+  await allow('plans.list', 'plans.set');
+  assert.deepEqual(row(), [true, true, true, '']);
+  nav.run(`__asked.length = 0; A['plugin:plans/hlPlanEdit']({ id: '${id}' });`);
+  const fields = JSON.parse(nav.run('JSON.stringify(S.dialog.fields)')) as { id?: string; options?: string[][] }[];
+  assert.equal(fields.some((field) => field.id === 'plan-dispatch-mode'), false);
+  assert.deepEqual(fields.find((field) => field.id === 'plan-home')!.options, [[FAR_PLANS, 'Far']]);
+  assert.deepEqual(fields.find((field) => field.id === 'plan-work')!.options!.map(([topic]) => topic), ['', FAR_PLANS]);
+  nav.run(`A['plugin:plans/hlPlanDone']({ id: '${id}' }); val = () => 'All there';`);
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(asked().at(-1), ['PATCH', `/api/plans/${encodeURIComponent(id)}`, { state: 'done', why: 'All there' }]);
+});
+
 test('dialog and PDL date fields share a trigger and retain the native value carrier', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
@@ -18138,7 +18384,7 @@ test('multi-select member picker shows the unrestricted scope as a fixed chip un
     HL.topic = { id: t.id, live: {} };
     await fixtureAbout(t.id, { topic: t, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, []);
     HU.topicSet = { id: t.id, tab: 'basic', title: t.title, parentId: '', tags: '', members: [], defaultMember: '', caps: [] };
-    globalThis.__memberCtl = pdl.views['dlg.hlTopicSet'].blocks[1].blocks[7].items[0];
+    globalThis.__memberCtl = pdl.views['dlg.hlTopicSet'].blocks[1].blocks.flatMap((block) => block.items || []).find((item) => item.id === 'hl-ts-members');
   })()`);
   const emptyHtml = nav.run('pvControl(__memberCtl, {}, VM.hlTopicSet())') as string;
   assert.match(emptyHtml, /class="chips tag-ed"/);
@@ -24634,6 +24880,20 @@ test('a reconnect reads held lists again, and asks a by-ids cache for what it ho
   assert.deepEqual(nav.json('byIds.list()'), [{ id: 'k', again: 2 }]);
 });
 
+test('a list said to be stale is read again, for that topic alone and however it was asked for', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.asked = [];
+    globalThis.day = hlResource('t.stale', { scoped: true, read: (scope) => { asked.push(scope); return Promise.resolve([{ id: scope + asked.length }]); } });
+    for (const scope of ['date=x&topic=top_a', 'date=y&q=z&topic=top_a', 'date=x&topic=top_b', 'date=x']) await day.load(scope);
+    asked.length = 0;
+    push('t.stale', { op: 'stale', topic: 'top_a' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  })()`);
+  assert.deepEqual(nav.json('asked'), ['date=x&topic=top_a', 'date=y&q=z&topic=top_a']);
+  assert.deepEqual(nav.json('day.list("date=x&topic=top_a")'), [{ id: 'date=x&topic=top_a1' }]);
+});
+
 test('what nobody holds is dropped after the grace period at the next push; resident and held data stay', async () => {
   const nav = resourceNav();
   await nav.run(`(async () => {
@@ -26214,6 +26474,432 @@ test('relative time uses lightweight data-tick updates with zero 60s full-page s
   assert.equal(nav.run('__textAfter2m'), '2分');
   assert.equal(nav.run('__textEn'), '2m');
   assert.equal(nav.run('__textWhileHidden'), '2m', 'hidden tab pauses tickSync DOM updates');
+});
+
+/* What a page asks of the host about a topic on another host, answered from `ops` (undefined: not answered yet). */
+function heldTopic(ops?: { ops: string[] | null; reachable: boolean }) {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js');
+  nav.run(`
+    globalThis.asked = [];
+    globalThis.answer = ${JSON.stringify(ops ?? null)};
+    hlFetch = (method, path, body) => {
+      asked.push([method, path, body ?? null]);
+      return path.endsWith('/ops') ? answer ? Promise.resolve(answer) : new Promise(() => {}) : Promise.resolve([]);
+    };
+    render = () => {}; go = () => {}; renderNow = () => {};
+    HL.owner = { id: 'owner', name: 'Owner' };
+    fixtureTopics([{ id: 'share:f1/topic/top_far', title: 'Far', parentId: null, archivedAt: null, tags: [] },
+      { id: 'mine', title: 'Mine', parentId: null, archivedAt: null, tags: [] },
+      { id: 'old', title: 'Old', parentId: null, archivedAt: 1, tags: [] }]);
+    globalThis.openTopic = (id) => { HL.topic = { id, text: '', messages: [], live: {}, turns: {}, unread: [], attach: [] }; S.route = 'chat'; };
+    openTopic('share:f1/topic/top_far');
+  `);
+  return nav;
+}
+
+test('one answer says what can be done on a topic, and why not', async () => {
+  const nav = heldTopic({ ops: ['channel.send'], reachable: true });
+  const cant = (id: string, op: string) => nav.run(`hlCant(${JSON.stringify(id)}, ${JSON.stringify(op)})`);
+  assert.equal(cant('mine', 'topics.archive'), '');
+  assert.equal(nav.run('asked.length'), 0, 'a live topic of this host needs no question');
+  assert.equal(cant('share:f1/topic/top_far', 'channel.send'), '正在确认这个主题能做什么', 'held back until the answer is here');
+  assert.equal(cant('old', 'channel.send'), '主题已归档，取消归档后才能做');
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(cant('share:f1/topic/top_far', 'channel.send'), '');
+  assert.equal(cant('share:f1/topic/top_far', 'topics.archive'), '这个主题没有开放这项操作');
+  assert.deepEqual(JSON.parse(String(nav.run('JSON.stringify(asked.map((one) => one[1]))'))), ['/api/topics/share%3Af1%2Ftopic%2Ftop_far/ops', '/api/topics/old/ops'], 'asked once each');
+  nav.run("answer = { ops: ['topics.remove'], reachable: false }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(cant('share:f1/topic/top_far', 'channel.send'), '现在看不到这个主题。对方不在线，或者没有对你开放');
+});
+
+test('what a turn in a topic elsewhere was given is named where it is', () => {
+  const nav = heldTopic({ ops: ['channel.messages'], reachable: true });
+  const text = nav.run("hlReceived(HL.topic, { trace: { delivered: ['msg_a'], read: ['msg_a'] } }, null, 'k').text");
+  assert.equal(text, '- share:f1/topic/top_far/chat/msg_a · 已结清');
+  assert.match(String(nav.run(`mdLite(${JSON.stringify(text)})`)), /share:f1\/topic\/top_far\/chat\/msg_a"/);
+});
+
+test('a topic is reported read once that can be done', async () => {
+  const nav = heldTopic({ ops: [], reachable: false });
+  nav.run("hlStreamVisible = () => true; hlNavUnread = () => 2; hlStreamMarkDirty = () => {}; hlRunTouchAll = () => {}; hlResyncTopic = () => {}; hlReadViewed();");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const reports = () => JSON.parse(String(nav.run("JSON.stringify(asked.filter((one) => one[0] === 'POST').map((one) => one[1]))")));
+  assert.deepEqual(reports(), [], 'nothing is sent to a host that cannot be reached');
+  nav.run("answer = { ops: ['channel.read'], reachable: true }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(reports(), ['/api/topics/share%3Af1%2Ftopic%2Ftop_far/read'], 'reported when the host is back');
+});
+
+test('a topic opens without its messages while its host cannot be reached, and fills in once it can', async () => {
+  const nav = heldTopic({ ops: [], reachable: false });
+  nav.run(`
+    HL.topic = null;
+    const reached = hlFetch;
+    hlFetch = (method, path, body) => {
+      const part = path.replace('/api/topics/share%3Af1%2Ftopic%2Ftop_far/', '').split('?')[0];
+      if (path.endsWith('/draft')) return Promise.resolve({ revision: 1, text: 'kept here', replyTo: null, quote: null, refs: [] });
+      if (!answer.reachable && ['messages', 'state', 'about'].includes(part)) { asked.push([method, path, null]); return Promise.reject(Object.assign(new Error('away'), { status: 503 })); }
+      if (part === 'messages') { asked.push([method, path, null]); return Promise.resolve([{ id: 'm1', topicId: 'share:f1/topic/top_far', seq: 1, from: { kind: 'member', id: 'owner' }, to: [], content: 'hello', parts: [], attachments: [], thread: null, replyTo: null, createdAt: 1 }]); }
+      if (part === 'about') { asked.push([method, path, null]); return Promise.resolve({ topic: { id: 'share:f1/topic/top_far' }, path: [], summary: '' }); }
+      if (part === 'state') { asked.push([method, path, null]); return Promise.resolve({ live: [], unread: [], queuedRetries: [], turns: [], messages: [], through: 1 }); }
+      return reached(method, path, body);
+    };
+  `);
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 10));
+  await nav.run("hlOpenTopic('share:f1/topic/top_far')");
+  await settled();
+  const seen = () => JSON.parse(String(nav.run("JSON.stringify([HL.topic.messages.length, HL.topic.text, VM.hlStream().held])")));
+  assert.deepEqual(seen(), [0, 'kept here', '现在看不到这个主题。对方不在线，或者没有对你开放']);
+
+  nav.run("answer = { ops: ['channel.messages', 'channel.state', 'topics.about'], reachable: true }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  await settled();
+  assert.deepEqual(seen(), [1, 'kept here', ''], 'read when the host is back');
+
+  /* Open while it goes and comes back: read again as after a break of the page's own connection. */
+  nav.run("hlScopeTopic = (scope) => scope;");   // the fixture's topics have short ids
+  await nav.run("HL_TOPIC_ABOUT.load('share:f1/topic/top_far')");
+  await nav.run("answer = { ops: [], reachable: false }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  assert.equal(seen()[0], 1, 'what was read stays on the page');
+  await nav.run("asked.length = 0; answer = { ops: ['channel.messages', 'channel.state', 'topics.about'], reachable: true }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  await settled();
+  const reread = JSON.parse(String(nav.run('JSON.stringify(asked.map((one) => one[1]))'))) as string[];
+  assert.ok(reread.some((path) => path.startsWith('/api/topics/share%3Af1%2Ftopic%2Ftop_far/state?from=')), reread.join(' '));
+  assert.ok(reread.includes('/api/topics/share%3Af1%2Ftopic%2Ftop_far/about'), reread.join(' '));
+  assert.equal(reread.filter((path) => path.endsWith('/ops')).length, 1, 'what can be done is not asked again for that');
+
+  /* The host stays reachable, and lets only some of it be seen for a while. */
+  const lets = async (...ops: string[]) => {
+    nav.run(`asked.length = 0; answer = { ops: ${JSON.stringify(ops)}, reachable: true }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')`);
+    await settled();
+    return (JSON.parse(String(nav.run('JSON.stringify(asked.map((one) => one[1]))'))) as string[]).map((path) => path.split('/').at(-1)!.split('?')[0]).filter((part) => part !== 'ops');
+  };
+  assert.deepEqual(await lets('channel.messages', 'channel.state'), [], 'with less to be done there is nothing to read');
+  assert.deepEqual(await lets('channel.messages', 'channel.state', 'topics.about'), ['about'], 'once more can be, what is held of it is read again, the messages not');
+});
+
+test('what can be done on a topic elsewhere is kept in step on every page, for as long as the topic is in the tree', async () => {
+  const nav = heldTopic({ ops: ['schedule.tasks'], reachable: true });
+  await nav.run(`(async () => {
+    HL.topic = null; hlScopeTopic = (scope) => scope;
+    globalThis.now = Date.now(); Date.now = () => now;
+    await HL_TOPIC_OPS.load('share:f1/topic/top_far');
+    await HL_TOPIC_OPS.load('old');
+  })()`);
+  const later = () => JSON.parse(String(nav.run('now += HL_RESOURCE_GRACE_MS + 1; { const topics = new Set(); JSON.stringify([HL_TOPIC_OPS.watching(topics), [...topics], HL_TOPIC_OPS.ready("share:f1/topic/top_far"), HL_TOPIC_OPS.ready("old")]); }')));
+  assert.deepEqual(later(), [true, [], true, false], 'without looking at the topic, and not of an archived one nobody looks at');
+  nav.run('now += HL_RESOURCE_GRACE_MS + 1');
+  corePush(nav, 'topic.ops', { op: 'replace', scope: 'share:f1/topic/top_far', items: [{ ops: [], reachable: true }] });
+  assert.equal(nav.run("hlCant('share:f1/topic/top_far', 'schedule.tasks')"), '这个主题没有开放这项操作', 'what is told after a quiet while is taken');
+  nav.run("HL.topics.delete('share:f1/topic/top_far')");
+  assert.deepEqual(later(), [false, [], false, false]);
+});
+
+test('a topic that fills in once its host is back stays out of the way of another, and is tried again after a failure', async () => {
+  const nav = heldTopic({ ops: ['channel.messages'], reachable: true });
+  nav.run(`
+    globalThis.opens = []; hlFail = () => {};
+    hlOpenTopic = (id, signal) => new Promise((resolve, reject) => { opens.push({ id, signal, done: (more) => { if (!signal.aborted) resolve(HL.topic = { id, ...more }); }, fail: () => reject(new Error('away')) }); });
+    HL.topic.held = true;
+  `);
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const back = async () => { nav.run('HL_TOPIC_OPS.refresh("share:f1/topic/top_far")'); await settled(); };
+  const now = () => JSON.parse(String(nav.run('JSON.stringify([HL.topic.id, !!HL.topic.held, opens.length])')));
+  await back();
+  assert.deepEqual(now(), ['share:f1/topic/top_far', true, 1], 'it is held until what it says is there');
+  nav.run("answer = { ops: ['channel.messages', 'channel.state'], reachable: true };");
+  await back();
+  assert.deepEqual(now(), ['share:f1/topic/top_far', true, 1], 'opened once at a time');
+  nav.run('opens[0].fail()');
+  await settled();
+  assert.deepEqual(now(), ['share:f1/topic/top_far', true, 1]);
+  nav.run("answer = { ops: ['channel.messages'], reachable: true };");
+  await back();
+  assert.deepEqual(now(), ['share:f1/topic/top_far', true, 2], 'a try that failed leaves it held, so the next one opens it');
+
+  nav.run("hlSelectTopic('mine', () => {})");
+  assert.equal(nav.run('opens[1].signal.aborted'), true, 'the owner went to another topic');
+  nav.run("opens[1].done(); opens[2].done()");
+  await settled();
+  assert.deepEqual(now(), ['mine', false, 3], 'and stays there');
+
+  /* The host comes back while the topic is still being opened without it. */
+  nav.run("answer = { ops: [], reachable: false }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far'); hlSelectTopic('share:f1/topic/top_far', () => {})");
+  await settled();
+  nav.run("answer = { ops: ['channel.messages'], reachable: true };");
+  await back();
+  nav.run('opens[3].done({ held: true })');
+  await settled();
+  assert.deepEqual(now(), ['share:f1/topic/top_far', true, 5], 'opened again for what it can say now');
+  nav.run('opens[4].done()');
+  await settled();
+  assert.deepEqual(now(), ['share:f1/topic/top_far', false, 5]);
+});
+
+test('the composer, the message actions and the topic menus are greyed out with the reason', async () => {
+  const nav = heldTopic({ ops: ['channel.messages', 'channel.send'], reachable: true });
+  const composer = () => JSON.parse(String(nav.run('JSON.stringify([VM.hlComposer().input.disabled, VM.hlComposer().placeholder])')));
+  assert.deepEqual(composer(), [true, '正在确认这个主题能做什么']);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(composer()[0], false);
+
+  nav.run("PDL_SLOTS['chat.msg'] = pdlClone(pdl.slots['chat.msg']); pdlEntryReset(); pdlBaseTake();");
+  const acts = JSON.parse(String(nav.run("JSON.stringify(Object.fromEntries(pdlActs('chat.msg', { mid: 'm1', canReply: true, canPromote: true }).map((a) => [a.act, a.why])))")));
+  assert.equal(acts.hlReply, '');
+  assert.equal(acts.hlPromote, '这个主题没有开放这项操作');
+  assert.equal(acts.hlMsgDelete, '这个主题没有开放这项操作');
+
+  const menu = (id: string) => JSON.parse(String(nav.run(`JSON.stringify(Object.fromEntries(pvMenu(pdl.frags.topicRowActions[0].items.flatMap((item) => item.$frag ? pdl.frags[item.$frag] : [item]), hlNavTopicRow(hlTopic('${id}'), true), {}).map((x) => [x.act, x.why])))`)));
+  assert.deepEqual(menu('share:f1/topic/top_far'), { hlSubNew: '这个主题没有开放这项操作', hlRename: '这个主题没有开放这项操作', hlPin: '', hlTopicSet: '', hlArchive: '这个主题没有开放这项操作', hlDelete: '' });
+  assert.equal(Object.values(menu('mine')).every((why) => why === ''), true);
+
+  nav.run("globalThis.told = []; toast = (text) => told.push(text); A.hlChatSearchToggle(); hlAddComposerFiles('hl-input', [{ name: 'a.txt' }]); A.hlRename({ id: 'share:f1/topic/top_far' });");
+  assert.equal(nav.run('S.chatSearchOpen'), false);
+  assert.deepEqual(JSON.parse(String(nav.run('JSON.stringify(told)'))), ['这个主题没有开放这项操作', '这个主题没有开放这项操作']);
+});
+
+test('a view that needs an operation cannot be opened where it is held back, and stays greyed in the menu', async () => {
+  const nav = heldTopic({ ops: ['files.list'], reachable: true });
+  nav.run(`
+    openTopic('old');
+    registerView({ id: 'held', view: 'ws.held', title: 'Held', places: ['main', 'panel'], entry: true, requireOp: 'plans.list', defaultPanelTab: true });
+    registerView({ id: 'open', view: 'ws.open', title: 'Open', places: ['main', 'panel'], entry: true, requireOp: 'files.list' });
+  `);
+  nav.run("hlViewCant('open')");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const seen = () => JSON.parse(String(nav.run(`JSON.stringify({
+    open: ['held', 'open'].filter((id) => hlView(id, 'panel')), listed: hlViewMenu('main').map((v) => v.id).filter((id) => ['held', 'open'].includes(id)),
+    tabs: hlDefaultPanelTabs(HL.topic.id, 'chat').includes('held') })`)));
+  assert.deepEqual(seen(), { open: ['open'], listed: ['held', 'open'], tabs: false });
+  const items = JSON.parse(String(nav.run("JSON.stringify(Object.fromEntries(VM.hlMainLauncher().picker.items.map((x) => [x.args.k, x.why])))")));
+  assert.equal(items.held, '主题已归档，取消归档后才能做');
+  assert.equal(items.open, '');
+  assert.match(String(nav.run("rtToolRow('panel', 'held')")), /aria-disabled="true" data-tip="主题已归档，取消归档后才能做"/);
+  assert.doesNotMatch(String(nav.run("rtToolRow('panel', 'held')")), /data-act="wsTool"/);
+  assert.match(String(nav.run("rtToolRow('panel', 'open')")), /data-act="wsTool"/);
+  nav.run("openTopic('mine')");
+  assert.deepEqual(seen(), { open: ['held', 'open'], listed: ['held', 'open'], tabs: true });
+});
+
+test('a plugin marks what kind of topic one is behind its title, and a folded branch says nothing of it', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'pdl/library/blocks.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, JSON.parse(JSON.stringify(pdl.views)));
+    Object.assign(PDL_NODES, JSON.parse(JSON.stringify(pdl.nodes)));
+    pdlBaseTake();
+    HL.owner = { id: 'owner', name: 'lang', handle: 'lang' };
+    fixtureTopics([{ id: 'top_p', title: 'Parent', tags: [], archivedAt: null }, { id: 'top_c', title: 'Child', parentId: 'top_p', tags: [], archivedAt: null }]);
+    HL_NAV.state.apply([{ type: 'set', path: ['top_p', 'top_c'], group: 'tree', values: { 'share.open': 1, jobs: 2 } }]);
+    HL.topic = { id: 'top_c', chatView: 'floors', messages: [], live: {} };
+    S.route = 'chat';
+    PLUG_INDEX.set('marks', { name: 'marks', state: 'started' }); plugOn = (name) => name === 'marks';
+    hlPluginBind('marks', { routes: [] }, { default(ui) {
+      globalThis.drop = ui.registerTopicIndicator('share.open', { icon: 'unlock', tip: () => 'Open to others' });
+      ui.registerTopicIndicator('jobs', { dot: 'run', tip: (n) => n + ' jobs' });
+      return {};
+    } });
+  `);
+  const row = () => JSON.parse(String(nav.run("(() => { const r = hlNavTopicRow(hlTopic('top_c'), true); return JSON.stringify([r.pluginIcons, r.pluginDots]); })()")));
+  const mark = { icon: 'unlock', tip: 'Open to others' };
+  assert.deepEqual(row(), [[mark], [{ dot: 'run', tip: '2 jobs' }]]);
+  assert.deepEqual(JSON.parse(String(nav.run("JSON.stringify(hlTopicIndicatorTips(HL_NAV.state.totals(['top_p'], 'tree', true)))"))), ['2 jobs']);
+  const head = () => String(nav.run("pdlViewOf('topic.header', VM.hlTopicHead())"));
+  assert.match(head(), /data-title[^>]*>Child<\/(button|span)>.*data-tip="Open to others"><svg[^>]*data-i="unlock"[^>]*width="14"/s);
+  nav.run('drop()');
+  assert.deepEqual(row()[0], []);
+  assert.doesNotMatch(head(), /unlock/);
+});
+
+test('a plugin reads one of its declared requests for a value it names, each value by itself', () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    plugOn = () => true;
+    PDL_PLUGIN_REQ.shares = { one: { path: '/api/plugins/shares/one', query: { topicId: '@topic' } } };
+    hlPluginBind('shares', { routes: [] }, { default(ui) { globalThis.read = (topic) => ui.pluginData({ one: 'one' }, { topic }); return {}; } });
+    read('top_a'); read('top_b'); read('top_a');
+  `);
+  assert.deepEqual(JSON.parse(String(nav.run('JSON.stringify([...PLUG_CACHE.values()].map((one) => one.query))'))), [{ topicId: 'top_a' }, { topicId: 'top_b' }]);
+});
+
+test('a dialog opened out of another is not taken for that one with changes in it', () => {
+  const nav = consoleNav(true);
+  nav.run("dialog({ title: 'Ask in', fields: [] }); POP_SNAP.dialog = 'what the first one held'; dialog({ title: 'Add', fields: [{ id: 'card', label: 'Card' }] })");
+  assert.deepEqual(JSON.parse(String(nav.run("JSON.stringify([S.dialog.title, 'dialog' in POP_SNAP])"))), ['Add', false]);
+  // What it holds to begin with is noted once it is drawn and filled in, also when only the dialog is drawn again.
+  const local = (changed: string) => JSON.parse(String(nav.run(`(() => {
+    globalThis.did = [];
+    SHELL_OWN = new Set(); POP_READS.dialog = { own: new Set(['~vm:dialog']) };
+    popRefresh = (k) => did.push('drawn ' + k); popFieldsTake = () => ({}); popFieldsPut = () => did.push('filled'); popSnap = () => did.push('noted');
+    reuseNodes = () => ({}); reuseApply = scrimSync = treeFlush = anchorKeepAll = renderAfter = applyTheme = keptFill = renderRows = () => {};
+    return JSON.stringify([renderLocal(true, ['${changed}']), did]);
+  })()`)));
+  assert.deepEqual(local('~vm:dialog'), [true, ['drawn dialog', 'filled', 'noted']]);
+  assert.deepEqual(local('~vm:other'), [true, []]);
+});
+
+test('a topic of another host lists the views of what is in it as far as it is open, and those of this computer', async () => {
+  const nav = heldTopic({ ops: ['topics.get', 'files.list', 'files.read', 'channel.turns', 'schedule.tasks'], reachable: true });
+  nav.run(`
+    for (const [id, requireOp] of [['files', 'files.list'], ['plans', 'plans.list'], ['own', undefined]])
+      registerView({ id, view: 'ws.' + id, title: id, places: ['main', 'panel'], entry: true, requireOp, defaultPanelTab: true });
+    registerView({ id: 'file:a.md', view: 'ws.file', title: 'a.md', temporary: true, requireOp: 'files.read' });
+    registerView({ id: 'frame:x', view: 'ws.frame', title: 'x', temporary: true });
+    hlTopicLocalReady = (id) => id === 'share:f1/topic/top_far' && globalThis.own === true;
+  `);
+  const seen = () => JSON.parse(String(nav.run(`JSON.stringify({ menu: hlViewMenu('panel').map((v) => v.id), tabs: hlDefaultPanelTabs(HL.topic.id, 'chat'),
+    temporary: ['file:a.md', 'frame:x'].filter((id) => hlPanelViewAllowed(id)), plans: hlViewCant('plans') })`)));
+  assert.deepEqual(seen().menu, ['chat', 'overview', 'own'], 'the conversation, the overview and what is of this computer are there before the answer is');
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(seen(), { menu: ['chat', 'run', 'overview', 'files', 'own'], tabs: ['files', 'own'], temporary: ['file:a.md', 'frame:x'], plans: '这个主题没有开放这项操作' });
+  nav.run("answer = { ops: ['topics.get', 'channel.turns'], reachable: false }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(seen(), { menu: ['chat', 'run', 'overview', 'own'], tabs: ['own'], temporary: ['frame:x'], plans: '现在看不到这个主题。对方不在线，或者没有对你开放' });
+  nav.run('globalThis.own = true');
+  assert.deepEqual(seen().menu, ['chat', 'run', 'overview', 'topic:local', 'own'], 'the page this host made for the topic is about it');
+  nav.run("openTopic('mine')");
+  assert.deepEqual(seen().menu, ['chat', 'run', 'overview', 'files', 'plans', 'own']);
+});
+
+test('one half of two views beside each other that is closed over there leaves the other, and comes back', async () => {
+  const nav = heldTopic({ ops: ['files.list'], reachable: true });
+  nav.run("registerView({ id: 'files', view: 'ws.files', title: 'Files', places: ['main', 'panel'], entry: true, requireOp: 'files.list' }); hlViewCant('files');");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  nav.run("store.set(HL_PANEL_PROFILES, [{ id: 'share:f1/topic/top_far', tabs: ['files'], active: 'overview', open: true, width: null, wide: false, split: { left: 'overview', right: 'files' } }]); S.route = 'chat'; hlPanelApplyTopic('share:f1/topic/top_far');");
+  const split = () => JSON.parse(String(nav.run("hlPanelReconcile(); hlPanelRemember(); JSON.stringify([navTabs('panel').split, rtShownTabs('panel').map((t) => t.k).includes('files'), S.panel])")));
+  assert.deepEqual(split(), [{ left: 'overview', right: 'files' }, true, 'overview']);
+  nav.run("answer = { ops: [], reachable: false }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(split(), [null, false, 'overview']);
+  nav.run("answer = { ops: ['files.list'], reachable: true }; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(split(), [{ left: 'overview', right: 'files' }, true, 'overview']);
+});
+
+test('a conversation that can no longer be read leaves the page after a moment, whatever the reason', async () => {
+  const nav = heldTopic({ ops: ['channel.messages'], reachable: true });
+  nav.run(`
+    const wait = setTimeout, drop = clearTimeout;
+    globalThis.late = [];
+    setTimeout = (run, ms) => { if (ms !== HL_GONE_AFTER_MS) return wait(run, ms); late.push(run); return -late.length; };
+    clearTimeout = (id) => { if (id < 0) late[-id - 1] = () => {}; else drop(id); };
+    globalThis.resynced = 0; hlResyncTopic = () => { resynced += 1; };
+    hlTopicAbout = (id) => ({ topic: { id }, summary: 'Theirs' });
+    HL.topic.messages = [{ id: 'm1', topicId: 'share:f1/topic/top_far', seq: 1, from: { kind: 'member', id: 'owner' }, to: [], content: 'hello', parts: [], attachments: [], thread: null, replyTo: null, createdAt: 1 }];
+    HL.topic.more = true; hlCant('share:f1/topic/top_far', 'channel.messages');
+  `);
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const change = async (next: object) => { nav.run(`answer = ${JSON.stringify(next)}; HL_TOPIC_OPS.refresh('share:f1/topic/top_far')`); await settled(); };
+  const seen = () => JSON.parse(String(nav.run("(() => { const s = VM.hlStream(), o = VM.hlOverview(); return JSON.stringify([s.items.length, s.more, !!s.earlier, s.held, o.summary, o.summaryEmpty, VM.hlTopicHead().canSelectMessages]); })()")));
+  const shown = [1, true, true, '', 'Theirs', '', true], why = '现在看不到这个主题。对方不在线，或者没有对你开放', gone = [0, false, false, why, '', why, false];
+  await settled();
+  assert.deepEqual(seen(), shown);
+
+  await change({ ops: [], reachable: false });
+  assert.deepEqual(seen(), shown, 'a short break changes nothing');
+  await change({ ops: ['channel.messages'], reachable: true });
+  nav.run('late.forEach((run) => run())');
+  assert.deepEqual(seen(), shown);
+
+  for (const away of [{ ops: [], reachable: false }, { ops: ['plans.list'], reachable: true }]) {
+    nav.run('late.length = 0; resynced = 0');
+    await change(away);
+    assert.deepEqual(seen(), shown, 'each break has its own moment');
+    await change({ ...away, ops: [...away.ops, 'topics.remove'] });
+    assert.equal(nav.run('late.length'), 1, 'counted from the first word of it');
+    nav.run('late.forEach((run) => run())');
+    assert.deepEqual(seen(), gone);
+    assert.equal(nav.run('VM.hlComposer().showJump'), false);
+    await change({ ops: ['channel.messages'], reachable: true });
+    assert.deepEqual(seen(), shown);
+    assert.equal(nav.run('resynced'), 1, 'read again');
+  }
+});
+
+test('settings of a topic on another host save only what this side decides', async () => {
+  const nav = heldTopic({ ops: [], reachable: true });
+  nav.run("globalThis.dialog = (d) => { globalThis.opened = d; }; dialog = globalThis.dialog; A.hlTopicSet({ id: 'share:f1/topic/top_far' }); HU.topicSet.tags = 'a b'; HU.topicSet.title = 'Other'; opened.on();");
+  assert.deepEqual(JSON.parse(String(nav.run("JSON.stringify(asked.find((one) => one[0] === 'PATCH'))"))), ['PATCH', '/api/topics/share%3Af1%2Ftopic%2Ftop_far', { parentId: 'root', tags: ['a', 'b'] }]);
+  nav.run("A.hlTopicSet({ id: 'mine' }); opened.on();");
+  assert.deepEqual(JSON.parse(String(nav.run("JSON.stringify(Object.keys(asked.findLast((one) => one[0] === 'PATCH')[2]).sort())"))), ['members', 'parentId', 'tags', 'title']);
+  assert.deepEqual(JSON.parse(String(nav.run("A.hlTopicSet({ id: 'mine' }); JSON.stringify(VM.hlTopicSet().parents.map((one) => one[0]))"))), ['', 'share:f1/topic/top_far'], 'a topic can be kept below one of another host, and not below an archived one');
+});
+
+test('an address leads to the same kind of thing whether that is of this host or of another', () => {
+  const nav = heldTopic({ ops: ['channel.send'], reachable: true });
+  nav.load('pdl/platform/web-links.js');
+  nav.run("PLUG_ROUTES.set('plans', { item: true, panel: 'plans' });");
+  const far = 'share:f1/topic/top_far', read = (address: string) => JSON.parse(String(nav.run(`JSON.stringify(webReadAddress(${JSON.stringify(address)}))`)));
+  for (const [address, leads] of [
+    ['#chat-top_a', { text: 'chat-top_a', topicId: 'top_a' }], [far, { text: far, topicId: far }], [`http://127.0.0.1:4170/#${far}`, { text: far, topicId: far }],
+    ['chat-top_a/msg_1', { text: 'chat-top_a/msg_1', topicId: 'top_a', mid: 'msg_1' }], [`#${far}/chat/msg_1`, { text: `${far}/chat/msg_1`, topicId: far, mid: 'msg_1' }],
+    ['#chat-top_a?turn=t1', { text: 'chat-top_a?turn=t1', topicId: 'top_a', query: 'turn=t1' }], [`${far}?turn=t1`, { text: `${far}?turn=t1`, topicId: far, query: 'turn=t1' }],
+    ['#plans/plan_1', { text: 'plans/plan_1', page: 'plans', item: 'plan_1' }], [`${far}/plans/plan_1`, { text: `${far}/plans/plan_1`, page: 'plans', item: `${far}/plans/plan_1` }],
+    ['res:topic/top_a/artifacts/a.md', { text: 'res:topic/top_a/artifacts/a.md', resource: 'res:topic/top_a/artifacts/a.md' }],
+    [`${far}/artifacts/a.md#L10`, { text: `${far}/artifacts/a.md#L10`, resource: `${far}/artifacts/a.md#L10` }], [`${far}/artifacts/design_notes`, { text: `${far}/artifacts/design_notes`, resource: `${far}/artifacts/design_notes` }],
+    ['share:f1/ref/ref_1/a.md', { text: 'share:f1/ref/ref_1/a.md', resource: 'share:f1/ref/ref_1/a.md' }],
+  ] as const) assert.deepEqual(read(address), leads, address);
+
+  const html = (text: string) => String(nav.run(`mdHtml(${JSON.stringify(text)})`)), source = (value: object) => encodeURIComponent(JSON.stringify(value));
+  const opens = (text: string) => /<a[^>]* href="([^"]*)"[^>]*data-act="hlGo"/.exec(html(text))?.[1];
+  for (const [address, href] of [
+    [far, `#${far}`], [`${far}/chat/msg_1`, `#${far}/chat/msg_1`], [`${far}/plans/plan_1`, `#${far}/plans/plan_1`],
+    [`${far}/artifacts/a.md`, `#${far}?source=${source({ resource: `${far}/artifacts/a.md` })}`],
+  ] as const) for (const text of [address, `[words](${address})`, `\`${address}\``]) assert.equal(opens(`see ${text} now`), href, text);
+  for (const broken of ['../topic.json', '%2e%2e/topic.json', './a.md', 'a//b.md', 'a%2f..%2fb.md', 'a%5cb.md', 'a%00.md', 'a%zz.md']) assert.equal(opens(`[words](${far}/artifacts/${broken})`), undefined, broken);
+
+  /* Opening goes the same ways: to a conversation, to the panel of an item beside the topic it is in, to a file. */
+  nav.run(`globalThis.went = []; A.hlTopic = (d) => { went.push(['topic', d.id, d.mid ?? null]); d.after?.(); }; ENGINE_PARTS.openTab = (region, id) => went.push(['tab', id]);
+    hlPluginSelect = (panel, d) => went.push(['item', d.item]); hlOpenSelectionSource = (topicId, at) => went.push(['file', topicId, at.resource]);`);
+  const went = (address: string) => { nav.run('went.length = 0'); nav.run(`hlOpen(${JSON.stringify(address)})`); return JSON.parse(String(nav.run('JSON.stringify(went)'))); };
+  assert.deepEqual(went(`#${far}/chat/msg_1`), [['topic', far, 'msg_1']]);
+  assert.deepEqual(went(`${far}/plans/plan_1`), [['tab', 'plans'], ['item', `${far}/plans/plan_1`]]);
+  assert.deepEqual(went(`${far}/artifacts/a.md#L10`), [['file', far, `${far}/artifacts/a.md`]]);
+  assert.deepEqual(went('share:f1/topic/top_else/plans/plan_1'), [['topic', 'share:f1/topic/top_else', null], ['tab', 'plans'], ['item', 'share:f1/topic/top_else/plans/plan_1']], 'an item is shown beside the topic it is in');
+  nav.run("openTopic('mine')");
+  assert.deepEqual(went('res:topic/mine/artifacts/a.md'), [['file', 'mine', 'res:topic/mine/artifacts/a.md']]);
+  assert.deepEqual(went('#plans/plan_1'), [['tab', 'plans'], ['item', 'plan_1']]);
+  for (const resource of ['res:ref/ref_1/src/a.ts', 'share:f1/ref/ref_1/src/a.ts', `${far}/artifacts/a.md`]) assert.equal(opens(`see ${resource} now`), `#chat-mine?source=${source({ resource })}`, 'a file is read beside the conversation it is met in');
+});
+
+test('an address in a file is of the host the file is on', () => {
+  const nav = heldTopic({ ops: ['channel.send'], reachable: true });
+  nav.load('pdl/platform/web-links.js');
+  const written = (href: string, topicId: string) => String(nav.run(`webResolve(${JSON.stringify(href)}, ${JSON.stringify(topicId)})`));
+  const source = (resource: string) => encodeURIComponent(JSON.stringify({ resource }));
+  for (const [href, there] of [
+    ['#chat-top_a', 'share:f1/topic/top_a'], ['#chat-top_b/msg_1', 'share:f1/topic/top_b/chat/msg_1'], ['#plans/plan_1', 'share:f1/topic/top_a/plans/plan_1'],
+    ['res:topic/top_a/artifacts/a.md', 'share:f1/topic/top_a/artifacts/a.md'], ['res:ref/ref_1/b.md', 'share:f1/ref/ref_1/b.md'],
+    [`#chat-top_a?source=${source('res:topic/top_a/artifacts/a.md')}`, `share:f1/topic/top_a?source=${source('share:f1/topic/top_a/artifacts/a.md')}`],
+    ['share:f2/topic/top_c', 'share:f2/topic/top_c'], ['https://example.com/x', 'https://example.com/x'], ['#settings', '#settings'],
+  ] as const) {
+    assert.equal(written(href, 'top_a'), href, 'one in a file of this host is as it is');
+    assert.equal(written(href, 'share:f1/topic/top_a'), there, href);
+  }
+});
+
+test('a relay whose other end is not told is named and leads nowhere', () => {
+  const nav = heldTopic({ ops: ['channel.send'], reachable: true });
+  nav.load('pdl/platform/web-links.js');
+  const relay = (ref: object) => JSON.parse(String(nav.run(`JSON.stringify(hlRelay(${JSON.stringify(ref)}))`)));
+  assert.deepEqual(relay({ dir: 'out', title: 'Private', recipients: ['Codex'], summary: 'secret' }), { dir: 'out', title: 'Private', act: '', args: {}, icon: 'relayOut', sub: '', summary: '', tip: 'Private' });
+  assert.equal(relay({ dir: 'in', title: 'Here', address: 'share:f1/topic/top_far/chat/msg_1' }).act, 'hlGo');
+});
+
+test('a card of a topic on another host is only read here, while a permission asked by a turn here is answered here', () => {
+  const nav = heldTopic({ ops: ['channel.send'], reachable: true });
+  mountConsolePlugin(nav, 'cards');
+  const card = (topicId: string, more: object) => JSON.parse(String(nav.run(`JSON.stringify(hlPartPrimary(${JSON.stringify({ id: 'msg_c', topicId, status: 'processing', to: ['owner'], from: { kind: 'member', id: 'codex' },
+    parts: [{ type: 'card', kind: 'choice', state: 'pending', rev: 1, title: 'Which', to: ['owner'], options: [{ id: 'a', label: 'A' }], ...more }] })}))`)));
+  assert.equal(card('mine', {}).mine, true);
+  assert.equal(card('share:f1/topic/top_far', {}).mine, false);
+  for (const topicId of ['mine', 'share:f1/topic/top_far']) {
+    pluginPush(nav, 'message.appended', { message: { id: `msg_${topicId}`, topicId, seq: 1, status: null, createdAt: 1, to: ['owner'], from: { kind: 'member', id: 'codex' }, content: 'Which',
+      parts: [{ type: 'card', kind: 'choice', state: 'pending', rev: 1, title: 'Which', to: ['owner'], options: [{ id: 'a', label: 'A' }] }] } });
+  }
+  const waiting = JSON.parse(String(nav.run('JSON.stringify(hlAttentionItems().map((one) => one.topicId))')));
+  assert.deepEqual(waiting, ['mine'], 'one from there does not wait for the owner here');
 });
 
 test('storage directory settings keep rows clean with tail ellipsis, follow-home preview, shared notice, and error handling', async () => {

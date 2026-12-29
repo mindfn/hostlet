@@ -45,7 +45,7 @@ function hlReceived(topic, turn, live, key, byMsgId) {
       : deferredSet.has(mid) ? tc('hl.msg.receivedDeferred')
       : readSet.has(mid) ? tc('hl.msg.receivedRead')
       : tc('hl.msg.receivedUnsettled');
-    return '- #chat-' + topic.id + '/' + mid + ' · ' + tag;
+    return '- ' + (webAway(topic.id) ? '' : '#') + webAddress(topic.id, mid) + ' · ' + tag;
   });
   return { key: key, kind: 'context', icon: 'inbox', title: tc('hl.msg.received'), sub: sub, text: lines.join('\n') };
 }

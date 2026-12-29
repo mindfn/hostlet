@@ -8,24 +8,24 @@ import type { Ctx } from '../runtime/runtime.ts';
 import { EMPTY_PARTS, Phase, type PromptPart } from '../sdk/hooks.ts';
 import { ANCHOR_PREVIEW, deliveryWindow } from './a2a-window.ts';
 import { deliveryWaits } from './a2a-waits.ts';
-import { address } from './address.ts';
+import { address, elsewhere } from './address.ts';
 import { MAX_ATTACHMENT_BYTES } from './attachments.ts';
 import { blockedHandoffs } from './blocked-handoffs.ts';
 import { configOwnership } from './config.ts';
-import { HttpError } from './entry.ts';
+import { HttpError, remoteSpeaker, type RemoteSaid } from './entry.ts';
 import { ljoin, ltext } from './i18n.ts';
 import { admittedTo, OWNER_ID, resolveParticipant, type Participant, type ExternalChannelHandler } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
 import { messageGist, narrowVisibility, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, isStepPart, withExcerpts } from './parts.ts';
-import { topicOwnership } from './topics.ts';
+import { requireHere, topicOwnership } from './topics.ts';
 import { fixedMember, TOPIC_TARGET } from './types.ts';
 import type { Member, Message, Part, Sender, SessionRefresh, Topic } from './types.ts';
 import { errorText, log, newId } from './util.ts';
 import type { TurnKernel } from './a2a-kernel.ts';
 import type {
   A2A, DeliveryGrant, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions,
-  PreparedInput, PriorAttempt, QueuedRetry, Receipt, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
+  PreparedInput, PriorAttempt, QueuedRetry, Receipt, RecipientTopic, RecoveryNotice, RemoteSend, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
   StalledInput, TurnContextInput, TurnContinuation, TurnFailureTakeOver, TurnKernelHooks, TurnRecord, Unread,
 } from './a2a-types.ts';
 import { createTurnContext, floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
@@ -91,6 +91,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const unreadCount = (topicId: string, memberId: string) => messages.countAfter(topicId, cursorOf(topicId, memberId), memberId);
   const channelUpdated = (topicId: string) => {
+    if (elsewhere(topicId)) return;   /* its messages are not here to count */
     const ownerUnread = unreadCount(topicId, OWNER_ID);
     ctx.runtime.emit('channel.updated', { topicId, ownerUnread });
     topics.status.set('unread', topicId, ownerUnread);
@@ -135,7 +136,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const canWake = (topicId: string) => {
     const topic = topics.get(topicId);
-    return !!topic && !topic.deletedAt && topic.archivedAt === null;
+    return !!topic && !elsewhere(topic.id) && !topic.deletedAt && topic.archivedAt === null;
   };
   const isPerson = (id: string) => members.get(id)?.kind === 'person';
   const usable = (id: string | null | undefined): id is string => !!id && members.canReceive(id);
@@ -469,14 +470,33 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       title: floorExcerpt(head.deletedAt === undefined ? head : undefined),
     };
   };
-  /** People, agents, persona plugins and bidirectional connectors (e.g. IM bridges) participate in dialogue. */
-  const isConversationalSender = (from: Sender): boolean => {
-    if (from.kind !== 'member') return false;
-    const sender = members.get(from.id);
-    if (!sender) return false;
-    return sender.kind === 'person' || sender.kind === 'agent'
-      || (sender.kind === 'plugin' && (!!sender.persona || members.acceptsDelivery(from.id)));
+  const requireSourceFloor = (source: Topic, id: string) => {
+    const head = messages.stored(id);
+    if (head?.topicId !== source.id || head.thread !== null) throw new HttpError(400, `来源主题里没有这栋楼：${id}`);
   };
+  /** Where in the source topic it is told that something was sent on: in the floor it came from, or in a new one that points back to it. */
+  const receiptPlace = (opensFloor: boolean, fromThread: string | undefined, live: RunningTurn | undefined) => ({
+    thread: opensFloor ? undefined : fromThread ?? live?.thread, sourceFloor: opensFloor ? live?.thread : undefined,
+  });
+  /** Tell it on the running turn's reply when it goes with that, or as a message of its own, also when that turn is over by now. */
+  const leaveReceipt = ({ topic, receiptId, thread, sourceFloor, from, visibility, current, carrier }: ReturnType<typeof receiptPlace> & {
+    topic: Topic; receiptId: string; from: Sender; visibility: Message['visibility']; current?: RunningTurn; carrier?: RunningTurn;
+  }, ref: Extract<Part, { type: 'reference' }>) => {
+    if (carrier && kernel.reviseReply(carrier.topicId, carrier.memberId, carrier.turnId, (parts) => [...parts, ref])) return;
+    const parts: Part[] = [ref];
+    if (sourceFloor) {
+      const head = messages.stored(sourceFloor, { includeDeleted: true });
+      const visibleOrigin = head && (visibleTo(head.visibility) || sameVisibility(head.visibility, visibility)
+        || (Array.isArray(visibility) && visibility.every((id) => visibleTo(head.visibility, id, members.isLocal))));
+      const origin = visibleOrigin ? sourceFloorRef(topic.id, sourceFloor, parts) : undefined;
+      if (origin) parts.push(origin);
+    }
+    const running = current && kernel.liveSlot(current.topicId, current.memberId) === current ? current : undefined;
+    messages.publish({ id: receiptId, topicId: topic.id, from, visibility, replyTo: thread, content: '', parts },
+      (receipt) => { if (running) kernel.recordIndependentPost(running, receipt, 'relay'); });
+  };
+  /** People, agents, persona plugins and bidirectional connectors (e.g. IM bridges) participate in dialogue. */
+  const isConversationalSender = (from: Sender): boolean => from.kind === 'member' && members.converses(from.id);
   /** Notices from the system or a non-conversational plugin are operational noise for anyone but their recipients. */
   const isOperationalNotice = (m: Message): boolean => {
     if (m.from.kind === 'system') return true;
@@ -961,6 +981,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const topic = topics.get(topicId);
     if (!topic || topic.deletedAt) throw new Error(`没有这个 topic：${topicId}`);
     if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+    requireHere(topics, topicId);
     if (attachments?.length) {
       for (const item of attachments) {
         if (typeof item === 'string') {
@@ -976,10 +997,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     }
     const incoming = plugin && sender?.needsHandling === true;
     const { agent, source, live } = outgoingTurn(from, fromTopic, topicId);
-    if (source && fromThread !== undefined) {
-      const head = messages.stored(fromThread);
-      if (head?.topicId !== source.id || head.thread !== null) throw new HttpError(400, `来源主题里没有这栋楼：${fromThread}`);
-    }
+    if (source && fromThread !== undefined) requireSourceFloor(source, fromThread);
     const sameTopicSourceRef = !source && fromThread !== undefined ? sourceFloorRef(topicId, fromThread, parts, true) : undefined;
     const liveScope = live ? kernel.visibilityOf(live) : undefined;
     const answered = returning?.source ?? (replyTo === undefined ? undefined
@@ -1074,10 +1092,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const opensSourceFloor = Boolean(source && replyTo === undefined && fromThread === undefined);
     const carrier = !opensSourceFloor && current && (fromThread === undefined || fromThread === current.thread) ? current : undefined;
     const relay = source && {
-      topic: source,
-      receiptId: carrier?.messageId ?? newId('msg'),
-      thread: opensSourceFloor ? undefined : (fromThread ?? live?.thread),
-      sourceFloor: opensSourceFloor ? live?.thread : undefined,
+      topic: source, receiptId: carrier?.messageId ?? newId('msg'), ...receiptPlace(opensSourceFloor, fromThread, live),
     };
     const settleUnread = !!(agent && !relay && !quote && replyTo && answered && sameVisibility(answered.visibility, visibility)
       && isUnreadAddressed.get(topicId, from.id, replyTo) !== undefined);
@@ -1114,7 +1129,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         replyTo: quote ? undefined : replyTo,
         ...(threadable !== undefined ? { threadable } : {}), ...(storedAttachments ? { attachments: storedAttachments } : {}),
         parts: relay ? [...(parts ?? []), {
-          type: 'reference', dir: 'in', address: address.message(relay.topic.id, relay.receiptId), title: relay.topic.title,
+          // The conversation of a remote topic is not here to leave a receipt in.
+          type: 'reference', dir: 'in', address: elsewhere(relay.topic.id) ? address.topic(relay.topic.id) : address.message(relay.topic.id, relay.receiptId), title: relay.topic.title,
         }] : citation ? [...(parts ?? []), citation] : parts,
         ...(note ? { note } : {}), ...(returning ? { read: [returning.source.id] } : claim ? { read: [claim] } : {}),
       }, publishChange);
@@ -1122,30 +1138,82 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       for (const path of written) removePathSync(join(topic.dir, path), { force: true });
       throw error;
     }
-    if (relay) {
-      const ref: Extract<Part, { type: 'reference' }> = {
+    if (relay && !elsewhere(relay.topic.id)) {
+      leaveReceipt({ ...relay, from, visibility, current, carrier }, {
         type: 'reference', dir: 'out', address: address.message(topicId, message.id), title: topic.title,
         recipients: to.map((id) => rows.find((p) => p.id === id)?.name ?? id), summary: relayBrief(content, summary),
-      };
-      if (carrier) {
-        kernel.reviseReply(carrier.topicId, carrier.memberId, carrier.turnId, (parts) => [...parts, ref]);
-      } else {
-        const receiptParts: Part[] = [ref];
-        if (relay.sourceFloor) {
-          const head = messages.stored(relay.sourceFloor, { includeDeleted: true });
-          const visibleOrigin = head && (visibleTo(head.visibility) || sameVisibility(head.visibility, visibility)
-            || (Array.isArray(visibility) && visibility.every((id) => visibleTo(head.visibility, id, members.isLocal))));
-          const origin = visibleOrigin ? sourceFloorRef(relay.topic.id, relay.sourceFloor, receiptParts) : undefined;
-          if (origin) receiptParts.push(origin);
-        }
-        messages.publish({
-          id: relay.receiptId, topicId: relay.topic.id, from, visibility, replyTo: relay.thread, content: '', parts: receiptParts,
-        }, (receipt) => { if (current) kernel.recordIndependentPost(current, receipt, 'relay'); });
-      }
+      });
     }
     if (settleUnread) channelUpdated(topicId);
     void wake(topicId);
     return { message, targets: to };
+  };
+
+  const checkTargets: A2A['checkTargets'] = (topicId, targets) => {
+    const rows = members.participants(topicId);
+    const receives = canReceive(rows);
+    for (const id of targets) {
+      if (receives(id)) continue;
+      const member = members.get(id);
+      if (!member) {
+        const participant = rows.find((m) => m.id === id);
+        if (participant) throw new Error('成员 ' + participant.name + ' 未声明接收消息');
+        throw new Error(`成员已经不在了：${id}`);
+      }
+      if (!member.enabled) throw new Error(`成员 ${member.name} 停用了`);
+      if (!members.canReceive(id)) throw new Error(`成员 ${member.name} 未声明接收消息`);
+      if (!worksIn(topicId)(id)) throw new Error(`成员 ${member.name} 不在这个主题的成员里`);
+    }
+  };
+
+  const sendRemote = async ({ topicId, from, content, replyTo, targets, fromTopic, fromThread, summary }: RemoteSend): Promise<RemoteSaid> => {
+    const topic = topics.get(topicId), sender = { kind: 'member' as const, id: from };
+    if (!topic || !elsewhere(topicId) || topic.deletedAt !== null) throw new HttpError(404, '没有这个远端主题');
+    const words = content.trim();
+    if (!words) throw new HttpError(400, '消息不能为空');
+    if (!isPerson(from) && !(members.get(from)?.kind === 'agent' && usable(from) && worksIn(topicId)(from))) {
+      throw new HttpError(403, `机主没有让你在「${topic.title}」里工作，不能往那里发消息`);
+    }
+    // Whom it names is settled here, by the @ names of this host. An empty list calls nobody.
+    const rows = members.participants(topicId);
+    const to = [...new Set(resolveTargets(rows, targets) ?? namedIn(rows, words, sender))];
+    checkTargets(topicId, to);
+    // Everything about where it comes from is settled before the other host is asked: the turn may be over by then.
+    const { source, live } = outgoingTurn(sender, fromTopic, topicId);
+    const visibility = live ? kernel.visibilityOf(live) : undefined;
+    if (Array.isArray(visibility) || visibility === 'local') throw new HttpError(409, '这一轮的内容只给部分人看，不能发到另一台机器上');
+    if (source && !elsewhere(source.id) && fromThread !== undefined) requireSourceFloor(source, fromThread);
+    const opensSourceFloor = replyTo === undefined && fromThread === undefined;
+    const carrier = !opensSourceFloor && live && (fromThread === undefined || fromThread === live.thread) ? live : undefined;
+    const place = receiptPlace(opensSourceFloor, fromThread, live);
+    const say = remoteSpeaker(ctx.get('entry'), topicId);
+    if (!say) throw new HttpError(503, '现在连不上对方');
+    const audit = (outcome: string) => log('op', `sendRemote by ${members.get(from)?.handle ?? from} to ${topicId}${source ? ` from ${source.id}` : ''}: ${outcome}`);
+    let said: RemoteSaid;
+    try {
+      said = await say(topicId, { from, content: isPerson(from) ? stripMentionMarks(words) : words, ...(replyTo === undefined ? {} : { replyTo }), targets: to });
+    } catch (error) {
+      audit(`failed ${errorText(error)}`);
+      throw error;
+    }
+    const messageId = 'messageId' in said ? said.messageId : undefined;
+    audit(messageId ?? 'waiting');
+    if (!source) {
+      if (live) kernel.recordAway(live);
+    } else if (!elsewhere(source.id)) {
+      // It has arrived over there. Whatever became of the source topic meanwhile, saying that it failed would have it sent twice.
+      try {
+        const now = topics.get(source.id);
+        if (!now || now.deletedAt !== null || now.archivedAt !== null) throw new Error('来源主题已归档或删除');
+        leaveReceipt({ topic: now, receiptId: newId('msg'), ...place, from: sender, visibility, current: live, carrier }, {
+          type: 'reference', dir: 'out', address: messageId === undefined ? address.topic(topicId) : address.message(topicId, messageId), title: topic.title,
+          recipients: ('messageId' in said ? said.targets : to).map((id) => members.get(id)?.name ?? id), summary: relayBrief(words, summary),
+        });
+      } catch (error) {
+        log('a2a', `no receipt in ${source.id} for what was sent on to ${topicId}`, errorText(error));
+      }
+    }
+    return said;
   };
 
   let handoffs!: ReturnType<typeof blockedHandoffs>;
@@ -1416,7 +1484,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     ctx.effect(() => clearTimeout(catchUp));
   };
 
-  const methods: Pick<A2A, 'handoffRecipient' | 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
+  const methods: Pick<A2A, 'handoffRecipient' | 'checkNewTopicSend' | 'send' | 'sendRemote' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
     | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'settleFailed' | 'markSeen' | 'defer'
     | 'registerTurnContinuation' | 'notifyTurnContinuation'> = {
   handoffRecipient(topic, opts) {
@@ -1432,22 +1500,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (agent && handOver(live, to).tooDeep) throw depthError();
   },
   send,
-  checkTargets(topicId, targets) {
-    const rows = members.participants(topicId);
-    const receives = canReceive(rows);
-    for (const id of targets) {
-      if (receives(id)) continue;
-      const member = members.get(id);
-      if (!member) {
-        const participant = rows.find((m) => m.id === id);
-        if (participant) throw new Error('成员 ' + participant.name + ' 未声明接收消息');
-        throw new Error(`成员已经不在了：${id}`);
-      }
-      if (!member.enabled) throw new Error(`成员 ${member.name} 停用了`);
-      if (!members.canReceive(id)) throw new Error(`成员 ${member.name} 未声明接收消息`);
-      if (!worksIn(topicId)(id)) throw new Error(`成员 ${member.name} 不在这个主题的成员里`);
-    }
-  },
+  sendRemote,
+  checkTargets,
   replyToDelivery(sender, credential, content, targets, attachments) {
     const memberId = sender.id;
     if (!members.isRegisteredSender(sender) || !members.receiver(memberId) || kernel.isStopped()) {
@@ -1511,6 +1565,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   },
   async readNow(topicId, memberId) {
     if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
+    requireHere(topics, topicId);
     if (!worksIn(topicId)(memberId)) throw new HttpError(409, '这个成员不在这个主题的成员名单里');
     const pair = key(topicId, memberId);
     if (readingNow.has(pair)) return;

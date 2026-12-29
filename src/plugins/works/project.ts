@@ -147,7 +147,7 @@ export function registerProjectFiles(
       return appendPreview({ topicId: topic.id, path: '/p/' + suffix,
         title: posix.basename(at.path), resource: fileResource(topic.id, at.root, at.path) });
     } };
-  }, { userContent: true }));
+  }, { userContent: true, topic: (path) => decodeURIComponent(path.split('/')[2] ?? '') }));
 
   const id = { type: 'string', description: '主题编号' } as const;
   const rootId = { type: 'string', description: '目录引用编号，默认 0（主题目录）' } as const;
@@ -156,7 +156,7 @@ export function registerProjectFiles(
   ctx.effect(entry.op({
     name: 'files.dirs', about: '查看一个目录的子目录和上一级，默认从用户目录开始。',
     input: object({ path: { type: 'string', description: '目录路径' } }),
-    http: ['GET', '/api/fs/dirs'],
+    scope: 'host', http: ['GET', '/api/fs/dirs'],
     run({ path: given }) {
       const path = resolve(given || homedir());
       if (!existsSync(path) || !statSync(path).isDirectory()) throw new HttpError(400, `没有这个目录：${path}`);
@@ -170,7 +170,7 @@ export function registerProjectFiles(
   }));
   ctx.effect(entry.op({
     name: 'files.roots', about: '列出主题目录及引用目录的编号、名字和路径。',
-    input: object({ id }, ['id']), http: ['GET', '/api/topics/:id/roots'],
+    input: object({ id }, ['id']), http: ['GET', '/api/topics/:id/roots'], topic: 'id', agent: true,
     run({ id }) {
       needTopic(id);
       return rootsView.read(id);
@@ -193,7 +193,7 @@ export function registerProjectFiles(
   ctx.effect(entry.op({
     name: 'files.list', about: '列出指定目录下的文件和文件夹。',
     input: object({ id, root: rootId, dir: { type: 'string', description: '相对于根目录的目录路径' } }, ['id']),
-    http: ['GET', '/api/topics/:id/files'],
+    http: ['GET', '/api/topics/:id/files'], topic: 'id', agent: true,
     run({ id, root = TOPIC_ROOT, dir: path = '' }) {
       const folder = insideFileRoot(requireRoot(rootsOf(id), root).dir, path);
       if (!statSync(folder).isDirectory()) throw new HttpError(400, '这不是一个文件夹');
@@ -254,7 +254,7 @@ export function registerProjectFiles(
       id, root: rootId, path: { type: 'string', description: '相对于根目录的文件路径' },
       resource: resourceField,
     }, ['id']),
-    http: ['GET', '/api/topics/:id/file'],
+    http: ['GET', '/api/topics/:id/file'], topic: 'id', agent: true,
     run({ id, root = TOPIC_ROOT, path = '', resource: address }) {
       if (address !== undefined) {
         const target = resolveFile(id, address);
@@ -274,7 +274,7 @@ export function registerProjectFiles(
   ctx.effect(entry.op({
     name: 'files.reveal', about: '在宿主的文件管理器里显示文件或打开目录。',
     input: object({ id, root: rootId, path: { type: 'string', description: '相对于根目录的路径，默认是根目录本身' }, resource: { type: 'string' } }, ['id']),
-    http: ['POST', '/api/topics/:id/reveal'],
+    http: ['POST', '/api/topics/:id/reveal'], archived: true,
     async run({ id, root = TOPIC_ROOT, path = '', resource }) {
       const target = resource ? resolveFile(id, resource)?.file : resolveInRoot(id, requireRoot(rootsOf(id), root), path).file;
       if (!target) throw new HttpError(404, '找不到这份文件');

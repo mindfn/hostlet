@@ -13,7 +13,7 @@
   line-height: 1.45;
   font-size: 13px;
 }
-.annotation-ui [hidden] { display: none; }
+.annotation-ui [hidden] { display: none !important; }
 .annotation-window {
   position: relative;
   z-index: 2;

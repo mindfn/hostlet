@@ -7,7 +7,7 @@ function hlTakeViewerQuote() {
     if (!value) return;
     sessionStorage.removeItem(key);
     const ref = JSON.parse(value);
-    if (location.hash === '#chat-' + ref?.topicId) return function () { A.composeQuote(ref); };
+    if (ref && location.hash === '#' + webAddress(ref.topicId)) return function () { A.composeQuote(ref); };
   } catch (error) {
     console.debug('Viewer quote could not be read:', error.name);
   }
@@ -39,7 +39,7 @@ function hlComposeBody(text, refs) {
 }
 A.composeQuote = function (d) {
   const id = HL.topic?.id, topic = id && hlTopic(id);
-  if (!topic || (d.topicId && d.topicId !== id) || topic.archivedAt != null || S.route !== 'chat'
+  if (!topic || (d.topicId && d.topicId !== id) || hlCant(id, 'channel.send') || S.route !== 'chat'
       || (typeof hlComposerSending === 'function' && hlComposerSending(HL.topic))
       || !['item', 'selection', 'work', 'file'].includes(d.kind)) return;
   const label = typeof d.label === 'string' && d.label.trim().replace(/\s+/g, ' ').slice(0, 160);

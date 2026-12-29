@@ -119,56 +119,59 @@ onStart('boot', function () {
      <route>/<item>            an item in a plugin page that declares one
      plugins/<name>            one extension
      trash                    the trash page
+     res:<kind>/<owner>/<path>  a file or a work, in the topic that is open
+     share:<owner>/topic/<topic>[/<path>]  a topic kept on another host, a message, an item or a file in it
    Going to one never opens another browser page. A notice, an inbox entry and a row of a section all
    carry an address and nothing else; typing or pasting one in the address bar goes to the same place. */
 let HL_TOPIC_QUERY_SEQ = 0;
 function hlOpen(address, after) {
-  const t = String(address || '').replace(/^[^#]*#/, '');
-  const chat = /^chat-([^/?]+)(?:\/([^?]+))?(?:\?([a-zA-Z][\w-]*)=([\w.%~-]+)(?:&step=(in|p\d+|c))?)?$/.exec(t);
+  const at = webReadAddress(address), t = at.text;
+  const chat = at.topicId && /^(?:([a-zA-Z][\w-]*)=([\w.%~-]+)(?:&step=(in|p\d+|c))?)?$/.exec(at.query ?? '');
   if (chat) {
-    if (chat[5] && chat[3] !== 'turn') return false;
-    if (chat[3] === 'source') {
-      const source = hlSelectionFromAddress(chat[4]);
+    const [, asks, value, step] = chat;
+    if (step && asks !== 'turn') return false;
+    if (asks === 'source') {
+      const source = hlSelectionFromAddress(value);
       if (!source) { toast(tc('hl.boot.linkCannotOpen')); return false; }
       HL_TOPIC_QUERY_SEQ++;
-      hlOpenSelectionSource(chat[1], source, { after: after });
+      hlOpenSelectionSource(at.topicId, source, { after: after });
       return true;
     }
     let opened = after;
     let querySeq = 0;
-    if (chat[3] === 'turn') {
+    if (asks === 'turn') {
       HL_TOPIC_QUERY_SEQ++;
-      opened = function () { hlOpenTurnAddress(HL.topic, chat[4], after, chat[5]); };
-    } else if (chat[3] === 'tab') {
+      opened = function () { hlOpenTurnAddress(HL.topic, value, after, step); };
+    } else if (asks === 'tab') {
       let tabId;
-      try { tabId = decodeURIComponent(chat[4]); } catch (e) { return false; }
+      try { tabId = decodeURIComponent(value); } catch (e) { return false; }
       HL_TOPIC_QUERY_SEQ++;
       opened = function () {
         if (HL.topic && hlPanelViewAllowed(tabId) && tabId !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', tabId);
         after?.();
       };
-    } else if (chat[3] === 'preview') {
-      const url = URL.parse(new URLSearchParams('preview=' + chat[4]).get('preview'));
+    } else if (asks === 'preview') {
+      const url = URL.parse(new URLSearchParams('preview=' + value).get('preview'));
       if (!url || !['preview', 'file'].includes(webLinkTarget(url))) return false;
       HL_TOPIC_QUERY_SEQ++;
       opened = function () { hlOpenWebLink(url); after?.(); };
-    } else if (chat[3]) {
-      let value;
-      try { value = decodeURIComponent(chat[4]); } catch (e) { return false; }
+    } else if (asks) {
+      let given;
+      try { given = decodeURIComponent(value); } catch (e) { return false; }
       querySeq = ++HL_TOPIC_QUERY_SEQ;
-      const handler = typeof hlTopicQueryHandler === 'function' ? hlTopicQueryHandler(chat[3]) : null;
+      const handler = typeof hlTopicQueryHandler === 'function' ? hlTopicQueryHandler(asks) : null;
       if (handler) {
         opened = function () {
           const topic = HL.topic;
-          if (!topic || topic.id !== chat[1] || S.route !== 'chat' || HL_TOPIC_QUERY_SEQ !== querySeq) return;
+          if (!topic || topic.id !== at.topicId || S.route !== 'chat' || HL_TOPIC_QUERY_SEQ !== querySeq) return;
           const active = function () { return S.route === 'chat' && HL.topic === topic && HL_TOPIC_QUERY_SEQ === querySeq; };
-          Promise.resolve(handler({ topicId: topic.id, mid: chat[2], value: value, after: after, active: active })).catch(hlFail);
+          Promise.resolve(handler({ topicId: topic.id, mid: at.mid, value: given, after: after, active: active })).catch(hlFail);
         };
       }
     } else {
       HL_TOPIC_QUERY_SEQ++;
     }
-    A.hlTopic({ id: chat[1], mid: chat[2], after: opened });
+    A.hlTopic({ id: at.topicId, mid: at.mid, after: opened });
     return true;
   }
   const member = /^member[-/]([^/?]+)(\?edit)?$/.exec(t);
@@ -182,40 +185,53 @@ function hlOpen(address, after) {
     return true;
   }
   const item = /^(plugins)\/(.+)$/.exec(t);
-  const detail = /^([^/]+)\/([^/]+)$/.exec(t), pluginRoute = detail && PLUG_ROUTES.get(detail[1]);
+  const pluginRoute = at.page && PLUG_ROUTES.get(at.page);
   if (pluginRoute?.item) {
     let id;
-    try { id = decodeURIComponent(detail[2]); } catch (e) { return false; }
+    try { id = decodeURIComponent(at.item); } catch (e) { return false; }
     HL_TOPIC_QUERY_SEQ++;
-    /* Beside a conversation, an item address opens the workbench panel that owns it and locates it there. */
-    if (pluginRoute.panel && S.route === 'chat' && HL.topic) {
-      if (pluginRoute.panel !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', pluginRoute.panel);
-      hlPluginSelect(pluginRoute.panel, { item: id, after: after });
+    /* Beside a conversation, an item address opens the workbench panel that owns it and locates it there. One kept on
+       another host is only shown beside the topic it is in. */
+    const away = webAway(id), beside = S.route === 'chat' && HL.topic && (!away || HL.topic.id === away);
+    if (pluginRoute.panel && (beside || away)) {
+      const show = function () {
+        if (pluginRoute.panel !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', pluginRoute.panel);
+        hlPluginSelect(pluginRoute.panel, { item: id, after: after });
+      };
+      if (beside) show(); else A.hlTopic({ id: away, after: show });
       return true;
     }
     /* From a conversation, a global page in the same space keeps a way back to where it was opened. */
-    pagesOpen(detail[1], { p: id }, ACT_FROM, { address: true, exit: S.route === 'chat' && HL.topic && pluginRoute.space === space() ? 'back' : undefined, after: function () {
+    pagesOpen(at.page, { p: id }, ACT_FROM, { address: true, exit: S.route === 'chat' && HL.topic && pluginRoute.space === space() ? 'back' : undefined, after: function () {
       if (pluginRoute.panel) hlPluginSelect(pluginRoute.panel, { item: id, after: after });
-      else hlPluginRouteSelect(detail[1], { item: id, after: after });
+      else hlPluginRouteSelect(at.page, { item: id, after: after });
     } });
     return true;
   }
+  const file = at.resource && hlParseResourceLink(at.resource);
+  if (file) {
+    const topicId = S.route === 'chat' && HL.topic?.id || file.topicId;
+    if (!topicId) { toast(tc('hl.selection.noTopic')); return false; }
+    HL_TOPIC_QUERY_SEQ++;
+    hlOpenSelectionSource(topicId, { resource: file.resource }, { after: after });
+    return true;
+  }
   /* An item address whose route is not registered names the plugin only when that plugin is known. */
-  if (detail && !PAGES[detail[1]]) {
-    const name = detail[1], known = (HLP.plugins || []).some(function (p) { return p.name === name; });
+  if (at.page && !PAGES[at.page]) {
+    const name = at.page, known = (HLP.plugins || []).some(function (p) { return p.name === name; });
     if (known) toast(tc('hl.boot.pluginForLink', name), { label: tc('hl.boot.openPlugin'), act: 'hlGo', data: { a: 'plugins/' + name } });
     else toast(tc('hl.boot.linkCannotOpen'));
     return true;
   }
-  const viewItem = detail && PDL_PAGES[detail[1]]?.routeItem;
-  const route = item ? item[1] : viewItem ? detail[1] : t || startRoute();
+  const viewItem = at.page && PDL_PAGES[at.page]?.routeItem;
+  const route = item ? item[1] : viewItem ? at.page : t || startRoute();
   if (!PAGES[route]) {
     if ((HLP.plugins || []).some(function (p) { return p.name === route; })) { HL_TOPIC_QUERY_SEQ++; go(startRoute(), { address: true, after: after }); return true; }
     toast(tc('hl.boot.pageMissing')); return false;
   }
   let name;
   if (item || viewItem) {
-    try { name = decodeURIComponent(item ? item[2] : detail[2]); } catch (e) { toast(tc('hl.boot.linkCannotOpen')); return false; }
+    try { name = decodeURIComponent(item ? item[2] : at.item); } catch (e) { toast(tc('hl.boot.linkCannotOpen')); return false; }
   }
   HL_TOPIC_QUERY_SEQ++;
   go(viewItem ? route + '-' + name : route, { address: true, after: function () {
@@ -237,7 +253,7 @@ function hlOpen(address, after) {
 async function hlOpenTurnAddress(topic, encoded, after, step) {
   try {
     const turnId = decodeURIComponent(encoded);
-    const [turn] = await hlFetch('GET', '/api/topics/' + topic.id + '/turns?detail=true&turnId=' + encodeURIComponent(turnId));
+    const [turn] = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/turns?detail=true&turnId=' + encodeURIComponent(turnId));
     if (HL.topic !== topic) return;
     if (!turn) { toast(tc('hl.run.sessNoneShown')); return; }
     (topic.runTurns ??= {})[turn.id] = turn;

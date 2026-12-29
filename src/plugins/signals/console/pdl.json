@@ -145,6 +145,7 @@
  "topicViews": [
   {
    "id": "signals.inbox",
+   "requireOp": "signals.book",
    "title": "t:signals.title",
    "icon": "inbox",
    "places": [

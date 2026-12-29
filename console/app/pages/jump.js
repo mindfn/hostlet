@@ -22,7 +22,7 @@ async function hlJumpToMessage(t, mid, opts) {
   const signal = job.controller.signal;
   try {
     const view = t.chatView || 'floors';
-    const path = '/api/topics/' + t.id, locate = function () { return hlFetch('GET', path + '/messages/' + encodeURIComponent(mid) + '/locate', undefined, signal); };
+    const path = '/api/topics/' + encodeURIComponent(t.id), locate = function () { return hlFetch('GET', path + '/messages/' + encodeURIComponent(mid) + '/locate', undefined, signal); };
     let message = hlMessageIn(t, mid);
     if (!message || (view === 'floors' && message.thread && !message.threadDeleted && !hlMessageIn(t, message.thread))) {
       let loc = await locate();
@@ -177,7 +177,7 @@ window.addEventListener('pagehide', hlSaveReadingStream);
 A.msgJump = function (d) {
   const t = HL.topic, id = d.t || t?.id;
   if (!id || !d.mid) return;
-  if (id !== t?.id || S.route !== 'chat') return hlOpen('#chat-' + id + '/' + d.mid);
+  if (id !== t?.id || S.route !== 'chat') return hlOpen(webAddress(id, d.mid));
   hlCancelTopicOpen();
   return hlJumpToMessage(t, d.mid);
 };

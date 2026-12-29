@@ -1,4 +1,5 @@
 pluginId: works
+scope: topic
 foundation: true
 implements: [viewer]
 console: console/

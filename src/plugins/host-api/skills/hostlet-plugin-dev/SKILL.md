@@ -92,6 +92,19 @@ ctx.use({
 
 **生效方式**：保存配置后宿主不会自动重启插件，而是在落盘后发出 `config.changed`（`scope: 'plugin:<id>'`）。每次使用前现读的 key 自然生效；只在启动时读取的 key（连接、子进程参数、注册内容）应在 `start` 里监听 `config.changed`，受影响时调 `ext.reload()` 请宿主重启自己；插件运行时自己通过 `ext.config.set` 写入的 key 不要触发重载，避免重启循环。
 
+## 内容属于主题的插件
+
+插件的内容一条条都记在某个主题名下（像规划、日程、批注），就在 `plugin.yaml` 写 `scope: topic`。这样主题在另一台宿主上时，操作会转给那边做，页面照旧；主题共享出去时，机主能选这个插件对外「不开放 / 只读 / 可写」。不写就是 `host`，内容属于这台宿主。个别只动本机的操作或参数字段，单独写 `scope: 'host'`。
+
+要守的几条：
+
+- 每个操作说得出动的是哪个主题：带主题参数，或用 `targets` 按编号算出来。说不出来，登记时就报错。
+- 读用 `GET`，其余都算改。平时要机主批准的标 `agent: 'approve'`。
+- 返回里写成员编号的字段声明 `member: true`，另一台宿主才换得成它认识的人。
+- 只凭编号就能找到的条目，编号用 `newId` 生成。
+- 操作的字段只增加，不改意思。要改就换操作名，因为两边装的版本可能不同。
+- 页面用 `ui.cant(主题, 操作)` 判断这项能不能做，不去判断主题在哪台。
+
 ## 声明插件主题
 
 插件长期维护的主题在 `plugin.yaml` 声明 `topic: { title, summary, pinned?, view? }`；有自定义主视图时写 `view.main`，也可给面板和参数。启动时用 `ext.topic()` 取得主题，宿主会复用已绑定主题，或在首次创建时按需建出宿主维护的顶层「系统」容器主题（`system: true`，默认不置顶、无相关能力调用时不预建）并将插件主题默认建在「系统」下，不再默认铺在顶层。默认父主题与标题、摘要、置顶、视图一样只在创建时生效，用户后续可自由改名、移动或置顶；若「系统」主题在垃圾桶则重建并清旧标记，若已归档或处于最大层级放不下子主题则退回建在顶层并记宿主日志。主题的 `plugin` 与 `system` 标记只由宿主写入，插件不保存主题编号。不要绕过 `ext.topic()` 自行往顶层建主题，也不要按标题或视图猜主题。卸载时宿主只归档这个主题，重新安装会恢复卸载造成的归档，插件不用再处理。
@@ -106,7 +119,7 @@ ctx.use({
 
 ### 纯 PDL 容器锚点与显式 `ui` 契约
 
-- **容器贡献走标准 `inserts`**：向控制台现有区域插入内容时，直接使用 `pdl.json` 的 `inserts` 挂到公开锚点（如执行区 `execution.sections`、输入框运行胶囊堆 `composer.run.capsules`、输入框分道 `composer.run` / `composer.notice` / `composer.end`、单条消息正文下方 `chat.msg.body`、设置侧栏 `nav.settings`、扩展分类 `ext.kinds` 等）；独立块配合 `type: "view"` 节点与可选 `data: "@"` 传递上下文，需要与成员运行胶囊共享同一半重叠堆叠与层级时直接向 `composer.run.capsules` 贡献 `{ vm, from, item }` 胶囊源；不要在壳层硬编码插件名或特造专用槽位 API。
+- **容器贡献走标准 `inserts`**：向控制台现有区域插入内容时，直接使用 `pdl.json` 的 `inserts` 挂到公开锚点（如执行区 `execution.sections`、输入框运行胶囊堆 `composer.run.capsules`、输入框分道 `composer.run` / `composer.notice` / `composer.end`、单条消息正文下方 `chat.msg.body`、设置侧栏 `nav.settings`、主题设置的基本页 `topic.settings`（上下文里的 `id` 是哪个主题）、扩展分类 `ext.kinds` 等）；独立块配合 `type: "view"` 节点与可选 `data: "@"` 传递上下文，需要与成员运行胶囊共享同一半重叠堆叠与层级时直接向 `composer.run.capsules` 贡献 `{ vm, from, item }` 胶囊源；不要在壳层硬编码插件名或特造专用槽位 API。
 - **禁止直接引用壳层全局变量**：`console/view.mjs` 只能通过工厂参数 `ui` 与标准浏览器/JS API 访问宿主能力，严禁直接读写 `HL`、`HLP`、`HU`、`S`、`A`、`VM`、`NAV`、`render`、`hlFetch`、`hlSave`、`tc`、`val`、`toast` 等壳层全局变量（内置插件由 AST 静态单测门禁强制校验）。常用能力统一走 `ui`：
   - 请求、渲染与单消息刷新：`ui.request`、`ui.render(scope?)`、`ui.drawSoon(scope?)`（传模型名或数组只标脏对应模型，传 `[]` 仅调度重画，省略时仅标脏本插件自己的模型与结果已变的条件）、`ui.touchMessage(topicId, mid)`、`ui.keyed(name)`、`ui.keyedList(keys, read)`、`ui.registerTick(kind, fn, opts?)`。
   - 状态与导航：`ui.topic()`、`ui.topicById(id)`、`ui.topics()`、`ui.topicPath(id)`、`ui.topicRef(id)`、`ui.topicStatus(topicId)`、`ui.member(id)`、`ui.members()`、`ui.owner()`、`ui.route()`、`ui.go(address, after?)`、`ui.open(page, args)`、`ui.onTopicChange(fn)`、`ui.registerTopicQuery(param, handler)`、`ui.registerTopicIndicator(kind, spec)`。

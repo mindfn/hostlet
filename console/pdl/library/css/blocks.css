@@ -16,7 +16,7 @@
 /* 片段色调；行首图标默认淡色，带色调时用色调 */
 .lr-lead > :where(.vw-ic) { color: var(--fg-faint); }
 /* 视图块用到的小修饰（替代行内样式） */
-.vw-ic { display: inline-flex; }
+.vw-ic { display: inline-flex; flex: none; align-items: center; }
 .vw-12 { font-size: var(--fs-s); } .vw-13 { font-size: var(--fs-m); } .vw-w400 { font-weight: 400; }
 .vw-pad8 { padding: var(--sp-s); } .vw-left { text-align: left; } .vw-15 { font-size: var(--fs-xl); } .vw-pad14 { padding: var(--sp-m); } .group.vw-pad-cats { padding: var(--sp-xs) var(--sp-s); }
 

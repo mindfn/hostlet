@@ -574,16 +574,16 @@ test('channel, instances and files declare the console routes and member access'
     'POST /api/jobs/{jobId}/check': ['instances.job_check', null],
     'GET /api/fs/dirs': ['files.dirs', null],
     'GET /api/topics/{id}/preview-source': ['files.preview_source', null],
-    'GET /api/topics/{id}/roots': ['files.roots', null],
+    'GET /api/topics/{id}/roots': ['files.roots', true],
     'GET /api/topics/{id}/locate': ['files.locate', null],
-    'GET /api/topics/{id}/files': ['files.list', null],
+    'GET /api/topics/{id}/files': ['files.list', true],
     'POST /api/topics/{id}/files/mkdir': ['files.mkdir', null],
     'POST /api/topics/{id}/files/rename': ['files.rename', null],
     'DELETE /api/topics/{id}/files': ['files.remove', null],
     'PUT /api/topics/{id}/files/retention': ['files.retain', true],
-    'GET /api/topics/{id}/file': ['files.read', null],
-    'GET /api/topics/{id}/files/edit': ['files.edit', null],
-    'PUT /api/topics/{id}/files/edit': ['files.save', null],
+    'GET /api/topics/{id}/file': ['files.read', true],
+    'GET /api/topics/{id}/files/edit': ['files.edit', true],
+    'PUT /api/topics/{id}/files/edit': ['files.save', true],
     'POST /api/topics/{id}/reveal': ['files.reveal', null],
     'POST /api/topics/{id}/open': ['files.open', null],
   } as const;
@@ -636,7 +636,7 @@ test('channel, instances and files declare the console routes and member access'
   assert.deepEqual(await read('channel.turns', { ...turnQuery, withoutSession: true }), [{ ...turns[0], sessionId: null }]);
   assert.deepEqual((await read('channel.inbox')).map((item: { messageId: string }) => item.messageId), [local.id, completed!.replyId]);
   assert.deepEqual((await read('channel.notices')).map((item: { id: string }) => item.id), [notice.id]);
-  for (const name of ['files.dirs', 'files.roots', 'files.reveal', 'files.open', 'files.preview_source', 'channel.send', 'instances.stop']) {
+  for (const name of ['files.dirs', 'files.locate', 'files.reveal', 'files.open', 'files.preview_source', 'channel.send', 'instances.stop']) {
     const refused = await invoke(name);
     assert.equal(refused.isError, true);
     assert.match(refused.text, /不给成员/);
@@ -680,6 +680,7 @@ test('works, signals and schedule declare the console routes and member access',
     'DELETE /api/schedule/topics/{topicId}/pending': ['schedule.clear_pending', true],
     'POST /api/schedule/tasks/{id}/run': ['schedule.run', 'approve'],
     'POST /api/schedule/remind': ['schedule.remind', null],
+    'POST /api/schedule/wake': ['schedule.wake_later', true],
     'GET /api/schedule/events': ['schedule.events', true],
     'POST /api/schedule/events': ['schedule.event_create', true],
     'PATCH /api/schedule/events/{id}': ['schedule.event_update', true],
@@ -924,7 +925,9 @@ test('annotation cards keep one thread across files, the work viewer and member 
   }
   const suffix = '/' + card.id;
   const ref = { annotationId: card.id };
-  assert.deepEqual(JSON.parse(await tool.say('annotations.read', ref)), card);
+  /* An agent reads the same, with everybody by name. */
+  const told = (one: any) => JSON.parse(JSON.stringify(one), (key, value) => key === 'by' ? t.members.toldName(value) : value);
+  assert.deepEqual(JSON.parse(await tool.say('annotations.read', ref)), told(card));
   assert.equal((await tool.invoke('annotations.read', { ...ref, id: topic.id })).isError, true);
   const sameTime = await Promise.all([
     tool.say('annotations.append', { ...ref, body: 'Member follow-up' }),
@@ -939,7 +942,7 @@ test('annotation cards keep one thread across files, the work viewer and member 
   assert.deepEqual(updated.locator, locator);
   assert.deepEqual(updated.entries.slice(1).map((one: { body: string }) => one.body).sort(), ['Member follow-up', 'Owner follow-up']);
   assert.deepEqual(updated.entries.map((one: { role: string }) => one.role).sort(), ['agent', 'person', 'person']);
-  assert.deepEqual(JSON.parse(await tool.say('annotations.list', { resource: file })), [updated]);
+  assert.deepEqual(JSON.parse(await tool.say('annotations.list', { resource: file })), [told(updated)]);
   assert.deepEqual(await http(suffix, 'PATCH', { outcome: 'accepted' }), updated);
   const patch = (id: string, outcome: string) => fetch(t.host.url + path + '/' + id, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ outcome }),
@@ -1069,9 +1072,10 @@ test('people and members can revise any annotation entry and remove the last ent
   const ref = { annotationId: original.id }, item = { ...ref, entryId: original.entries[0].id };
   const changed = JSON.parse(await tool.say('annotations.edit_entry', { ...item, body: 'Member correction' }));
   const owner = t.members.people()[0]!;
-  assert.deepEqual(changed.entries[0].history, [{ body: 'Initial wording', by: owner.id, role: 'person', at: original.entries[0].at }]);
-  assert.equal(changed.entries[0].editedBy, member.id);
-  assert.deepEqual(await run('edit_entry', { ...item, body: 'Member correction' }), changed);
+  assert.deepEqual(changed.entries[0].history, [{ body: 'Initial wording', by: t.members.toldName(owner.id), role: 'person', at: original.entries[0].at }]);
+  assert.equal(changed.entries[0].editedBy, 'Reviewer');
+  const same = await run('edit_entry', { ...item, body: 'Member correction' }) as any;
+  assert.deepEqual([same.entries[0].history, same.entries[0].editedBy, same.entries[0].editedAt], [[{ body: 'Initial wording', by: owner.id, role: 'person', at: original.entries[0].at }], member.id, changed.entries[0].editedAt]);
   const edited = await run('edit_entry', { ...item, body: 'Owner correction' }) as any;
   assert.deepEqual(edited.entries[0].history.at(-1),
     { body: 'Member correction', by: member.id, role: 'agent', at: changed.entries[0].editedAt });
@@ -1087,7 +1091,7 @@ test('people and members can revise any annotation entry and remove the last ent
   t.topics.unarchive(topic.id);
   await tool.say('annotations.remove_entry', item);
   const remaining = await run('read', ref) as any;
-  assert.deepEqual(remaining.entries, [appended.entries[1]]);
+  assert.deepEqual(remaining.entries, [{ ...appended.entries[1], by: member.id }]);
   await run('remove_entry', reply);
   assert.equal((await fetch(url)).status, 404);
   assert.deepEqual(JSON.parse(readFileSync(join(topic.dir, 'annotations.json'), 'utf8')), []);
@@ -1647,9 +1651,9 @@ test('members see their enabled tasks here, can read the calendar, and can cance
   assert.equal(wrongTopic.isError, true);
   assert.match(wrongTopic.text, /不带 topic/);
 
-  const day = JSON.parse(await say('schedule.day', { date: dateText, topic: here.id, q: 'weekly' }));
+  const day = JSON.parse(await say('schedule.day', { date: dateText, q: 'weekly' }));
   assert.deepEqual(day.due, []);
-  assert.deepEqual(JSON.parse(await say('schedule.days', { from: dateText, to: dateText, topic: here.id, q: 'weekly' })), [{ date: dateText, tasks: 0 }]);
+  assert.deepEqual(JSON.parse(await say('schedule.days', { from: dateText, to: dateText, q: 'weekly' })), [{ date: dateText, tasks: 0 }]);
   const remindRefused = await invoke('schedule.remind', { id: here.id, content: 'direct' });
   assert.equal(remindRefused.isError, true);
   assert.match(remindRefused.text, /不给成员/);

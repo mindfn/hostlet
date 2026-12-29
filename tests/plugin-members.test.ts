@@ -234,8 +234,7 @@ test('identity overrides and in-flight return credentials survive disable, re-en
   assert.deepEqual(source.to, [west]);
   await delivered(host, 1);
   const defaults = host.members.get(west)!;
-  assert.match(defaults.avatarPath!, /^\/member-icons\//);
-  assert.equal((await fetch(host.host.url + defaults.avatarPath)).headers.get('content-type'), 'image/svg+xml');
+  assert.equal(defaults.avatarPath, undefined, 'the picture of the plugin is not one of the person speaking through it');
   const saved = await api(host, '/api/members', {
     id: west, name: 'West desk', handle: 'west-desk', avatarPng: null, color: { primary: '#ec936a' },
   });
@@ -561,6 +560,63 @@ test('a plugin member registered for some topics is never the default of all', a
   assert.equal(byDefault(), ann.id);
   const notice = host.host.runtime.get('notices').list().find((one) => one.key === 'a2a:default-member');
   assert.match(notice?.text ?? '', /「Bo」现在只在部分主题里。已切换为「Ann」/);
+});
+
+test('a plugin member answers in a floor, or cites a message on the main line', async (suite) => {
+  let bo!: PluginMember;
+  const host = await testHost(undefined, [{ name: 'guests', start(ctx) { bo = ctx.get('members').register(ctx, { namespace: 'bo', name: 'Bo', handle: 'bo' }); } }]);
+  suite.after(() => host.close());
+  const topic = host.topics.create({ title: 'Shown' });
+  const asked = host.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'asked', targets: [] }).message;
+  const answer = bo.send({ topicId: topic.id, content: 'answer', targets: [], replyTo: asked.id }).message;
+  assert.deepEqual([answer.thread, answer.replyTo], [asked.id, asked.id]);
+  const cited = bo.send({ topicId: topic.id, content: 'cited', targets: [], replyTo: asked.id, quote: true }).message;
+  assert.deepEqual([cited.thread, cited.replyTo], [null, null]);
+  assert.ok(cited.parts.some((part) => part.type === 'reference' && part.address.endsWith(`/${asked.id}`)));
+});
+
+test('a plugin follows somebody\'s new name, @ name and look, and what the owner set for them stays', async (suite) => {
+  let ctx!: Ctx;
+  const host = await testHost(undefined, [{ name: 'guests', start(started: Ctx) { ctx = started; } }]);
+  suite.after(() => host.close());
+  const guest = ctx.get('members').register(ctx, { namespace: 'bo', name: 'Bo', handle: 'bo', persona: true, color: { primary: '#112233' }, avatarPath: '/avatars/echo.svg', topics: ['top_a'], receive: () => {} });
+  const changed: string[] = [];
+  ctx.on('members.changed', ({ id }) => { changed.push(id); });
+  const seen = () => { const { name, handle, color, avatarPath, topics, persona } = host.members.get(guest.id)!; return { name, handle, color, avatarPath, topics, persona }; };
+  const before = seen();
+
+  guest.update({ name: ' Bob ', handle: '@Bob' });
+  assert.deepEqual(seen(), { ...before, name: 'Bob', handle: 'bob' });
+  guest.update({ color: null, avatarPath: null, topics: null });
+  assert.deepEqual(seen(), { name: 'Bob', handle: 'bob', color: undefined, avatarPath: undefined, topics: undefined, persona: true });
+  guest.update({ avatarPath: '/avatars/kimi.svg' });
+  assert.equal(changed.length, 3);
+  guest.update({ name: 'Bob', avatarPath: '/avatars/kimi.svg' });
+  guest.update({});
+  assert.equal(changed.length, 3, 'nothing new is no change');
+
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  for (const wrong of [{ handle: 'ann' }, { handle: ' @ ' }, { name: ' ' }, { avatarPath: 'https://elsewhere/x.png' }, { color: { primary: 'red' } }]) {
+    assert.throws(() => guest.update({ topics: [], ...wrong }), JSON.stringify(wrong));
+  }
+  assert.equal(seen().topics, undefined, 'what is refused changes nothing at all');
+
+  // Under an @ name the owner gave it, the one the plugin asks for neither counts nor clashes.
+  host.members.save({ id: guest.id, handle: 'neighbour', name: 'Neighbour' });
+  guest.update({ handle: 'ann', name: 'Robert' });
+  assert.deepEqual([seen().handle, seen().name, host.members.get(ann.id)!.handle], ['neighbour', 'Neighbour', 'ann']);
+});
+
+test('a change of the owner\'s name or picture alone is told', async (suite) => {
+  let ctx!: Ctx;
+  const host = await testHost(undefined, [{ name: 'watch', start(started: Ctx) { ctx = started; } }]);
+  suite.after(() => host.close());
+  const changed: string[] = [];
+  ctx.on('members.changed', ({ id }) => { changed.push(id); });
+  host.members.setOwner({ name: 'Zed' });
+  host.members.setOwner({ avatarPng: readFileSync(new URL('../console/icon-192.png', import.meta.url)).toString('base64') });
+  host.members.setOwner({ name: 'Zed' });
+  assert.deepEqual(changed, ['owner', 'owner']);
 });
 
 test('the picture uploaded for somebody can be read by whoever they are, and its address serves no other', async (suite) => {

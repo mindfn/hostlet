@@ -35,10 +35,9 @@ Object.assign(WHO_DATA, {
   },
   handleWho: function (handle) { const q = handle.replace(/^@/, '').toLowerCase(), m = hlIdentities().find(function (x) { return x.handle?.toLowerCase() === q; }); return m ? { kind: 'member', id: m.id } : null; }
 });
-ENGINE_PARTS.addressParam = function (route, args) {
+ENGINE_PARTS.addressOf = function (route) {
   const t = HL.topic;
-  if (route !== 'chat' || !t) return args.p;
-  return t.id + (t.addressMid ? '/' + t.addressMid : '');
+  return route === 'chat' && t ? webAddress(t.id, t.addressMid) : undefined;
 };
 ENGINE_PARTS.navState = function () { return {}; };
 ENGINE_PARTS.navRestore = function () {};

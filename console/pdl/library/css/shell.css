@@ -35,7 +35,6 @@
 #hl-topic-tools::before { content: none; }
 #hl-topic-tools > .search { min-width: 0; max-width: none; margin-inline-end: var(--sp-xs); }
 #hl-nav-scroll .lr-line:has(> .vw-ic) > .lr-title { min-width: 0; }
-#hl-nav-scroll .lr-line > .vw-ic { flex: none; }
 
 /* ── Topic PDL shell: decoupled main stage, pure stream, and bottom composer dock ── */
 .main-col > .layer > .vw-view[data-view="page.topic"] { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; position: relative; timeline-scope: --chat-stream; }

@@ -20,12 +20,13 @@ function hlPeople(tid) {
   return here.length ? here : clients.filter(hlWorksHere(tid)).filter(function (m) { return m.enabled; });
 }
 /* Who is offered in a topic, by the rule the host delivers by (`admittedTo`). A plugin member registered for some topics
-   is in those alone. A topic can say who else works in it; one that names nobody offers everyone. */
+   is in those alone. A topic can say who works in it; one that names nobody offers everyone, except a topic living on
+   another host, where nobody of this host works unless named. */
 function hlWorksHere(tid) {
-  const only = hlTopic(tid)?.members;
+  const topic = hlTopic(tid), only = topic?.members;
   return function (m) {
     if (m.topics) return !!tid && m.topics.includes(tid);
-    return !only?.length || only.includes(m.id);
+    return only?.length ? only.includes(m.id) : !webAway(topic?.id ?? '');
   };
 }
 function hlRecipients(tid) {
@@ -59,7 +60,7 @@ function hlMentionItems(q) {
   });
   // A plugin member can opt out of the owner's @ suggestions; a typed line-leading @ still reaches it.
   const items = available.filter(function (m) { return m.suggest !== false && (m.handle.toLowerCase().startsWith(q) || m.name.toLowerCase().includes(q)); });
-  if (hlMentionSyntax && topic && 'all'.startsWith(q)) {
+  if (hlMentionSyntax && topic && !webAway(topic.id) && 'all'.startsWith(q)) {
     const group = hlMentionAllMembers(topic, available);
     if (group.length >= 2) items.push({ id: '@all', handle: 'all', name: tc('hl.chat.mentionAllName'), group: group });
   }
@@ -85,6 +86,8 @@ VM.hlPop = function () {
 };
 A.hlChatSearchToggle = function () {
   if (S.chatSearchOpen) return popClose('hl.search');
+  const cant = HL.topic && hlCant(HL.topic.id, 'messages.search');
+  if (cant) return toast(cant);
   S.chatSearchOpen = true;
   if (HL.topic && HL.topic.participants === undefined) hlParticipantsRead(HL.topic);
   render(true);
@@ -98,7 +101,7 @@ A.hlChatSearchClose = function () {
 };
 A.hlChatFindGo = function (d) {
   if (!hlChatFindModel()?.hits.some(function (hit) { return hit.id === d.mid && hit.topicId === d.tid; })) return;
-  return hlOpen('#chat-' + d.tid + '/' + d.mid);
+  return hlOpen(webAddress(d.tid, d.mid));
 };
 A.hlChatFindMore = function () {
   const job = HL_CHAT_FIND;
@@ -243,7 +246,7 @@ function hlDraftSlot(topic) {
 }
 async function hlDraftRevision(topic, slot) {
   if (slot.revision === undefined) {
-    const draft = await hlFetch('GET', '/api/topics/' + topic.id + '/draft');
+    const draft = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/draft');
     // The normal read also returns the revision of an empty draft.
     // An editor without a revision can start from an empty slot.
     if (!draft.text && !(draft.refs && draft.refs.length)) slot.revision = draft.revision;
@@ -291,7 +294,7 @@ function hlDraftSchedule(topic, text, opts) {
     if (topic.attach?.length) {
       hlStageDraftAttachments(topic.id, hlAttachmentsInText(topic.attach, stored), revision + 1);
     }
-    const saved = await hlFetch('PUT', '/api/topics/' + topic.id + '/draft', {
+    const saved = await hlFetch('PUT', '/api/topics/' + encodeURIComponent(topic.id) + '/draft', {
       revision: revision, text: stored, replyTo: replyTo, quote: quote, refs: refs,
     });
     if (saved.conflict) return;
@@ -393,7 +396,7 @@ function hlDraftClearNow(topicId) {
     const slot = wasSending ? (t && hlDraftSlot(t)) : initialSlot;
     const edit = wasSending ? slot?.edit : initialEdit;
     if (wasSending) hlCancelDraftSave(topicId);
-    await hlFetch('DELETE', '/api/topics/' + topicId + '/draft');
+    await hlFetch('DELETE', '/api/topics/' + encodeURIComponent(topicId) + '/draft');
     if (slot) delete slot.revision;
     if (!slot || slot.edit === edit) {
       hlDraftUpsertLocal(topicId, '', Infinity, null, null, []);
@@ -423,7 +426,7 @@ function hlRunners(live, name) {
     return { who: turn.memberId, mid: turn.messageId, state: state, tip: who + ' ' + state, atLabel: '@ ' + who, stopLabel: tc('hl.composer.stopWho', who) };
   });
 }
-A.hlStopOne = function (d) { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/' + t.id + '/stop', { memberId: d.id }).catch(hlFail); };
+A.hlStopOne = function (d) { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/stop', { memberId: d.id }).catch(hlFail); };
 function hlComposerTyped(e) {
   const ta = e.target, draft = hlComposerDraft();
   if (hlComposerSending(draft)) {

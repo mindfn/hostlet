@@ -276,6 +276,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
             systemPrompt: undefined as never,
             get mcpServers() { return mcpServers; },
             addMcpServers(items: readonly McpServer[]) { mcpServers.push(...items); },
+            dirs: [], addDirs() {},
             extraFingerprints: { prompt: [], tools: [], model: [], options: [] },
             addFingerprint() {},
           });
@@ -343,7 +344,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       await host.runtime.runPipeline('session.init', {
         topicId: id, topic: topicObj, member: ann, lang: 'zh', systemPrompt,
         mcpServers: [], addMcpServers() {},
-        extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
+        dirs: [], addDirs() {}, extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
       });
       const prompt = systemPrompt.join('\n\n');
       assert.ok(prompt.includes(`| host ${project} (package) home ${paths.home} logs ${paths.hostLog}`));
@@ -524,7 +525,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
     await host.runtime.runPipeline('session.mcp', {
       topicId, topic, member, lang: 'zh', systemPrompt: sdkBuilt.createPartsList(),
       get mcpServers() { return mcpServers; }, addMcpServers(items: readonly McpServer[]) { mcpServers.push(...items); },
-      extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
+      dirs: [], addDirs() {}, extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
     });
     return mcpServers;
   };
@@ -534,7 +535,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
     await host.runtime.runPipeline('session.init', {
       topicId, topic, member, lang: 'zh', systemPrompt,
       mcpServers: [], addMcpServers() {},
-      extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
+      dirs: [], addDirs() {}, extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
     });
     return systemPrompt.join('\n');
   };

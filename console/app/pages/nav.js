@@ -28,13 +28,13 @@ if (typeof onTreeFold === 'function') onTreeFold('hl-tree', function (_, id, ope
   hlDrawSoon();
 });
 function hlTopicFolds() { return foldTreeEnsure('hl-tree'); }
-/* A tree row is keyed by its path from the top (ids joined by "/"; an archived topic sits directly under the archive node).
+/* A tree row is keyed by its path from the top (ids joined by "/", each written so that it has none itself; an archived topic sits directly under the archive node).
    Open state is kept per path: collapsing a row forgets every path beneath it, and a moved branch has new paths that
    were never opened. No topic metadata is needed to apply either rule. */
-function hlTreeKey(parentKey, id) { return parentKey ? parentKey + '/' + id : id; }
-function hlTreeId(key) { return key.slice(key.lastIndexOf('/') + 1); }
+function hlTreeKey(parentKey, id) { return (parentKey ? parentKey + '/' : '') + encodeURIComponent(id); }
+function hlTreeId(key) { return decodeURIComponent(key.slice(key.lastIndexOf('/') + 1)); }
 function hlTopicKey(id) {
-  const ids = hlTopicPath(id).map(function (t) { return t.id; });
+  const ids = hlTopicPath(id).map(function (t) { return encodeURIComponent(t.id); });
   // The archive lists archived topics flat, each with its own ancestry shown beside it; what is under one follows it.
   const at = hlTopicPath(id).findLastIndex(function (t) { return t.archivedAt != null; });
   return at < 0 ? ids.join('/') : [HL_ARCHIVE_NODE].concat(ids.slice(at)).join('/');
@@ -212,14 +212,14 @@ function hlNavTopicRow(t, isTree, key) {
   const path = hlNavPath(t.id), own = HL_NAV.state.own(path);
   const on = typeof HL_NAV_CUR_ID === 'string' ? HL_NAV_CUR_ID === t.id : S.route === 'chat' && HL.topic?.id === t.id;
   const runners = (own.running || []).map(hlMember).filter(Boolean).map(function (m) { return { id: m.id, tip: tc('hl.chat.runnerTip', m.name) }; });
-  const pluginDots = typeof hlTopicIndicatorDots === 'function' ? hlTopicIndicatorDots(own) : [];
+  const marks = hlTopicIndicators(own);
   const unreadCount = own.unread || 0;
   const archived = t.archivedAt != null;
   /* Flat results show the whole path. A branch row already has its ancestors on screen. */
   const above = !isTree || archived ? path.slice(0, -1).map(function (id) { return HL_TOPIC_LABEL.title(id); }).filter(Boolean).join(' › ') : '';
   key ??= t.id;
   const item = { id: t.id, path: key, name: t.title, title: t.title, editKey: (isTree ? 'topic:' : 'topic-hit:') + t.id, sub: above || (archived ? tc('hl.nav.root') : ''), dir: hlNavChild(t.id),
-    selectAct: 'hlTopic', runners: runners, pluginDots: pluginDots, archived: archived, canArchive: t.archivedAt === null, on: on,
+    selectAct: 'hlTopic', runners: runners, pluginDots: marks.dots, pluginIcons: marks.icons, archived: archived, renameOff: archived || !!hlCant(t.id, 'topics.update'), canArchive: t.archivedAt === null, on: on,
     pinned: !archived && !!t.pinned, pinLabel: t.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'), reminder: own.cards ? tc('hl.nav.hasCards') : '',
     unreadCount: unreadCount, mentionHandle: own.mentions ? '@' + HL.owner.handle : '',
     unreadTip: unreadCount ? tc('hl.nav.unreadTip', unreadCount) : '', draft: !on && !!own.drafts, time: t.lastActiveAt };

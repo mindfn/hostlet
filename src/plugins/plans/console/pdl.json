@@ -2,6 +2,7 @@
  "topicViews": [
   {
    "id": "plans",
+   "requireOp": "plans.list",
    "view": "ws.plans",
    "title": "t:wsPlans.s01",
    "icon": "bookmark",
@@ -39,7 +40,8 @@
      "act": "plugin:plans/hlPlanEdit",
      "args": {
       "id": "@id"
-     }
+     },
+     "when": "@canEdit"
     },
     {
      "icon": "@goIcon",
@@ -70,6 +72,7 @@
      "args": {
       "id": "@id"
      },
+     "when": "@canEdit",
      "why": {
       "of": "@dropped",
       "map": {
@@ -79,6 +82,7 @@
     }
    ],
    "expand": [
+    { "type": "markdown", "text": "@description", "when": "@description" },
     {
      "type": "text",
      "variant": "para",

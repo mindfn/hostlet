@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import type { Ctx } from '../runtime/runtime.ts';
 import { EMPTY_PARTS, Phase } from '../sdk/hooks.ts';
+import { elsewhere } from './address.ts';
 import { turnAttachments } from './attachments.ts';
 import { HttpError } from './entry.ts';
 import type { StopScope } from './instances.ts';
@@ -230,6 +231,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const selectTopicTurnReplies = db.prepare('SELECT id, reply_id FROM a2a_turns WHERE topic_id = ?');
   const selectTurnInputs = db.prepare(`SELECT id, json_extract(trace, '$.read') AS read, json_extract(trace, '$.delivered') AS delivered
     FROM a2a_turns WHERE id IN (SELECT value FROM json_each(?))`);
+  const selectTurnPlaces = db.prepare('SELECT id, topic_id, member_id FROM a2a_turns WHERE id IN (SELECT value FROM json_each(?))');
   const selectTurnTiming = db.prepare('SELECT session_id, started_at, ended_at FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id = ?');
   const replyModels = db.prepare(`
     SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
@@ -445,6 +447,12 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         ? addStepSummary(savedMeta?.prior?.steps, stepSummary(settledAttempt))
         : open.steps;
       if (settledAttempt && open.turnId) saveTurnParts(open.topicId, open.turnId, settledAttempt);
+      // The conversation of a remote topic is not here to close the reply in. Its turn is marked below, with the rest.
+      if (elsewhere(open.topicId)) {
+        messages.discardReply(open.id);
+        if (row?.status === 'running') logFailed({ ...readTurn(row, settledAttempt), error: interruptedReason });
+        continue;
+      }
       messages.closeReply(open.id, {
         content: textOf(finalParts), parts: finalParts, steps: finalSteps, status: 'failed', reason: interruptedReason, read: [],
       }, () => {
@@ -566,6 +574,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const last = live[textMessage];
     const completed = outcome === 'completed';
     const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
+    const remote = !!elsewhere(topicId);
     const allClaimed = completed && fullyClaimed;
     const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
       allClaimed) : undefined;
@@ -573,7 +582,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const parts = settleParts(settled, completed);
     // A client that claimed every addressed message speaks with the text of its answer, not with what it wrote in
     // the messages that ran tools. Keep that in the trace; the reply carries only the text of answer messages.
-    const narration = allClaimed ? processText(live) : new Set<Part>();
+    // What is asked in a remote topic is not claimed here. One that has spoken there by itself and then closes has answered.
+    const answered = !!controlled && !!live[independent].away;
+    const narration = answered ? new Set(parts.filter((part) => part.type === 'text')) : allClaimed ? processText(live) : new Set<Part>();
     const spoken = narration.size ? parts.filter((part) => !(part.type === 'text' && narration.has(part))) : parts;
     const text = textOf(spoken);
     const previous = live[priorReply];
@@ -623,6 +634,18 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           read: [...new Set([...target.read, ...live.read])],
         });
       });
+    } else if (remote) {
+      // The turn and its trace stay here. The reply goes to where the conversation is, which decides whom it reaches.
+      saveTurnParts(topicId, turnId, finalTurnParts);
+      message = store.tx(() => {
+        const draft = messages.stored(live.messageId)!;
+        messages.discardReply(live.messageId);
+        closeTurn(live.messageId, traceOf(live, finalTurnParts, completed));
+        return {
+          ...draft, content: text, parts: dialogueParts(spoken), steps: stepSummary(spoken), status: outcome,
+          ...(completed ? {} : { terminal: { status: outcome, reason: error ?? null } }),
+        } as Message;
+      });
     } else {
       // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
       // except the writers of failed replies: two members that fail do not go on telling each other.
@@ -656,7 +679,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       message: withReplyModels(messagesOut(messages, [message]))[0]!,
       ...(target ? { discardedReplyId: live.messageId } : {}),
     };
-    pushTurn(live, 'turn.ended', event);
+    // A page has no place for a reply that is not in the conversation it shows until it comes back from there.
+    pushTurn(live, 'turn.ended', remote ? { turn } : event);
     let nextInput: string | undefined;
     let closed = false;
     const available = () => !stopped && hooks.canFollowUp(topicId, memberId);
@@ -1039,6 +1063,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       for (const row of selectTurnInputs.iterate(JSON.stringify(ids)) as Iterable<Row>) found.set(row.id as string, [...list(row.read), ...list(row.delivered)]);
       return found;
     },
+    /** Those of the given turns that were worked for a topic living on another host, each with its member. */
+    remoteTurns(ids: readonly string[]) {
+      const rows = ids.length ? selectTurnPlaces.iterate(JSON.stringify(ids)) as Iterable<{ id: string; topic_id: string; member_id: string }> : [];
+      return new Map([...rows].filter((row) => !!elsewhere(row.topic_id)).map((row) => [row.id, row.member_id]));
+    },
     failedAttempt(topicId: string, memberId: string, messageId: string): TurnSummary | undefined {
       const last = lastAttempts(topicId, memberId, [messageId]).get(messageId);
       if (!last || last.postponed || !['failed', 'canceled', 'interrupted'].includes(last.row.status as string)) return;
@@ -1197,6 +1226,10 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       live[independent].posted.push({ kind, messageId: message.id, replyTo: message.replyTo });
       db.prepare("UPDATE a2a_turns SET trace = json_set(trace, '$.replies', json(?)) WHERE id = ?")
         .run(JSON.stringify(live[independent].posted), live.turnId);
+    },
+    /** This turn, if it still runs, has spoken by itself where the conversation is. */
+    recordAway: (live: RunningTurn) => {
+      if (running.get(key(live.topicId, live.memberId)) === live) live[independent].away = true;
     },
     /** An exact independent reply of this turn settled `id`. */
     recordIndependentClaim: (live: RunningTurn, id: string) => {

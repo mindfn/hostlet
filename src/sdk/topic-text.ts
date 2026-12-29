@@ -1,3 +1,4 @@
+import { elsewhere } from '../core/address.ts';
 import type { ContextBlock, DescribedTopicRef, TopicAbout } from '../core/topics.ts';
 
 const label = (ref: DescribedTopicRef) => `「${ref.title}」（${ref.topicId}）${ref.archivedAt !== null ? '（已归档）' : ''}`;
@@ -33,6 +34,13 @@ export function routingText(topic: TopicAbout['topic']): string {
 /** What a topic is, in words for a member: its description, summary, and any plugin-provided context blocks. */
 export function topicText(about: TopicAbout, extras: string[] = []): string {
   const { topic } = about;
+  // What this host has under that id is only its place in the tree: no folder, no files, nothing above it that it takes from.
+  if (elsewhere(topic.id)) return [
+    `主题：「${topic.title}」（编号 ${topic.id}）`,
+    '这个主题在另一台机器上，本机没有它的目录和文件。用 topic_read 和 message_get（带 topicId）读它的对话。',
+    ...(topic.archivedAt !== null ? ['状态：已归档（只读）'] : []),
+    `摘要：${about.summary.trim() || '（对方没有给出）'}`,
+  ].join('\n');
   const linked = topicRefsText(about.topicRefs);
   const lines = [
     `主题：「${about.path.map((p) => p.title).join(' › ')}」（编号 ${topic.id}）${topic.tags.length ? `，标签 ${topic.tags.join('、')}` : ''}`,

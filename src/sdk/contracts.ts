@@ -47,6 +47,8 @@ export interface PluginManifest {
   implements?: string[];
   /** MCP server names this plugin's tools use. They stay reserved while it is switched off. */
   mcpServers?: string[];
+  /** `topic`: what the plugin keeps is a topic's. It is asked for on the host that topic is kept on, and can be shared with it. */
+  scope?: 'topic' | 'host';
   /** Offer a switch per topic. Built-in packages default to false, external packages to true. Object form also sets its default and short discovery labels. */
   topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   /** Image path inside the package. Used for member identities without their own image. */
@@ -134,6 +136,12 @@ export interface TopicView {
   collapseNavOnMain?: true;
   localPage?: true;
   activeTopic?: true;
+  /**
+   * The operation the view is no use without. Where it cannot be done (`topics.ops`), the view cannot be opened. Name
+   * only one that gives what is in the topic itself: a topic on another host lists no other views. One that shows
+   * something of this computer in a topic (tasks, jobs, skills) goes without, whatever it reads.
+   */
+  requireOp?: string;
 }
 
 export interface ResourceKindSpec {
@@ -542,6 +550,8 @@ declare module '../runtime/runtime.ts' {
   }
   interface Events {
     'plans.changed': { topicIds: string[] };
+    /** The annotations kept in a topic, or whether what they are on is still there. */
+    'annotations.changed': { topicId: string };
   }
 }
 
@@ -1225,6 +1235,8 @@ export interface MemoryHit {
   topicId: string | null;
   path: string;
   who: string;
+  /** The member who wrote it, when that is known. */
+  authorId?: string;
   title: string;
   text: string;
   createdAt: number;

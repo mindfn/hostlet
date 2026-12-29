@@ -271,7 +271,7 @@ VM.hlMembers = function () {
         const topic = hlTopicRef(i.topicId), title = topic ? topic.title : tc('hl.members.deletedTopic');
         return { key: i.topicId + ':' + i.memberId, topicId: i.topicId, memberId: i.memberId, title: title,
           busy: i.busy, lastUsedAt: i.lastUsedAt, state: i.busy ? tc('hl.members.busy') : hlFormatIdle(i.lastUsedAt),
-          go: topic ? 'chat-' + i.topicId : '', goLabel: tc('hl.members.openTopic', title),
+          go: topic ? webAddress(i.topicId) : '', goLabel: tc('hl.members.openTopic', title),
           stopLabel: tc('hl.members.stopInstance', m.name, title) };
       });
       const active = instances.filter(function (i) { return i.busy; }).length;

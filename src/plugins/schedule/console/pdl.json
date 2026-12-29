@@ -7,6 +7,7 @@
    "icon": "clock",
    "group": "code",
    "about": "t:wsSchedule.s02",
+   "requireOp": "schedule.tasks",
    "places": [
     "main",
     "panel"
@@ -160,7 +161,7 @@
           "args": {
            "id": "@id"
           },
-          "when": "@isTask",
+          "when": "@canTask",
           "why": {
            "of": "@running",
            "map": {
@@ -175,7 +176,7 @@
           "args": {
            "event": "@event"
           },
-          "when": "@isEvent"
+          "when": "@canEvent"
          },
          {
           "label": "t:wsSchedule.s13",
@@ -184,7 +185,7 @@
           "args": {
            "task": "@task"
           },
-          "when": "@isTask"
+          "when": "@canTask"
          },
          {
           "label": "t:wsSchedule.s14",
@@ -193,7 +194,7 @@
           "args": {
            "id": "@id"
           },
-          "when": "@isEvent"
+          "when": "@canEvent"
          },
          {
           "label": "t:wsSchedule.s14",
@@ -202,12 +203,12 @@
           "args": {
            "id": "@id"
           },
-          "when": "@isTask"
+          "when": "@canTask"
          }
         ],
         "cols": [
          {
-          "when": "@isTask",
+          "when": "@canTask",
           "control": {
            "type": "switch",
            "value": "@on",
@@ -298,7 +299,8 @@
           "act": "plugin:schedule/hlSchedRunRemove",
           "args": {
            "id": "@id"
-          }
+          },
+          "when": "@canRemove"
          }
         ],
         "expand": [

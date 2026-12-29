@@ -81,7 +81,7 @@ function hlSyncResourceKinds() {
         || before?.singleSegment !== after?.singleSegment || before?.lineSuffix !== after?.lineSuffix) {
       changed = true;
       if (typeof referenceLabelsRefresh === 'function') {
-        referenceLabelsRefresh(function (addr) { return addr.startsWith('res:' + name + '/'); }, true);
+        referenceLabelsRefresh(function (addr) { return mdResourceKind(addr) === name; }, true);
       }
     }
   });
@@ -95,10 +95,11 @@ function hlParseResourceLink(href) {
   return mdParseResourceUri(href, HL_RESOURCE_KINDS);
 }
 function hlResourceKindFor(resource) {
-  const match = /^res:([a-z][a-z0-9_-]*)\//.exec(String(resource || ''));
-  return match ? HL_RESOURCE_KINDS.get(match[1]) || null : null;
+  return HL_RESOURCE_KINDS.get(mdResourceKind(resource)) || null;
 }
 MD_REF.link = function (href) {
+  const page = webPageLink(href);
+  if (page) return { href: page, ...MD_REF.anchor(page) };
   const parsed = hlParseResourceLink(href);
   if (!parsed) return null;
   const topicId = parsed.plugin ? parsed.topicId : HL.topic?.id || parsed.topicId;
@@ -118,8 +119,8 @@ function hlTopicIdAtPath(path) {
   if (!dir) return;
   const root = dir.slice(0, dir.lastIndexOf('/') + 1);
   if (!path.startsWith(root)) return;
-  const id = path.slice(root.length).split('/')[0];
-  return /^top_[\w-]+$/.test(id) ? id : undefined;
+  const name = path.slice(root.length).split('/')[0];
+  return /^top_[\w-]+$/.test(name) ? name : HL.topics.values().find(function (topic) { return topic.dir === root + name; })?.id;
 }
 /* The one resolver Markdown asks: a local absolute path inside a topic or referenced directory is a file. */
 MD_REF.resolve = function (value, target) {
@@ -131,7 +132,7 @@ MD_REF.resolve = function (value, target) {
 A.hlGo = function (d) { return hlOpen(d.a, function () { ioSend('address.opened'); }); };
 function hlReadMessage(topicId, mid) {
   if (!topicId || !mid) return Promise.resolve(false);
-  return hlFetch('POST', '/api/topics/' + topicId + '/read', { messageId: mid }).catch(hlFail);
+  return hlFetch('POST', '/api/topics/' + encodeURIComponent(topicId) + '/read', { messageId: mid }).catch(hlFail);
 }
 /* Keep owner-unread floor replies visible for the rest of this visit once marked read so reading never collapses a floor under the viewport. */
 function hlKeepReadFloorReplies(t, prevUnread, nextUnread) {
@@ -200,7 +201,7 @@ function hlViewportReadFlush() {
       sendIds.forEach(function (id) { inflight.delete(id); });
       if (!inflight.size) HL_VIEWPORT_INFLIGHT.delete(topicId);
     };
-    hlFetch('POST', '/api/topics/' + topicId + '/read', { messageId: sendIds }).then(function () {
+    hlFetch('POST', '/api/topics/' + encodeURIComponent(topicId) + '/read', { messageId: sendIds }).then(function () {
       release();
       hlViewportReadSync();
     }, function () {
@@ -292,7 +293,7 @@ function hlMentionMarks(text) {
   return marks;
 }
 /* Picked # topic references stay concise in the textarea and expand to Markdown links in drafts and sent messages. */
-const HL_TOPIC_LINK_RE = /\[([^\[\]\n\u2063]+)\]\(#chat-(top_[\w-]+)\)\u2063/g;
+const HL_TOPIC_LINK_RE = /\[([^\[\]\n\u2063]+)\]\((?:#chat-)?((?:[a-z][a-z0-9]*:[a-z0-9]+\/topic\/)?top_[\w-]+)\)\u2063/g;
 const hlNewTopicRefs = new Map();
 function hlDraftTopicRefs(draft) {
   if (!draft) return hlNewTopicRefs;
@@ -308,7 +309,7 @@ function hlTopicDisplayTitle(title, id) {
   return clean || id;
 }
 function hlTopicLinkText(title, id) {
-  return '[' + hlTopicSafeTitle(title, id) + '](#chat-' + id + ')';
+  return '[' + hlTopicSafeTitle(title, id) + '](' + (webAway(id) ? '' : '#') + webAddress(id) + ')';
 }
 function hlTopicRefLabel(refs, topic, currentText) {
   const id = topic.id;
@@ -417,7 +418,7 @@ function hlMdKept(part, from) {
 const HL_PIC = /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i;
 const HL_COMPOSE_INPUT = 'hl-input';
 function hlFileName(path) { return path.split('/').pop(); }
-function hlFileUrl(path, topicId = HL.topic.id) { return '/api/topics/' + topicId + '/attachments/' + encodeURIComponent(hlFileName(path)); }
+function hlFileUrl(path, topicId = HL.topic.id) { return '/api/topics/' + encodeURIComponent(topicId) + '/attachments/' + encodeURIComponent(hlFileName(path)); }
 function hlFileMark(name) { return '[' + name + ']'; }
 function hlFileMarks(files) {
   if (!files.length) return null;
@@ -449,9 +450,11 @@ function hlAttachmentRow(draft, input) {
 }
 function hlRelay(ref) {
   if (!ref) return null;
-  const link = { dir: ref.dir, title: ref.title, act: 'hlGo', args: { a: ref.address } };
+  /* The other end may be out of reach from here (a topic that stays on its own host): it is named, and leads nowhere. */
+  const link = { dir: ref.dir, title: ref.title, act: ref.address ? 'hlGo' : '', args: { a: ref.address } };
+  if (!ref.address) return { ...link, icon: ref.dir === 'in' ? 'relayIn' : 'relayOut', sub: '', summary: '', tip: ref.title };
   if (ref.dir === 'in') {
-    const inFloor = ref.address.startsWith('chat-' + HL.topic.id + '/');
+    const inFloor = ref.address.startsWith(webAddress(HL.topic.id) + '/');
     return { ...link, icon: 'relayIn', tip: tc(inFloor ? 'hl.chat.cardFromFloor' : 'hl.msg.relayInTip', ref.title) };
   }
   const who = ref.recipients?.join(tc('hl.common.sepList'));
@@ -598,7 +601,7 @@ function hlItem(x, working, archived, adjacent, savedById) {
     note: queued ? tc('hl.msg.retryQueued', note) : note,
     noteTone: queued ? 'info' : 'warn',
     waitingOnMid: waitingOnMid,
-    canRetry: !!terminal && !archived && !!member?.enabled && !x.retried && !queued && !!m.turnId,
+    canRetry: !!terminal && !archived && !hlCant(HL.topic?.id, 'a2a.retry') && !!member?.enabled && !x.retried && !queued && !!m.turnId,
     turnId: turnId,
     expandedRetry: !!x.retried,
     permissions: permissions,
@@ -622,7 +625,8 @@ function hlDeliveryOf(t, m, working) {
     if (stuck?.error) return { who: who, state: 'failed', live: '', detail: stuck.error, retry: { act: 'hlRetryDelivery', args: { id: m.topicId || t.id, mid: m.id } } };
     if (stuck) return { who: who, state: stuck.state, live: '', ...(stuck.replyId ? { open: { act: 'msgJump', args: { mid: stuck.replyId } } } : {}) };
     const receipt = m.readBy?.[id];
-    if (!receipt) return { who: who, state: 'read' };
+    /* Who has read what is only known where the conversation is kept. */
+    if (!receipt) return { who: who, state: webAway(m.topicId) ? 'delivered' : 'read' };
     return { who: who, state: receipt.state, live: '', open: { act: 'msgJump', args: { mid: receipt.replyId } } };
   });
   const needsOwner = unread.some(function (u) { return u.memberId === HL.owner.id; })

@@ -151,6 +151,28 @@ test('a subscribed connection gets only the events it lists, sent to all or to i
   }
 });
 
+test('what can be done on a topic is told to a page that does not look at it, and nothing else of the topic is', async () => {
+  const t = await testHost();
+  const push = t.host.runtime.get('push'), topic = t.topics.create({ title: 'Not open' });
+  const page = await connect(t.host.url);
+  try {
+    await subscribe(t.host.url, { client: page.id, topics: [], events: ['topic.ops', 'message.appended', 'turn.stream', 'marker'] });
+    await (await fetch(`${t.host.url}/api/topics/${topic.id}/ops`)).json();
+    t.topics.archive(topic.id);
+    push.send('message.appended', { message: { id: 'msg_a', content: 'all of it' } }, undefined, { topic: topic.id, light: { message: { id: 'msg_a' } } });
+    push.send('turn.stream', { text: 'word' }, undefined, { topic: topic.id });
+    await page.until(() => page.named('topic.ops').length === 1);
+    push.send('marker', {});
+    await page.until(() => page.named('marker').length === 1);
+    const [{ scope, items: [now] }] = page.named('topic.ops');
+    assert.deepEqual([scope, now.ops.includes('channel.messages'), now.ops.includes('channel.send')], [topic.id, true, false]);
+    assert.deepEqual([page.named('message.appended'), page.named('turn.stream')], [[{ message: { id: 'msg_a' } }], []]);
+  } finally {
+    await page.close();
+    await t.close();
+  }
+});
+
 test('what nobody takes is not read: a collection, a scope, and what a read would remember', async () => {
   const t = await testHost();
   const push = t.host.runtime.get('push');
@@ -234,4 +256,18 @@ test('what nobody takes is not read: a collection, a scope, and what a read woul
     await b.close();
     await t.close();
   }
+});
+
+test('a deletion reaches a page wherever it is looking', async () => {
+  const t = await testHost();
+  try {
+    const open = t.topics.create({ title: 'Open' });
+    const other = t.topics.create({ title: 'Other' });
+    const page = await connect(t.host.url);
+    await subscribe(t.host.url, { client: page.id, topics: [open.id], events: ['message.deleted'] });
+    const there = t.messages.publish({ topicId: other.id, from: owner, content: 'elsewhere' });
+    t.messages.remove(there.id, 'owner');
+    await page.until(() => page.named('message.deleted').some((d) => d.id === there.id && d.topicId === other.id));
+    await page.close();
+  } finally { await t.close(); }
 });

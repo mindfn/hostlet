@@ -18,7 +18,8 @@ export function makeTopicStatus(ctx: Ctx, pathOf: (id: string, includeDeleted?: 
   const epoch = newId('nav');
   let seq = 0;
   let batch: Operation[] | undefined;
-  const sources = new Map<string, Read>();
+  /** Several sources may tell one kind of state, each for the topics it knows: what they say of one topic is put together. */
+  const sources = new Map<string, Set<Read>>();
   const version = () => ({ epoch, seq });
   ctx.on('push.connected', ({ id }) => push.send('topic.status_ready', version(), id));
 
@@ -33,11 +34,25 @@ export function makeTopicStatus(ctx: Ctx, pathOf: (id: string, includeDeleted?: 
   }
   const groupOf = (topic: Topic): Group => topic.archivedAt === null ? 'tree' : 'archive';
   const keys = (path: Topic[]) => path.map(({ id }) => id);
-  function read(ids?: ReadonlySet<string>) {
-    const data = new Map<string, StatusSet>();
-    for (const [kind, load] of sources) {
+  function values(kind: string, ids?: ReadonlySet<string>) {
+    const loads = sources.get(kind) ?? [];
+    const merged = new Map<string, TopicMetric>();
+    for (const load of loads) {
       for (const [id, value] of load(ids)) {
         if (!nonempty(value) || (ids && !ids.has(id))) continue;
+        const known = merged.get(id);
+        if (known === undefined) merged.set(id, value);
+        else if (Array.isArray(known) && Array.isArray(value)) merged.set(id, [...new Set([...known, ...value])].sort());
+        else if (typeof known === 'number' && typeof value === 'number') merged.set(id, known + value);
+        else throw new Error(`topic status ${kind}: sources disagree on its type`);
+      }
+    }
+    return merged;
+  }
+  function read(ids?: ReadonlySet<string>) {
+    const data = new Map<string, StatusSet>();
+    for (const kind of sources.keys()) {
+      for (const [id, value] of values(kind, ids)) {
         let row = data.get(id);
         if (!row) {
           const path = pathOf(id);
@@ -58,22 +73,27 @@ export function makeTopicStatus(ctx: Ctx, pathOf: (id: string, includeDeleted?: 
     }
     publish(operations);
   }
+  const refresh = (kind: string, id: string) => {
+    if (sources.has(kind)) set(kind, id, values(kind, new Set([id])).get(id) ?? 0);
+  };
   return {
     version,
+    /** What every source of this kind says together, for topics with something to say. */
+    values,
     snapshot: () => ({ ...version(), operations: [...read().values()] }),
     source(kind: string, load: Read) {
-      sources.set(kind, load);
-      if (ctx.runtime.ready) for (const [id, value] of load()) set(kind, id, value);
+      const loads = sources.get(kind) ?? new Set();
+      sources.set(kind, loads.add(load));
+      const told = () => [...load()].filter(([, value]) => nonempty(value)).map(([id]) => id);
+      if (ctx.runtime.ready) for (const id of told()) refresh(kind, id);
       return () => {
-        if (!sources.delete(kind) || !ctx.runtime.ready) return;
-        for (const [id, value] of load()) if (nonempty(value)) set(kind, id, 0);
+        if (!loads.delete(load) || !ctx.runtime.ready) return;
+        for (const id of told()) refresh(kind, id);
+        if (!loads.size) sources.delete(kind);
       };
     },
     set,
-    refresh(kind: string, id: string) {
-      const load = sources.get(kind);
-      if (load) set(kind, id, load(new Set([id])).get(id) ?? 0);
-    },
+    refresh,
     /** A change of display group and any resulting state writes share the prefix move's version. */
     topology<T>(ids: string[], moving: string | undefined, write: () => T) {
       const affected = new Set(ids);

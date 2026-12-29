@@ -628,10 +628,10 @@ test('the schedule uses shared search and a mode select, with tasks above the se
   assert.equal(taskRow.inline, undefined);
   assert.equal(taskRow.swap, undefined);
   assert.ok(taskRow.aside[0].some((p: { text?: string }) => p.text === '@state'));
-  assert.deepEqual(taskRow.cols.map((c: { w?: string; when?: string }) => [c.w, c.when]), [['ctl', '@isTask']]);
+  assert.deepEqual(taskRow.cols.map((c: { w?: string; when?: string }) => [c.w, c.when]), [['ctl', '@canTask']]);
   assert.deepEqual(
     taskRow.acts.map((a: { icon: string; when?: string }) => [a.icon, a.when]),
-    [['jump', '@go'], ['play', '@isTask'], ['edit', '@isEvent'], ['edit', '@isTask'], ['delete', '@isEvent'], ['delete', '@isTask']],
+    [['jump', '@go'], ['play', '@canTask'], ['edit', '@canEvent'], ['edit', '@canTask'], ['delete', '@canEvent'], ['delete', '@canTask']],
   );
   // Day history uses the same aside and keeps only the twisty inline.
   const dayRow = day.blocks[1].row;
@@ -733,7 +733,7 @@ test('the selected day shows finished runs while the task list shows the next ex
     shown: () => true,
     store: { get: (_key: string, value: string) => value, set() {} },
     search: { value: () => ({}), clear() {}, pick() {} },
-    formatHm: () => '09:00',
+    formatHm: () => '09:00', topicCatalog: () => [], away: () => '', cant: () => '',
     topicRef: () => null,
     route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
     resource: scopedResources(), signal: new AbortController().signal,
@@ -761,9 +761,63 @@ test('the selected day shows finished runs while the task list shows the next ex
     ['completed', 'outcompleted'], ['failed', 'outfailed'],
   ]);
   assert.deepEqual(
-    Array.from(view.tasks, (row: { id: string; isEvent: boolean; isTask: boolean; state: string }) => [row.id, row.isEvent, row.isTask, row.state]),
+    Array.from(view.tasks, (row: { id: string; canEvent: boolean; canTask: boolean; state: string }) => [row.id, row.canEvent, row.canTask, row.state]),
     [['evt_1', true, false, 'evtNoRemind'], ['task_1', false, true, 'waitingNext']],
   );
+});
+
+test('beside the schedule of this host stands that of each topic on another one that shows it, to be changed as far as it is open there', async () => {
+  const FAR = 'share:f1/topic/top_far', source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
+  const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', { document: { addEventListener() {} }, URLSearchParams });
+  const now = Date.now(), date = ymd(new Date(now)), row = { op: 'schedule.remind', enabled: true, when: { kind: 'once' } }, asked: string[] = [], failed: unknown[] = [];
+  let open = ['schedule.tasks', 'schedule.update', 'schedule.create'], answers = true, scope: string | undefined, title = 'as it was';
+  const written: string[] = [];
+  const schedule = install({
+    ...scheduleKeyedUi({ onSet: (_name, key) => written.push(key) }),
+    t: (key: string) => key, key: (action: string) => action, fail: (error: unknown) => { failed.push(error); }, render() {}, topicPath: () => [], topicAddress: (id: string) => id,
+    store: { get: (_key: string, value: string) => value, set() {} }, search: { value: () => ({ conds: scope ? [{ type: 'scope', id: scope }] : [] }) }, formatHm: () => '09:00', shown: (id: string) => id === 'schedule',
+    topicRef: (id: string) => ({ title: id }), route: () => ({ route: 'chat', topicId: FAR, navSeq: 0 }), resource: scopedResources(), signal: new AbortController().signal,
+    topicCatalog: () => [{ id: 'top_here' }, { id: FAR }], away: (id: string) => id === FAR ? FAR : '', cant: (id: string, op: string) => id === FAR && !open.includes(op) ? 'no' : '',
+    async request(method: string, path: string) {
+      asked.push(`${method} ${path}`);
+      const far = path.includes('topic=');
+      if (far && !answers) throw new Error('gone');
+      if (path.startsWith('/api/schedule/tasks?')) return far ? [{ ...row, id: 'theirs', topicId: FAR, next: now + 1000 }, { ...row, id: 'mine', title, topicId: FAR, next: now + 3000 }] : [{ ...row, id: 'here', next: now + 2000 }];
+      if (path.startsWith('/api/schedule/day?')) return { date, events: far ? [{ id: 'evt', title: 'E', topicId: FAR }] : [], ran: [{ ...row, id: far ? 'ran_there' : 'ran_here', at: now, due: now, ...(far ? { topicId: FAR } : {}) }], due: [], more: 0 };
+      return [{ date, tasks: far ? 2 : 1, ...(far ? { events: 1, span: 'single' } : {}) }];
+    },
+  });
+  const look = async () => { schedule.update(); await new Promise<void>((resolve) => setImmediate(resolve)); return schedule.models.hlSchedule(); };
+  const rows = (list: { id: string }[], can: string) => Array.from(list, (one) => [one.id, (one as Record<string, unknown>)[can]]);
+  let view = await look();
+  assert.deepEqual(rows(view.tasks, 'canTask'), [['evt', false], ['theirs', true], ['here', true], ['mine', true]]);
+  assert.equal(view.tasks[0].canEvent, false, 'events are not to be changed there');
+  assert.deepEqual(rows(view.items, 'canRemove'), [['ran_here', true], ['ran_there', false]]);
+  assert.deepEqual([view.calendar.marks.length, view.calendar.highlights[0].count], [3, 1]);
+
+  written.length = 0;
+  title = 'another';
+  schedule.actions.hlSchedDay({ v: now });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual([written, schedule.models.hlSchedule().tasks[3].title], [['task:mine'], 'another'], 'of all that is shown, only what changed over there is drawn again');
+
+  scope = 'topic';
+  view = await look();
+  assert.deepEqual(rows(view.tasks, 'canTask'), [['evt', false], ['theirs', true], ['mine', true]], 'narrowed to the topic, it is asked for alone');
+  scope = undefined;
+  open = [];
+  asked.length = 0;
+  view = await look();
+  assert.deepEqual([rows(view.tasks, 'canTask'), asked.filter((one) => one.includes('topic='))], [[['here', true]], []]);
+  open = ['schedule.tasks'];
+  view = await look();
+  assert.deepEqual(rows(view.tasks, 'canTask'), [['evt', false], ['theirs', false], ['here', true], ['mine', false]], 'only to be looked at');
+  [open, answers] = [['schedule.tasks', 'schedule.update'], false];
+  view = await look();
+  assert.ok(rows(view.tasks, 'canTask').some(([id]) => id === 'here'));
+  assert.deepEqual(failed, [], 'one that does not answer takes nothing from what is here');
+  schedule.actions.hlSchedRun({ id: `${FAR}/schedule/task_1` });
+  assert.equal(asked.at(-1), `POST /api/schedule/tasks/${encodeURIComponent(`${FAR}/schedule/task_1`)}/run`);
 });
 
 test('finished schedule runs can be deleted, follow updated plugin task refs, and expire via schedule.runKeepDays', async () => {
@@ -1826,6 +1880,34 @@ test('conditional notify stays silent when unmatched and delivers topic message 
   assert.equal(t.messages.page(topic.id).length, 3, 'failed op must not emit notify message');
 });
 
+test('what a member of another host scheduled is done in its name, while it takes part in the topic', async (suite) => {
+  const asked: { by?: string; topicId?: string }[] = [];
+  let far!: import('../src/core/members.ts').PluginMember;
+  const t = await testHost(undefined, [{
+    name: 'link',
+    start(ctx) {
+      far = ctx.get('members').register(ctx, { namespace: 'far', name: 'Far', handle: 'far', persona: true, receive: () => {} });
+      ctx.effect(ctx.get('entry').op({
+        name: 'link.act', about: 'What it may do.', input: object({ what: { type: 'string' } }), http: ['POST', '/api/link/act'], agent: true,
+        run: (_args, { member, topicId }) => { asked.push({ by: member?.id, topicId }); return {}; },
+      }));
+    },
+  }]);
+  suite.after(() => t.close());
+  const home = t.topics.create({ title: 'Home' }), entry = t.host.runtime.get('entry'), as = { member: t.members.get(far.id)!, topicId: home.id };
+  const args = { when: nextHour(), op: 'link.act', args: { what: 'it' }, topicId: home.id };
+  assert.equal(entry.prepare('schedule.create', args, as).needsApproval, true);
+  const { binding } = entry.prepare('schedule.create', args, as);
+  const task = await entry.invoke('schedule.create', args, { ...as, approved: 'owner', grant: binding! }) as Task;
+  assert.equal(task.by, far.id);
+  assert.equal((await api(t, 'POST', `${taskURL}/${task.id}/run`)).status, 200);
+  assert.deepEqual(asked, [{ by: far.id, topicId: home.id }], 'not in the name of the owner');
+  far.update({ topics: [] });
+  const gone = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.deepEqual([gone.status, asked.length], [400, 1]);
+  assert.match(gone.body.error, /不在这个主题的成员里/);
+});
+
 test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, approval summaries, and bind snapshots', async (suite) => {
   const checkFixture: Plugin = {
     name: 'check_fixture',
@@ -1931,7 +2013,7 @@ test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, app
     /不能修改他人或机主任务的执行操作、参数、条件通知或归属主题/,
   );
 
-  // Rebinding @bob to another member while schedule.create card is pending invalidates the bind snapshot.
+  // Somebody else going by @bob while the card is pending changes nothing: whom it was for was settled when it was asked.
   await ask(ann, 'schedule.create', {
     when: { kind: 'every', minutes: 15 },
     op: 'check_fixture.poll',
@@ -1943,8 +2025,8 @@ test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, app
   const impostor = t.members.save({ name: 'Impostor', handle: 'bob', adapter: 'echo' });
   t.topics.update(topic.id, { members: [ann.id, bob.id, impostor.id] });
   const staleOutcome = await approveCard(staleCard.id);
-  assert.equal(staleOutcome.ok, false);
-  assert.match(staleOutcome.text!, /批准的对象已经变了/);
+  assert.equal(staleOutcome.ok, true);
+  assert.ok((await api(t, 'GET', taskURL)).body.some((task: Task) => task.by === ann.id && task.notify?.targets?.join() === bob.id));
 
   // OpenAPI document serializes cleanly and exposes notify on create and update.
   const spec = await api(t, 'GET', '/api/openapi.json');
@@ -1998,6 +2080,7 @@ function taskForm() {
     store: { get: (_key: string, value: string) => value, set() {} },
     resource: scopedResources(), signal: new AbortController().signal,
     hasTopicCatalog: () => true, topicCatalog: () => topics, topicPath: (id: string) => [{ title: id }], topic: () => topics[0],
+    hostsWork: () => true, away: () => '', cant: () => '',
     owner: () => ({ id: 'owner' }), members: () => members,
     topicWorksHere: (topic: string, member: { id: string }) => topic !== 'top_2' || member.id === 'mem_bob',
     line: (text: string) => text, val: (id: string) => String(field(id)?.value ?? '').trim(),
@@ -2156,8 +2239,8 @@ test('schedule console view displays conditional notify summaries and silent/mat
     render() {},
     store: { get: (_key: string, value: string) => value, set() {} },
     search: { value: () => ({}), clear() {}, pick() {} },
-    formatHm: () => '09:00',
-    topicRef: () => ({ title: '研发巡检' }),
+    formatHm: () => '09:00', topicCatalog: () => [], away: () => '', cant: () => '',
+    topicRef: () => ({ title: '研发巡检' }), topicAddress: (id: string) => `chat-${id}`,
     route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
     resource: scopedResources(), signal: new AbortController().signal,
     async request(_method: string, path: string) {
@@ -3143,7 +3226,7 @@ test('schedule console view stabilizes calendar.today per day, lazily reads keye
     shown: (id: string) => id === 'schedule',
     store: { get: (_key: string, value: string) => value, set() {} },
     search: { value: () => ({ q: '', conds: scopeFilter === 'all' ? [] : [{ type: 'scope', id: scopeFilter }] }), clear() {}, pick() {} },
-    formatHm: () => { formatHmCalls++; return '17:50'; },
+    formatHm: () => { formatHmCalls++; return '17:50'; }, topicCatalog: () => [], away: () => '', cant: () => '', topicAddress: (id: string) => `chat-${id}`,
     topicRef: () => ({ title: '测试主题' }),
     topicTitle: () => '测试主题',
     route: () => ({ route: 'chat', tab: 'schedule', topicId, param: null, navSeq, panelWide: false }),

@@ -980,7 +980,7 @@ function navIsPage(r) {
   return false;
 }
 /* 地址栏保存页面容器的底层路由及参数（底层是 keep 的页面、上面盖着一页时是那一页）；临时叠加内容不覆盖可恢复的地址。盖在上面、自己声明了路由的帧（从地址打开的那一层）例外，地址是它 */
-function navHash() { const fc = navCovers().find(function (c) { const l = navStack(c)[0]; return l && String(l.f).indexOf('node:') === 0 && navRouteOf(l); }), st = navStack(fc || ctPages()), base = st[navKeptLayer(st[0].f) && st[1] ? 1 : 0], r = navRouteOf(base), p = ENGINE_PARTS.addressParam(r, base.a); const item = ENGINE_PARTS.pluginRoute?.(r)?.item || PDL_PAGES[r]?.routeItem; try { history.replaceState(null, '', '#' + (p != null ? r + (item ? '/' + encodeURIComponent(p) : '-' + p) : r)); } catch (e) { /* 某些环境不允许改地址 */ } }
+function navHash() { const fc = navCovers().find(function (c) { const l = navStack(c)[0]; return l && String(l.f).indexOf('node:') === 0 && navRouteOf(l); }), st = navStack(fc || ctPages()), base = st[navKeptLayer(st[0].f) && st[1] ? 1 : 0], r = navRouteOf(base), p = base.a.p; const item = ENGINE_PARTS.pluginRoute?.(r)?.item || PDL_PAGES[r]?.routeItem; try { history.replaceState(null, '', '#' + (ENGINE_PARTS.addressOf(r) ?? (p != null ? r + (item ? '/' + encodeURIComponent(p) : '-' + p) : r))); } catch (e) { /* 某些环境不允许改地址 */ } }
 /* 去一个路由（页面或详情，见 navIsPage）：
    - 触发处在投影的某一层里、去的是详情 → 打开（proj.js 的 navOpen：默认层级，盖住了触发处就压栈、有返回）；分栏的列表里选一项 → 分栏声明的 data-into（并排时换掉详情，不压栈；收起时压栈）；
    - 程序里去一个详情（没有触发元素）→ 换掉焦点那一层；
@@ -1160,7 +1160,8 @@ function restoreDragPos() {
   Object.keys(S.dragPos).forEach(function (k) { if (!seen[k]) delete S.dragPos[k]; });
 }
 onRender(restoreDragPos);
-function dialog(d) { S.dialog = dialogOf(d); S.dialog.from = ACT_TRIGGER; render(true); }   /* 焦点、Esc、×、和打开它的菜单的关系（pick 交给菜单的主人）由弹窗框架给（frame.js） */
+/* One opened out of another has fields of its own: what counts as changed, and where the cursor goes, starts again. */
+function dialog(d) { S.dialog = dialogOf(d); S.dialog.from = ACT_TRIGGER; delete POP_SNAP.dialog; render(true); }   /* 焦点、Esc、×、和打开它的菜单的关系（pick 交给菜单的主人）由弹窗框架给（frame.js） */
 function val(id, raw) { const el = document.getElementById(id); return el ? (raw ? el.value : el.value.trim()) : ''; }   /* raw：原样（不去两头空白） */
 function fileOf(id) { const el = document.getElementById(id); return el && el.files && el.files[0] || null; }   /* 文件字段选中的文件 */
 function liveVar(name, value) { const app = document.querySelector('.app'); if (app) app.style.setProperty(name, value); }   /* 拖动中先把一个外壳变量直接写上（松手后的重画按状态再写一遍） */

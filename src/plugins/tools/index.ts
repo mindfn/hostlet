@@ -3,11 +3,11 @@ import { request } from 'node:http';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, Phase, referenceMark, SOCKET_HOST, LISTEN_KEY_HEADER,
+  elsewhere, address, ArgsError, check, FROM_ELSEWHERE, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, Phase, referenceMark, SOCKET_HOST, LISTEN_KEY_HEADER,
   findMentions, messageGist, requireTopic, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type {
-  Home, McpServer, Member, Message, MountedServer, Op, Plugin, Schema, Tool, ToolResultNote, Tools, ToolSource,
+  Home, McpServer, Member, Message, MountedServer, Op, Plugin, RemoteSaid, Schema, Tool, ToolCaller, ToolResultNote, Tools, ToolSource,
 } from 'hostlet/sdk';
 import { createMcpTokenAuthority, type IssuedMcpToken } from './token.ts';
 
@@ -405,42 +405,53 @@ export function toolsPlugin(home: Home): Plugin {
       note('host', '宿主启动');
 
       const nameOf = (from: { kind: string; id: string }) =>
-        from.kind === 'member' ? (members.get(from.id)?.name ?? members.resolveExternal(from.id)?.name ?? from.id) : from.kind === 'system' ? '系统' : from.id;
+        from.kind === 'member' ? (members.toldName(from.id) ?? from.id) : from.kind === 'system' ? '系统' : from.id;
       const terminalNote = (m: Message) => {
         if (!m.terminal) return '';
         const reason = m.terminal.reason?.slice(0, 300);
         if (m.terminal.status === 'failed') return `（这一轮失败了，没有做完${reason ? `：${reason}` : ''}）`;
         return `（这一轮已取消${reason ? `：${reason}` : ''}）`;
       };
+      /** The words of a message and its files: where they are, or, on another host, only what they are called. */
+      const body = (m: Message) => {
+        if (!elsewhere(m.topicId)) return withFiles(m, topics.get(m.topicId)?.dir ?? '');
+        const files = m.attachments.map((path) => basename(path)).filter((name) => !m.content.includes(`[${name}]`));
+        return files.length ? `${m.content}\n（附件：${files.join('、')}）`.trim() : m.content;
+      };
       const line = (m: Message) => {
         const scope = Array.isArray(m.visibility) ? `，仅 ${m.visibility.map((id) => nameOf({ kind: 'member', id })).join('、')} 可见`
           : m.visibility === 'local' ? '，仅本机可见' : '';
-        return `#${m.seq}（${m.id}${m.thread ? `，在 ${m.thread} 那一楼里` : ''}${m.replyTo ? `，回复 ${m.replyTo}` : ''}${scope}）[${new Date(m.createdAt).toLocaleString()}] ${nameOf(m.from)}${referenceMark(m)}: ${withExcerpts(m, withFiles(m, topics.get(m.topicId)?.dir ?? '') + terminalNote(m))}`;
+        return `#${m.seq}（${m.id}${m.thread ? `，在 ${m.thread} 那一楼里` : ''}${m.replyTo ? `，回复 ${m.replyTo}` : ''}${scope}）[${new Date(m.createdAt).toLocaleString()}] ${nameOf(m.from)}${referenceMark(m)}: ${withExcerpts(m, body(m) + terminalNote(m))}`;
       };
+      /** Read a topic living on another host, as the operation is done there for this member. */
+      const readRemote = async (id: string, args: { limit: number; after?: number; before?: number; thread?: string }, { member, topicId }: ToolCaller) =>
+        await entry.invoke('channel.messages', { id, ...args }, { member, topicId }) as Message[];
       const core = (tool: Tool) => ctx.effect(tools.register('hostlet', { ...tool, plugin: 'tools' }));
 
       core({
         name: 'topic_read', eager: true,
         description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里标出编号、所在楼和回复对象。受限消息标出仅哪些成员可见。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 从指定消息向前读本楼，包含该条，默认 20 条，用 before 或 after 续翻；topicId 只读别的主题（只读，不改变待读）。读取只用来查阅，不会认领发给你的待办；本轮确实办完其中某条时，用 post_message(replyTo) 精确回复它。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
         input: object({
-          limit: { type: 'number' }, after: { type: 'number', description: '从这个序号之后往后读' }, before: { type: 'number', description: '只要这个序号之前的' },
+          limit: { type: 'integer' }, after: { type: 'integer', description: '从这个序号之后往后读' }, before: { type: 'integer', description: '只要这个序号之前的' },
           thread: { type: 'string', description: '从这条消息往前读同一楼（任意消息编号 msg_…，含本条）' },
           topicId: { type: 'string', description: '读这个主题而不是当前主题（只读，不改变待读）' },
         }),
-        run({ limit = 20, after, before, thread, topicId }: { limit?: number; after?: number; before?: number; thread?: string; topicId?: string }, { topicId: here, member }) {
+        async run({ limit = 20, after, before, thread, topicId }: { limit?: number; after?: number; before?: number; thread?: string; topicId?: string }, caller) {
+          const { topicId: here, member } = caller;
           const target = topicId ?? here;
-          requireTopic(topics, target);
+          const remote = elsewhere(requireTopic(topics, target).id);
           const history = messages.forMember(member.id);
-          if (thread !== undefined) {
+          if (thread !== undefined && !remote) {
             const head = history.get(thread);
             if (!head || head.topicId !== target) throw new HttpError(400, `这个主题里没有 ${thread} 这一楼`);
           }
-          const page = history.page(target, {
+          const range = {
             limit: Math.min(limit, 100),
             ...(thread !== undefined ? { thread } : {}),
             ...(after !== undefined ? { after } : before !== undefined ? { before } : {}),
-          });
-          if (target === here) {
+          };
+          const page: ReturnType<typeof history.page> = remote ? await readRemote(target, range, caller) : history.page(target, range);
+          if (target === here && !remote) {
             a2a.markSeen(here, member.id, page.map(({ id }) => id));
           }
           const first = page[0], last = page.at(-1);
@@ -449,25 +460,42 @@ export function toolsPlugin(home: Home): Plugin {
             first.floorEarlier ? '更早还有 ' + first.floorEarlier + ' 条，用 before=' + first.seq + ' 继续。' : '',
             '往后翻用 after=' + last.seq + '。保留 thread=' + thread + '。',
           ].filter(Boolean).join('') : '';
-          return [page.map(line).join('\n\n'), hint].filter(Boolean).join('\n\n');
+          return [remote && FROM_ELSEWHERE, page.map(line).join('\n\n'), hint].filter(Boolean).join('\n\n');
         },
       });
       core({
         name: 'message_get',
         description: '按编号读消息的全文，一次可以读几条（任何主题的都行）。读取只用来查阅，不会认领发给你的待办；本轮确实办完其中某条时，用 post_message(replyTo) 精确回复它。',
-        input: object({ ids: { type: 'array', items: { type: 'string' } } }, ['ids']),
-        run({ ids }: { ids: string[] }, { topicId, member }) {
+        input: object({
+          ids: { type: 'array', items: { type: 'string' } },
+          topicId: { type: 'string', description: '消息所在的主题。只有主题在另一台宿主上时才要填' },
+        }, ['ids']),
+        async run({ ids, topicId: from }: { ids: string[]; topicId?: string }, caller) {
+          const { topicId, member } = caller;
+          const ask = async (from: string, id: string) => {
+            const message = (await readRemote(from, { thread: id, limit: 1 }, caller)).at(-1);
+            return message?.id === id ? line(message) : `${id}：没有这条消息`;
+          };
+          if (from !== undefined && elsewhere(requireTopic(topics, from).id)) {
+            return [FROM_ELSEWHERE, ...await Promise.all(ids.map((id) => ask(from, id)))].join('\n\n');
+          }
           const history = messages.forMember(member.id);
-          return ids.map((id) => {
+          // At work in a remote topic, an id that names nothing here is most likely one of that topic. One that names
+          // something this member may not see is not sent there.
+          const missing = elsewhere(topicId) && from === undefined ? messages.unseen(ids, member.id) : undefined;
+          return (await Promise.all(ids.map(async (id) => {
+            if (missing?.get(id) === 'missing') return `${FROM_ELSEWHERE}\n${await ask(topicId, id)}`;
             const message = history.get(id, { includeDeleted: true });
             if (!message || message.seq === null) return `${id}：没有这条消息`;
             if (message.deletedAt !== undefined) return `${message.id}：这条消息已删除`;
             if (message.topicId === topicId) a2a.markSeen(topicId, member.id, [message.id]);
             return line(message);
-          }).join('\n\n');
+          }))).join('\n\n');
         },
       });
-      const calls = (sent: { targets: string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? members.resolveExternal(id)?.name ?? id).join('、')}` : '');
+      const calls = (sent: { targets: readonly string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? members.resolveExternal(id)?.name ?? id).join('、')}` : '');
+      const sentAway = (said: RemoteSaid) => 'waiting' in said
+        ? '已交给对方机主确认，同意后才会送达。' : `已发到另一台机器上的主题（${said.messageId}）${calls(said)}。`;
       core({
         name: 'post_message', eager: true,
         description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。在本题需要等实际收件的客户端成员全部到终态再由你汇总或继续时，用 post_message(targets, gather: true)（普通行首 @ 与 post_to_topic 不会登记汇聚），确认原交办及其余默认范围项已答、已延后或允许静默后再输出 NO_REPLY；全部处理完后宿主会以一条完成回执统一唤醒你，逐人结果随回合输入送达。单纯知会可直接写在本轮正文。本轮默认回复范围都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，配置了深度上限且超出时返回错误。要发到别的主题，用 post_to_topic。',
@@ -477,7 +505,11 @@ export function toolsPlugin(home: Home): Plugin {
           targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或句柄，句柄可带 @。填空数组时只发知会，省略时按正文行首 @ 投递。显式指定但无人可接收时会报错。' },
           gather: { type: 'boolean', description: '等所有客户端收件人到终态。完成回执沿用原交单和所在楼的共同可见范围，只唤醒发起人。' },
         }, ['content']),
-        run({ content, replyTo, targets, gather }: { content: string; replyTo?: string; targets?: string[]; gather?: boolean }, { topicId: here, member }) {
+        async run({ content, replyTo, targets, gather }: { content: string; replyTo?: string; targets?: string[]; gather?: boolean }, { topicId: here, member }) {
+          if (elsewhere(here)) {
+            if (gather) throw new ArgsError('这个主题在另一台机器上，不支持 gather。去掉它再发，对方答复后会再叫你');
+            return `${sentAway(await a2a.sendRemote({ topicId: here, from: member.id, content, replyTo, targets }))}如无补充请直接输出 NO_REPLY。`;
+          }
           const sent = a2a.send({
             topicId: here, from: { kind: 'member', id: member.id }, content, replyTo, targets, gather,
             requireRecipient: Boolean(targets?.length),
@@ -525,14 +557,20 @@ export function toolsPlugin(home: Home): Plugin {
           summary: { type: 'string', description: '目标主题要处理的事，留在当前主题的回执中，最多保留 120 字，省略时取正文首句摘录' },
           outsideSource: { type: 'boolean', description: '要求目标在来源主题的子树以外。交接后会归档来源时填 true' },
         }, ['topicId', 'fromTopic', 'content']),
-        run({ topicId, replyTo, fromTopic, fromThread, content, targets: named, messageIds, summary, outsideSource }, caller) {
+        async run({ topicId, replyTo, fromTopic, fromThread, content, targets: named, messageIds, summary, outsideSource }, caller) {
           if (!topicId) throw new Error('要说发到哪个主题（topicId）');
           if (topicId === fromTopic) throw new Error('这就是你所在的主题：在这里发用 post_message，或直接写在回复里。');
           requireTopic(topics, fromTopic);
-          if (outsideSource && topics.path(topicId).some((topic) => topic.id === fromTopic)) {
+          if (outsideSource && topics.place(topicId).some((topic) => topic.id === fromTopic)) {
             throw new HttpError(409, '目标仍在来源主题的子树内');
           }
           const memberId = caller.member?.id ?? OWNER_ID;
+          if (elsewhere(topicId)) {
+            // Excerpts and addresses of this host's messages would tell the other one about a topic it does not know.
+            if (messageIds) throw new ArgsError('不能把消息转发到另一台机器上的主题，请把要说的写进正文');
+            const said = await a2a.sendRemote({ topicId, from: memberId, content, targets: named, replyTo, fromTopic, fromThread, summary });
+            return { said, targets: 'waiting' in said ? [] : [...said.targets], open: 'waiting' in said ? address.topic(topicId) : address.message(topicId, said.messageId) };
+          }
           let targets = named;
           if (targets) {
             const rows = members.participants(topicId);
@@ -575,7 +613,8 @@ export function toolsPlugin(home: Home): Plugin {
           return { ...sent, open: address.message(topicId, sent.message.id) };
         },
         approval: ({ topicId, summary }) => ({ title: '投递交接', target: topics.get(topicId)?.title ?? topicId, impact: summary }),
-        text: (sent: { message: Message; targets: string[] }, _args, caller) => {
+        text: (sent: { message: Message; targets: string[] } | { said: RemoteSaid }, _args, caller) => {
+          if ('said' in sent) return sentAway(sent.said);
           const title = topics.get(sent.message.topicId)?.title ?? sent.message.topicId;
           const wokeAgent = !!caller.member && sent.targets.some((id) => members.get(id)?.kind === 'agent');
           const reminder = wokeAgent ? '已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。' : '';
@@ -589,6 +628,7 @@ export function toolsPlugin(home: Home): Plugin {
           ids: { type: 'array', items: { type: 'string' }, description: '要延后到本轮结束后处理的消息编号（msg_…）' },
         }, ['ids']),
         run({ ids }: { ids: string[] }, { topicId, member }) {
+          if (elsewhere(topicId)) throw new HttpError(409, '这个主题在另一台机器上，一次只交给你一条，不能延后。做不了就在回复里说明');
           if (!ids.length) throw new Error('至少传一条要延后的消息编号（ids）');
           const { deferred, remaining, outside } = a2a.defer(topicId, member.id, ids);
           return `已将 ${deferred.join('、')} 移出本轮默认结清范围并退回普通投递（默认回复会一并结清 ${remaining} 条${outside > 0 ? `；另有 ${outside} 条在默认范围外，不回复将留待后续投递` : ''}）。继续完成当前回合，结束后按普通规则自动续投（取消时跳过本次自动检查）。`;

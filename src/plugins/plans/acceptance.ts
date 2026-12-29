@@ -296,7 +296,7 @@ export const acceptanceOutput = array(object({
   id: text, entry: text, action: text, result: text,
   by: { type: 'string', enum: acceptanceBy }, target: object({ host: text, plugin: text }, ['host']), state: { type: 'string', enum: acceptanceStates },
   evidence: array(text),
-  checked: object({ by: text, at: { type: 'number' }, host: text, commit: text, plugin: text, component: text, note: text }, ['by', 'at', 'host']),
+  checked: object({ by: { ...text, member: true }, at: { type: 'number' }, host: text, commit: text, plugin: text, component: text, note: text }, ['by', 'at', 'host']),
   effective: { type: 'string', enum: acceptanceStates, description: '按验收目标判定后的有效状态：记为通过但不在目标宿主当前版本上的项为 pending' },
 }, ['id', 'entry', 'action', 'result', 'by', 'state']));
 

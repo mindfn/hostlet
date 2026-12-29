@@ -2,7 +2,7 @@
 /* 对话：消息导航、消息流间距、正文、表格、输入框 */
 /* ── Chat ──────────────────────────────── */
 .chat-head { height: var(--row-h); flex-shrink: 0; display: flex; align-items: center; gap: var(--sp-s); --cells-pad: var(--gutter-panel); }   /* 区域标题行的内边距和侧栏、工作台的标题行同一个 token（--gutter-panel）；它是一排格子，内边距只走 --cells-pad */
-.chat-title { flex: 1; min-width: 0; overflow: clip; white-space: nowrap; text-overflow: ellipsis; }
+.chat-title { flex: 0 1 auto; min-width: 0; overflow: clip; white-space: nowrap; text-overflow: ellipsis; }
 .stream { flex: 1; min-height: 0; }
 /* 消息导航（刻度条）占对话主窗口最右的一个网格单位：它在的时候，消息流右边的边距至少是一个单位（--g-edge），内容不伸进这一格（刻度不压住胶囊）。
    对话页（消息流与输入框）在主区网格上放宽上限到 --chat-g-n（13 列 = 912px），窄屏与分屏仍按容器可用宽自适应收缩；非对话页保持主区原列数，不挤占旁注与悬浮返回 */

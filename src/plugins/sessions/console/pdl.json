@@ -129,6 +129,7 @@
              "type": "button",
              "label": "t:wsSessions.adopt",
              "act": "plugin:sessions/hlSessAdopt",
+             "guard": ["hereOp", "instances.session_adopt"],
              "args": {
               "memberId": "@memberId",
               "sessionId": "@sessionId"
@@ -168,6 +169,7 @@
            "primary": true,
            "label": "t:wsSessions.adopt",
            "act": "plugin:sessions/hlSessAdoptInput",
+           "guard": ["hereOp", "instances.session_adopt"],
            "busy": "$.adoptingInput",
            "disabled": "$.busy"
           }

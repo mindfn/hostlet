@@ -489,6 +489,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         ...(title !== undefined ? { title } : {}),
         implements: manifest?.implements ?? [],
         mcpServers: manifest?.mcpServers ?? [],
+        ...(manifest?.name === undefined ? {} : { title: manifest.name }),
+        scope: manifest?.scope ?? 'host',
         topicSwitch: manifest?.topicSwitch ?? !bundled.has(id),
         icon,
         stop: plugin.stop?.bind(plugin),

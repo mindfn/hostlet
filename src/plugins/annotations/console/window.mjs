@@ -18,7 +18,7 @@ function paint(container, ranges) {
 }
 
 export function mount(container, adapter) {
-  const { topicId, resource, signal, readOnly, root, range, go, position, link, openRun, anchors: external } = adapter;
+  const { topicId, resource, signal, readOnly, root, range, go, position, link, openRun, anchors: external, can = () => true, afar } = adapter;
   const locale = adapter.language(), t = words(locale), api = apiFor(topicId, signal);
   const style = useStyles(signal);
   container.className = 'annotation-ui annotation-window';
@@ -66,9 +66,10 @@ export function mount(container, adapter) {
   function update() {
     found.refresh();
     compact.refresh();
-    toolbar.hidden = readOnly();
-    if (createHere) createHere.hidden = readOnly() || !position();
-    if (readOnly()) create.replaceChildren();
+    const fixed = readOnly() || !can('annotations.create');
+    toolbar.hidden = fixed;
+    if (createHere) createHere.hidden = fixed || !position();
+    if (fixed) create.replaceChildren();
     const candidates = rows.filter((card) => card.available && card.locator);
     const body = root?.();
     if (external) external.set(candidates.map(({ id, locator }) => ({ id, locator })));
@@ -140,11 +141,11 @@ export function mount(container, adapter) {
     });
   }
   function begin({ locator, excerpt } = {}) {
-    if (!styled || readOnly()) return false;
+    if (!styled || readOnly() || !can('annotations.create')) return false;
     open(true);
     const text = locator && (excerpt || locator.text || adapter.location(locator));
     const sourceLine = text && element('blockquote', '', text);
-    const kind = locator && element('select', 'annotation-kind');
+    const kind = locator && can('annotations.decide') ? element('select', 'annotation-kind') : undefined;
     const composer = editor(t, locator ? t.body : t.noteBody, async (body) => {
       const card = await api.create(resource, locator, excerpt, body, kind?.value);
       markSeen(card);
@@ -163,7 +164,7 @@ export function mount(container, adapter) {
   }
 
   const options = {
-    t, api, locale, link, openRun, location: adapter.location, member: adapter.member, updated: () => reload(),
+    t, api, locale, link, openRun, can, location: adapter.location, member: adapter.member, updated: () => reload(),
     jump(card) {
       if (card.locator) return go(card.locator);
       open(false);
@@ -188,7 +189,7 @@ export function mount(container, adapter) {
   resizes.observe(shelf.panel);
   window.addEventListener('resize', placeInline, { signal });
   const reload = watchList(api, {
-    topicId, filters: () => ({ resource }), signal, listen: adapter.listen,
+    topicId, scope: afar, filters: () => ({ resource }), signal, listen: adapter.listen,
     apply(data) {
       if (!styled) return;
       rows = data;

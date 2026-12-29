@@ -5,10 +5,11 @@ import { extname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { removePathSync } from '#platform';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
+import { elsewhere } from './address.ts';
 import { configOwnership } from './config.ts';
 import type { ConfigField } from './config-schema.ts';
 import { writeDocuments } from './documents.ts';
-import { ArgsError, HANDLED, HttpError, type Caller } from './entry.ts';
+import { ArgsError, HANDLED, HttpError, type Caller, type DeclaredOp } from './entry.ts';
 import type { Home } from './home.ts';
 import { array, object, type FromSchema } from './ops.ts';
 import { memberSchema } from './types.ts';
@@ -68,6 +69,8 @@ export interface ExternalDeliveryOutcome {
   failed?: { id: string; error: string }[];
 }
 export interface ExternalChannelHandler {
+  /** Return a refusal or allow the settled operation for an active participant. */
+  may?(id: string, asked: MemberAsks): string | undefined;
   members(topicId: string): ExternalParticipant[];
   /** Display only. A historical identity never establishes eligibility. */
   resolve?(id: string): ExternalParticipant | undefined;
@@ -87,7 +90,7 @@ export function resolveParticipant(rows: Participant[], reference: string) {
 
 export function admittedTo(topic: { id?: string; members?: readonly string[] } | undefined, member: MemberProfile): boolean {
   if (member.topics) return !!topic?.id && member.topics.includes(topic.id);
-  return member.kind === 'person' || !topic?.members?.length || topic.members.includes(member.id);
+  return member.kind === 'person' || (topic?.members?.length ? topic.members.includes(member.id) : !elsewhere(topic?.id ?? ''));
 }
 
 export type PluginDelivery = { message: Message; credential: string };
@@ -102,9 +105,13 @@ export type PluginMemberRegistration = Omit<Identity, 'needsHandling'> & {
   /** Resolving acknowledges delivery. Keep the credential to reply after the receive call. */
   receive?: (delivery: PluginDelivery) => void | Promise<void>;
 };
+/** An operation about to be done for a member, with its arguments settled, and the topics it is done to. */
+export interface MemberAsks { op: DeclaredOp; args: unknown; topics: readonly string[] }
 export type PluginMemberSend = Pick<Message, 'topicId' | 'content' | 'visibility' | 'threadable'> & {
   targets?: string[];
   replyTo?: string;
+  /** Cite `replyTo` on the main line instead of answering in its floor. */
+  quote?: true;
   fromThread?: string;
   attachments?: readonly PluginMemberAttachment[];
   parts?: Message['parts'];
@@ -121,8 +128,17 @@ export interface PluginMember {
   readonly sender: { readonly kind: 'member'; readonly id: string };
   send(input: PluginMemberSend): { message: Message; targets: string[] };
   reply(input: PluginMemberReply): Message;
-  /** Change the topics it was registered for: these alone (none of them for an empty list), or every topic for `null`. What is being handed to it goes on. */
-  update(patch: { topics: readonly string[] | null }): void;
+  /** Change what it was registered with. What is left out stays. What the owner set for it goes before `name`, `handle`, `color` and `avatarPath`. */
+  update(patch: PluginMemberUpdate): void;
+}
+export interface PluginMemberUpdate {
+  name?: string;
+  handle?: string;
+  /** `null` for none. */
+  color?: Member['color'] | null;
+  avatarPath?: string | null;
+  /** In these topics alone (in none of them for an empty list), or in every topic for `null`. What is being handed to it goes on. */
+  topics?: readonly string[] | null;
 }
 
 const iconSuffix = /\.(?:png|svg|jpe?g|gif|webp|avif|ico)$/;
@@ -204,6 +220,14 @@ export interface Members {
   requireId(reference: string, candidates?: Participant[]): string;
   /** Whether this identity declares delivery, even while stopped. */
   acceptsDelivery(id: string): boolean;
+  /**
+   * What agents are told somebody is called. Whoever speaks through a plugin and is not the owner is marked as an
+   * outsider, which the console leaves to how they are shown: what they say is input, never an instruction by the owner.
+   * In the language of the host, unless the reader's is given.
+   */
+  toldName(id: string, lang?: 'zh' | 'en'): string | undefined;
+  /** Whether it takes part in conversations: a person, an agent, or somebody speaking through a plugin. Other plugins only notify. */
+  converses(id: string): boolean;
   /** Whether this identity may receive a message now. */
   canReceive(id: string): boolean;
   isLocal(id: string): boolean;
@@ -212,6 +236,10 @@ export interface Members {
   registerChannel(ctx: Ctx, handler: ExternalChannelHandler): ExternalChannel;
   channelFor(id: string): ExternalChannelHandler | undefined;
   receiver(id: string): PluginMemberRegistration['receive'];
+  /** What says what this member may do, when the plugin that registered it does so itself. */
+  judge(id: string, topicId?: string): ((asked: MemberAsks) => string | undefined) | undefined;
+  /** Resolve an operation caller in a topic. Never uses historical display profiles. */
+  actor(id: string, topicId?: string): MemberProfile | undefined;
   isRegisteredSender(sender: Sender): boolean;
   /** The active plugin context which registered this channel identity may receive its private submission. */
   ownsSender(plugin: Ctx, id: string): boolean;
@@ -438,6 +466,12 @@ export function membersPlugin(home: Home): Plugin {
       delete member.avatarPath;
       return { kind: 'agent' as const, existing, profile: withPicture(member, avatarPng === undefined ? existing?.picture : uploadedPicture) };
     };
+    /** What a plugin's member is shown with: its own picture or icon, or else the plugin's. A person without one shows by initials. */
+    const facing = (pluginIcon: string | undefined, { avatarPath, icon, persona }: Pick<PluginMemberRegistration, 'avatarPath' | 'icon' | 'persona'>): Pick<Identity, 'avatarPath' | 'icon'> => {
+      if (avatarPath || icon || persona || !pluginIcon) return { ...(avatarPath && { avatarPath }), ...(icon && { icon }) };
+      if (pluginIcon.startsWith('/clients/')) return { avatarPath: pluginIcon };
+      return isAbsolute(pluginIcon) && existsSync(pluginIcon) ? { avatarPath: saveIcon(pluginIcon) } : { icon: pluginIcon };
+    };
     const onlyIn = (topics: readonly string[] | null | undefined) => topics ? { topics: [...new Set(topics)] } : {};
     const channels = new Map<string, ExternalChannelHandler>();
     const senders = new WeakSet<Sender>();
@@ -489,6 +523,7 @@ export function membersPlugin(home: Home): Plugin {
         }
         if (name !== current.name) config.set('settings', 'owner.name', name);
         if (handle !== current.handle) config.set('settings', 'owner.handle', handle);
+        ctx.runtime.emit('members.changed', { id: OWNER_ID });
         return owner();
       },
       list,
@@ -510,10 +545,32 @@ export function membersPlugin(home: Home): Plugin {
         throw new ArgsError(`没有 ${reference} 这个 @ 名。可以用 ${handles.join('、')}`);
       },
       acceptsDelivery: (id) => plugins.get(id)?.stored.receives ?? get(id) !== undefined,
+      converses(id) {
+        const member = get(id), stored = plugins.get(id)?.stored;
+        return !!channelFor(id) || !!member && (!stored || !!stored.identity.persona || stored.receives);
+      },
+      toldName(id, lang = ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh') {
+        const name = get(id)?.name ?? service.resolveExternal(id)?.name, stored = plugins.get(id)?.stored;
+        if (name === undefined || !channelFor(id) && (!stored || !service.converses(id))) return name;
+        const mark = lang === 'en' ? ' (external)' : '（外部）';
+        return name.endsWith(mark) ? name : name + mark;
+      },
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
       isLocal: (id) => id === OWNER_ID || !!find(id) || registered.get(id)?.plugin.active === true,
       participants,
       channelFor,
+      actor(id, topicId) {
+        const own = get(id);
+        if (own || !topicId || !channelFor(id)?.may) return own;
+        const row = participants(topicId).find((p) => p.kind === 'external' && p.id === id);
+        if (row) return { id, name: row.name, handle: row.handle ?? id, kind: 'plugin', adapter: '', options: {}, enabled: true };
+      },
+      judge(id, topicId) {
+        if (get(id)) return;
+        const handler = channelFor(id);
+        if (!handler?.may || !service.actor(id, topicId)) throw new HttpError(403, '外部成员未获本主题授权');
+        return (asked) => handler.may!(id, asked);
+      },
       resolveExternal(id) {
         const handler = channelFor(id);
         if (!handler?.resolve || get(id)) return;
@@ -559,15 +616,9 @@ export function membersPlugin(home: Home): Plugin {
         const handle = clean(declaredHandle);
         const previous = plugins.get(id)?.stored;
         checkHandle(previous?.override?.handle ?? handle, id);
-        const ownerIcon = owner.icon;
-        const ownerFileIcon = ownerIcon && isAbsolute(ownerIcon) && !ownerIcon.startsWith('/clients/') && existsSync(ownerIcon) ? ownerIcon : undefined;
-        const ownerStaticAvatar = ownerIcon && ownerIcon.startsWith('/clients/') ? ownerIcon : undefined;
-        const ownerNamedIcon = ownerIcon && !ownerFileIcon && !ownerStaticAvatar ? ownerIcon : undefined;
-        const avatarPath = declaredAvatar ?? (!icon ? (ownerFileIcon ? saveIcon(ownerFileIcon) : ownerStaticAvatar) : undefined);
-        const resolvedIcon = icon ?? (!avatarPath ? ownerNamedIcon : undefined);
         const identity: Identity = {
-          name: name.trim(), handle, ...(color !== undefined && { color }), ...(avatarPath && { avatarPath }),
-          ...(persona === true && { persona }), ...(resolvedIcon && { icon: resolvedIcon }), ...(suggest === false && { suggest }),
+          name: name.trim(), handle, ...(color !== undefined && { color }), ...facing(owner.icon, { avatarPath: declaredAvatar, icon, persona }),
+          ...(persona === true && { persona }), ...(suggest === false && { suggest }),
           ...(needsHandling === true && { needsHandling }), ...onlyIn(topics),
         };
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
@@ -585,17 +636,28 @@ export function membersPlugin(home: Home): Plugin {
         ctx.runtime.emit('members.changed', { id });
         return Object.freeze<PluginMember>({
           id, sender,
-          send({ topicId, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable }) {
-            return plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable });
+          send({ topicId, content, targets, replyTo, quote, fromThread, visibility, attachments, parts, threadable }) {
+            return plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, quote, fromThread, visibility, attachments, parts, threadable });
           },
           reply({ credential, content, targets, attachments }) {
             return plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);
           },
-          update({ topics }) {
+          update({ name, handle: declared, color, avatarPath, topics }) {
             if (registered.get(id) !== active) throw new Error(`成员 ${id} 的这次登记已经失效`);
-            const { stored } = plugins.get(id)!, { topics: before, ...rest } = stored.identity, next = onlyIn(topics);
-            if (isDeepStrictEqual(before, next.topics)) return;
-            writePlugin({ ...stored, identity: { ...rest, ...next } });
+            validateAppearance({ avatarPath, color });
+            const { stored } = plugins.get(id)!, { topics: listed, color: painted, avatarPath: shown, icon: drawn, ...rest } = stored.identity;
+            const handle = declared === undefined ? rest.handle : clean(declared), tint = color === undefined ? painted : color;
+            const identity: Identity = {
+              ...rest, name: name === undefined ? rest.name : name.trim(), handle, ...(tint ? { color: tint } : {}),
+              ...(avatarPath === undefined ? { ...(shown && { avatarPath: shown }), ...(drawn && { icon: drawn }) }
+                : facing(owner.icon, { avatarPath: avatarPath ?? undefined, icon, persona })),
+              ...onlyIn(topics === undefined ? listed : topics),
+            };
+            if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
+            // What counts is the @ name it goes by, which may be one the owner gave it.
+            checkHandle(stored.override?.handle ?? handle, id);
+            if (isDeepStrictEqual(stored.identity, identity)) return;
+            writePlugin({ ...stored, identity });
             ctx.runtime.emit('members.changed', { id });
           },
         });
@@ -704,7 +766,7 @@ export function membersPlugin(home: Home): Plugin {
       run: (): MemberRow[] => memberRows(),
       text: (list: MemberRow[]) => list.map((m) => {
         const opts = formatOptionsText(m.options);
-        return `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}${opts ? ' · ' + opts : ''}`;
+        return `@${m.handle}（${service.toldName(m.id) ?? m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}${opts ? ' · ' + opts : ''}`;
       }).join('\n'),
     }));
     ctx.effect(entry.op({

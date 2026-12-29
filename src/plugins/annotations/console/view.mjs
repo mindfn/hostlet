@@ -3,7 +3,10 @@ export default function (ui) {
   asset.searchParams.set('revision', ui.revision);
   const sdk = import(asset.href);
   const searchKey = (topicId) => 'annotations:' + topicId;
-  const scopeOf = (topicId) => ui.search.value(searchKey(topicId)).conds.find((cond) => cond.type === 'scope')?.id ?? 'all';
+  /* What is written in a topic on another host is kept there: it is shown beside that topic, and with nothing of this host. */
+  const isAway = (topicId) => !!ui.away(topicId ?? '');
+  const searchOf = (topicId) => ui.search.value(searchKey(topicId), isAway(topicId) ? { defaultScope: false } : undefined);
+  const scopeOf = (topicId) => isAway(topicId) ? 'topic' : ui.search.value(searchKey(topicId)).conds.find((cond) => cond.type === 'scope')?.id ?? 'all';
   const knownValues = { artifact: new Map(), member: new Map() };
   let current, library, opening;
 
@@ -28,12 +31,17 @@ export default function (ui) {
       current = undefined;
     }
     if (!topicId || !library) return;
+    if (ui.cant(topicId, 'annotations.list')) {
+      current?.controller.abort();
+      current = undefined;
+      return;
+    }
     const scope = scopeOf(topicId);
     if (!current) {
       const controller = new AbortController(), { signal } = controller;
       const state = { topicId, controller };
       state.reload = library.watchList(library.apiFor(topicId, signal), {
-        topicId, filters: () => ({ scope: state.scope }), lineageIds: () => ui.topicPath(topicId).map((t) => t.id),
+        topicId, scope: isAway(topicId) ? topicId : undefined, filters: () => ({ scope: state.scope }), lineageIds: () => ui.topicPath(topicId).map((t) => t.id),
         signal, listen: ui.documents.listen,
         apply(cards) {
           state.cards = cards;
@@ -65,7 +73,7 @@ export default function (ui) {
     if (!document) return;
     const topicId = ui.topic()?.id;
     if (!topicId) return;
-    const search = ui.search.value(searchKey(topicId));
+    const search = searchOf(topicId);
     const selected = () => search.conds.find((cond) => cond.type === 'artifact');
     const before = selected();
     try {
@@ -88,7 +96,7 @@ export default function (ui) {
     state.detail?.();
     const controller = new AbortController(), { signal } = controller;
     const { apiFor, annotationPopup, cardsView, element, markSeen, words } = library;
-    const locale = ui.lang(), t = words(locale), api = apiFor(card.topicId, signal);
+    const locale = ui.lang(), t = words(locale), api = apiFor(card.topicId, signal), afar = isAway(card.topicId) ? card.topicId : undefined;
     const host = element('div', 'annotation-ui');
     document.body.append(host);
     function close(restoreFocus = false) {
@@ -109,7 +117,7 @@ export default function (ui) {
     scroll.append(content, error);
     const anchor = trigger?.getBoundingClientRect();
     const view = cardsView(content, {
-      t, api, locale, location: ui.documents.location, member: ui.identity, updated: reload,
+      t, api, locale, can: (op) => !ui.cant(card.topicId, op), location: ui.documents.location, member: ui.identity, updated: reload,
       jump(record) { close(); return jump(record); },
       openRun: (turn) => ui.go(ui.documents.runAddress(card.topicId, turn)),
       link: (record) => '/works/view.html?' + new URLSearchParams({
@@ -135,13 +143,14 @@ export default function (ui) {
       }
     }
     show(card);
-    /* A member or the owner renamed while the card is open: name them again. */
-    const renamed = ['members', 'owner'].map((name) => ui.resource(name).on(() => view.refresh()));
+    /* A member or the owner renamed, or something allowed or no longer, while the card is open: draw it again. */
+    const renamed = ['members', 'owner', 'topic.ops'].map((name) => ui.resource(name).on(() => view.refresh()));
     signal.addEventListener('abort', () => renamed.forEach((off) => off()), { once: true });
     frame.show(anchor);
     panel.focus({ preventScroll: true });
     ui.documents.listen('annotations', (change) => {
-      if (!change) return;
+      if (change?.op === 'stale' && change.topic === afar) void reload();
+      if (!change || afar || change.op === 'stale') return;
       if (change.op === 'remove') {
         if ((change.ids || []).includes(card.id)) close();
         return;
@@ -166,7 +175,7 @@ export default function (ui) {
         const currentTopic = ui.topic();
         if (!library || !currentTopic) return null;
         const topicId = currentTopic.id, key = searchKey(topicId), t = library.words(ui.lang());
-        const { q, conds } = ui.search.value(key);
+        const { q, conds } = searchOf(topicId);
         const selected = new Map(conds.map(({ type, id }) => [type, id]));
         const state = current?.topicId === topicId ? current : undefined;
         const matchesScope = state?.scope === scopeOf(topicId);
@@ -177,7 +186,7 @@ export default function (ui) {
           const value = knownValues[type].get(id);
           return value ? items.concat(value) : items;
         };
-        const search = { key, placeholder: t.search, types: [
+        const search = { key, placeholder: t.search, ...(isAway(topicId) ? { scope: false } : {}), types: [
           { id: 'artifact', label: t.artifact, icon: 'file', values: values('artifact') },
           { id: 'member', label: t.member, icon: 'users', values: values('member') },
         ] };
@@ -257,7 +266,7 @@ function row(ui, card, t, action, updated) {
     acts: [
       { icon: 'edit', label: t.edit, act: action('edit'), data },
       { icon: 'jump', label: t.origin, act: action('jump'), data, why: card.available ? undefined : t.unavailable },
-      !card.readOnly && { icon: 'delete', label: t.remove, act: action('remove'), data },
+      !card.readOnly && !ui.cant(card.topicId, 'annotations.remove') && { icon: 'delete', label: t.remove, act: action('remove'), data },
     ],
   };
 }

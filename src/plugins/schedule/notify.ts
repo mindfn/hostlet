@@ -67,7 +67,7 @@ export const taskNotifySchema = {
   properties: {
     when: { ...conditionSchema, description: `通知条件（选填，省略时执行成功就通知）。${conditionSchema.description}` },
     content: { type: 'string' as const, description: '发往归属主题的消息正文（选填，省略时自动生成摘要）' },
-    targets: { type: 'array' as const, items: { type: 'string' as const }, description: '收件人（成员 @ 名或编号，仅限任务归属主题内成员）' },
+    targets: { type: 'array' as const, items: { type: 'string' as const, member: true as const }, description: '收件人（成员 @ 名或编号，仅限任务归属主题内成员）' },
     fromThread: { type: 'string' as const, description: '在主线通知上挂来源楼胶囊（楼主消息编号）' },
     includeResult: { type: 'boolean' as const, description: '是否附带裁剪后的返回值摘录（默认 true）' },
   },

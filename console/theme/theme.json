@@ -949,7 +949,8 @@
      "resetChatView": "恢复默认对话视图",
      "viewTimeline": "按时间顺序查看",
      "viewFloors": "按楼聚合查看",
-     "settingsBasic": "基本"
+     "settingsBasic": "基本",
+     "settingsFixed": "这个主题在另一台机器上，标题和谁来干活没有对你开放。位置和标签只是你自己这边的，可以改。"
     },
     "main": {
      "openInMain": "在主窗口打开",
@@ -1543,6 +1544,12 @@
      "source": "源码",
      "invalidAddress": "请输入带端口的本机开发服务地址，例如 http://localhost:5173。",
      "quoteAddress": "引用当前地址"
+    },
+    "cant": {
+     "archived": "主题已归档，取消归档后才能做",
+     "asking": "正在确认这个主题能做什么",
+     "closed": "这个主题没有开放这项操作",
+     "unreachable": "现在看不到这个主题。对方不在线，或者没有对你开放"
     }
    }
   },
@@ -2495,7 +2502,8 @@
      "resetChatView": "Restore default chat view",
      "viewTimeline": "View in time order",
      "viewFloors": "Group by thread",
-     "settingsBasic": "General"
+     "settingsBasic": "General",
+     "settingsFixed": "This topic is on another machine, and its title and who works in it are not open to you. Its place and tags here are your own."
     },
     "main": {
      "openInMain": "Open in the main window",
@@ -3089,6 +3097,12 @@
      "source": "Source",
      "invalidAddress": "Enter a local development server address with a port, such as http://localhost:5173.",
      "quoteAddress": "Quote current address"
+    },
+    "cant": {
+     "archived": "This topic is archived. Unarchive it first",
+     "asking": "Checking what this topic allows",
+     "closed": "This topic does not allow this",
+     "unreachable": "This topic cannot be seen now. Its host is offline, or it is not open to you"
     }
    }
   }
@@ -3354,6 +3368,14 @@
    ],
    "topicIndicators": [
     {
+     "parts": "@pluginIcons",
+     "each": {
+      "icon": "@icon",
+      "size": "xs",
+      "tip": "@tip"
+     }
+    },
+    {
      "parts": "@pluginDots",
      "each": {
       "dot": "@dot",
@@ -3422,7 +3444,11 @@
      "args": {
       "id": "@id"
      },
-     "when": "@canArchive"
+     "when": "@canArchive",
+     "guard": [
+      "topicOp",
+      "topics.archive"
+     ]
     },
     {
      "label": "t:hl.pdl.s048",
@@ -3471,7 +3497,11 @@
        "args": {
         "id": "@id"
        },
-       "when": "!@archived"
+       "when": "!@archived",
+       "guard": [
+        "topicOp",
+        "topics.create"
+       ]
       },
       {
        "label": "t:hl.pdl.s123",
@@ -3479,7 +3509,11 @@
        "args": {
         "id": "@id"
        },
-       "when": "!@archived"
+       "when": "!@archived",
+       "guard": [
+        "topicOp",
+        "topics.update"
+       ]
       },
       {
        "label": "@pinLabel",
@@ -3527,7 +3561,7 @@
      "label": "t:hl.chat.renameTitle",
      "when": [
       "!@virtual",
-      "!@archived"
+      "!@renameOff"
      ]
     },
     "inline": [
@@ -3902,7 +3936,11 @@
         "mid": "@mid"
        }
       },
-      "when": "@canReply"
+      "when": "@canReply",
+      "guard": [
+       "hereOp",
+       "channel.send"
+      ]
      },
      {
       "id": "msg.quote",
@@ -3917,6 +3955,10 @@
       "when": [
        "!@archived",
        "!@running"
+      ],
+      "guard": [
+       "hereOp",
+       "channel.send"
       ]
      },
      {
@@ -3929,7 +3971,11 @@
         "mid": "@mid"
        }
       },
-      "when": "@canPromote"
+      "when": "@canPromote",
+      "guard": [
+       "hereOp",
+       "topics.create"
+      ]
      },
      {
       "id": "msg.delete",
@@ -3945,6 +3991,10 @@
       "when": [
        "!@archived",
        "!@running"
+      ],
+      "guard": [
+       "hereOp",
+       "messages.delete"
       ]
      }
     ]
@@ -4141,7 +4191,7 @@
         "label": "t:hl.chat.renameTitle",
         "when": [
          "!@virtual",
-         "!@archived"
+         "!@renameOff"
         ]
        },
        "lead": [
@@ -4409,14 +4459,22 @@
             "act": "hlComposerDir",
             "args": {
              "input": "$.inputId"
-            }
+            },
+            "guard": [
+             "hereOp",
+             "topics.ref_add"
+            ]
            },
            {
             "label": "t:hl.pdl.s163",
             "act": "hlAttach",
             "args": {
              "input": "$.inputId"
-            }
+            },
+            "guard": [
+             "hereOp",
+             "messages.upload"
+            ]
            }
           ],
           "disabled": "$.input.sending"
@@ -6235,7 +6293,11 @@
         "type": "button",
         "label": "t:hl.overview.edit",
         "act": "hlOverviewEditSummary",
-        "when": "$.canEditSummary"
+        "when": "$.canEditSummary",
+        "guard": [
+         "hereOp",
+         "topics.summary_set"
+        ]
        },
        {
         "type": "button",
@@ -6378,7 +6440,11 @@
         "icon": "plus",
         "label": "t:hl.overview.addDir",
         "act": "hlOverviewAddDir",
-        "when": "$.canEdit"
+        "when": "$.canEdit",
+        "guard": [
+         "hereOp",
+         "topics.ref_add"
+        ]
        }
       ],
       "blocks": [
@@ -6401,7 +6467,11 @@
             "act": "hlOverviewRemoveDir",
             "args": {
              "path": "@path"
-            }
+            },
+            "guard": [
+             "hereOp",
+             "topics.ref_remove"
+            ]
            },
            "w": "ctl",
            "when": "@canEdit"
@@ -6421,7 +6491,11 @@
         "icon": "plus",
         "label": "t:hl.overview.addRef",
         "act": "hlOverviewAddRef",
-        "when": "$.canEdit"
+        "when": "$.canEdit",
+        "guard": [
+         "hereOp",
+         "topics.ref_add"
+        ]
        }
       ],
       "blocks": [
@@ -6453,7 +6527,11 @@
             "act": "hlOverviewRemoveRef",
             "args": {
              "id": "@id"
-            }
+            },
+            "guard": [
+             "hereOp",
+             "topics.ref_remove"
+            ]
            },
            "w": "ctl",
            "when": "@canRemove"
@@ -6852,8 +6930,15 @@
      },
      {
       "type": "box",
+      "key": "topic.settings",
       "when": "$.basic",
       "blocks": [
+       {
+        "type": "text",
+        "variant": "meta",
+        "text": "t:hl.head.settingsFixed",
+        "when": "$.fixed"
+       },
        {
         "type": "label",
         "text": "t:hl.pdl.s050"
@@ -6868,7 +6953,8 @@
           "input": "hlTsBasic",
           "change": "hlTsBasic",
           "label": "t:hl.pdl.s050",
-          "value": "$.title"
+          "value": "$.title",
+          "disabled": "$.fixed"
          }
         ]
        },
@@ -6925,7 +7011,8 @@
           "from": "$.pool",
           "value": "$.members",
           "none": "t:hl.pdl.s011",
-          "act": "hlTsMember"
+          "act": "hlTsMember",
+          "disabled": "$.fixed"
          }
         ]
        },
@@ -6956,6 +7043,7 @@
           "id": "hl-ts-target",
           "label": "t:hl.topicSet.routingTarget",
           "from": "$.defaults",
+          "disabled": "$.fixed",
           "value": "$.routingMember",
           "none": "t:hl.topicSet.routingTopic",
           "change": "hlTsRoutingTarget"
@@ -7282,7 +7370,7 @@
         "args": {
          "id": "$.id"
         },
-        "disabled": "$.archived",
+        "disabled": "$.renameOff",
         "tip": "t:hl.pdl.s123",
         "when": "$.showTitle"
        },
@@ -7327,6 +7415,21 @@
         }
        },
        {
+        "type": "text",
+        "key": "topic.marks",
+        "parts": [
+         {
+          "parts": "$.pluginIcons",
+          "each": {
+           "icon": "@icon",
+           "size": "s",
+           "tone": "muted",
+           "tip": "@tip"
+          }
+         }
+        ]
+       },
+       {
         "type": "grow"
        },
        {
@@ -7337,7 +7440,11 @@
         "tip": "t:hl.pdl.s116",
         "pressed": "$.searchOpen",
         "act": "hlChatSearchToggle",
-        "when": "$.hasTopic"
+        "when": "$.hasTopic",
+        "guard": [
+         "hereOp",
+         "messages.search"
+        ]
        },
        {
         "type": "more",
@@ -7366,7 +7473,11 @@
          {
           "label": "t:hl.pdl.s130",
           "act": "hlSubNew",
-          "when": "!$.archived"
+          "when": "!$.archived",
+          "guard": [
+           "topicOp",
+           "topics.create"
+          ]
          },
          {
           "label": "t:hl.nav.expandBranch",
@@ -7598,6 +7709,11 @@
          "$.channel",
          "$.post"
         ]
+       },
+       {
+        "type": "empty",
+        "text": "$.held",
+        "when": "$.held"
        }
       ]
      },

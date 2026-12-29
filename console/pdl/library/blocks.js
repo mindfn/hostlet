@@ -105,7 +105,7 @@ Object.assign(PDL_SCHEMA, {
   jump: { act: 1, args: 1, icon: 1, label: 1, tip: 1, when: 1, hideWhileTyping: 1 },
   notices: { items: 1, key: 1, when: 1, hideWhileTyping: 1 },
   stack: { items: 1, when: 1 },
-  button: { act: 1, args: 1, aria: 1, busy: 1, danger: 1, disabled: 1, expanded: 1, items: 1, icon: 1, iconOnly: 1, label: 1, link: 1, menu: 1, note: 1, open: 1, parts: 1, pressed: 1, state: 1, submit: 1, tip: 1, current: 1, primary: 1, size: ['xs'], variant: R('button'), when: 1, who: 1 },
+  button: { act: 1, args: 1, aria: 1, busy: 1, danger: 1, disabled: 1, expanded: 1, guard: 1, items: 1, icon: 1, iconOnly: 1, label: 1, link: 1, menu: 1, note: 1, open: 1, parts: 1, pressed: 1, state: 1, submit: 1, tip: 1, current: 1, primary: 1, size: ['xs'], variant: R('button'), when: 1, who: 1 },
   capsules: { act: 1, from: 1, label: 1 },
   check: { act: 1, args: 1, label: 1, tint: 1, value: 1, variant: R('check'), when: 1 },
   chip: { act: 1, args: 1, check: 1, ellip: 1, faint: 1, icon: 1, kind: 1, label: 1, pressed: 1, thumb: 1, tint: 1, tip: 1, tone: 1, when: 1, x: 1 },
@@ -418,7 +418,7 @@ function pvControl(c, sc, root) {
       if (c.menu) return '<button type="button" class="target" data-act="menu" data-menu="' + c.menu + '"' + MENU_DECL + ' data-tip="' + pvText(c.tip, sc, root) + '">' + (c.icon ? icon(c.icon, 14) : '') + '<span class="pdl-ellipsis">' + pvText(c.label, sc, root) + '</span>' + icon('down', 12) + '</button>';   /* 打开菜单选一项：图标 + 当前值 + 下箭头（和输入框里的“项目 / 发给”同一种触发） */
       if (c.open != null) return btn(pv(c.label, sc, root), { sm: true, act: c.act, icon: c.icon, data: data + ' aria-expanded="' + !!P(c.open) + '"' + (c.tip ? ' data-tip="' + pvText(c.tip, sc, root) + '"' : ''), html: pvText(c.label, sc, root) + twisty(P(c.open)) });
       if (c.parts) return btn('', { sm: c.sm !== false, primary: P(c.primary), act: c.act, data: data, html: pvJoin(c.parts, sc, root, '') });
-      return btn(P(c.label), { cls: BTN_ROLE_CLS[c.variant] || '', primary: !!P(c.primary), link: !!c.link, danger: !!P(c.danger), sm: true, size: c.size, icon: P(c.icon), act: P(c.act), data: data + (c.tip && !P(c.disabled) ? ' data-tip="' + pvText(c.tip, sc, root) + '"' : ''), iconOnly: !!c.iconOnly, disabled: !!P(c.disabled), why: P(c.disabled) && c.tip ? pvText(c.tip, sc, root) : '',   /* 停用 + 提示 = 停用的原因（悬停看、点了也说） */ pressed: c.pressed != null ? !!P(c.pressed) : null, busy: !!P(c.busy), note: c.note, submit: !!c.submit });   /* 四种样子只由按钮自己的声明决定：默认浅底，primary 实底，danger 危险（见 btn）；不看所在的位置 */
+      return btn(P(c.label), { cls: BTN_ROLE_CLS[c.variant] || '', primary: !!P(c.primary), link: !!c.link, danger: !!P(c.danger), sm: true, size: c.size, icon: P(c.icon), act: P(c.act), data: data + (c.tip && !P(c.disabled) ? ' data-tip="' + pvText(c.tip, sc, root) + '"' : ''), iconOnly: !!c.iconOnly, disabled: !!P(c.disabled), why: P(c.disabled) && c.tip ? pvText(c.tip, sc, root) : c.guard ? pdlGuardWhy(c, sc, root) : '',   /* 停用 + 提示，或守卫给的原因 = 停用的原因（悬停看、点了也说） */ pressed: c.pressed != null ? !!P(c.pressed) : null, busy: !!P(c.busy), note: c.note, submit: !!c.submit });   /* 四种样子只由按钮自己的声明决定：默认浅底，primary 实底，danger 危险（见 btn）；不看所在的位置 */
     case 'picker': {   /* 输入框里的“项目 / 发给”：图标或头像 + 当前值 + 下箭头，可带“自动”标记 */
       const lead = c.who ? whoAva(P(c.who), { size: 'sm', tip: false }) : icon(c.icon, 14), dis = c.disabled != null && !!P(c.disabled);
       if (c.check != null) { const on = !!P(c.check); return '<button type="button" class="target" role="checkbox" aria-checked="' + on + '" data-act="' + c.act + '"' + data + (dis ? ' disabled' : '') + '>' + checkInd(on) + (c.prefix ? '<span class="hide-sm">' + h(c.prefix) + '</span>' : '') + pvText(c.label, sc, root) + '</button>'; }
@@ -524,7 +524,7 @@ function pvControl(c, sc, root) {
     }
     case 'select': {
       const id = P(c.id), o = c.options ? pvItems(c.options, sc, root) : pvList(c.from, sc, root), v = P(c.value);
-      if (c.variant === 'member') return memberPick({ id: id, pool: o, value: v, none: c.none ? pvText(c.none, sc, root) : null, multi: !!c.multi, act: c.act, args: c.args ? pvArgsObj(c.args, sc, root) : null, change: c.change, data: data, label: c.label ? pvText(c.label, sc, root) : '' });   /* 选成员：组件库唯一的成员选择器 */
+      if (c.variant === 'member') return memberPick({ id: id, pool: o, value: v, none: c.none ? pvText(c.none, sc, root) : null, multi: !!c.multi, act: c.act, args: c.args ? pvArgsObj(c.args, sc, root) : null, change: c.change, data: data, disabled: !!P(c.disabled), label: c.label ? pvText(c.label, sc, root) : '' });   /* 选成员：组件库唯一的成员选择器 */
       return sel(id, o, v, { span: P(c.span), change: c.change, data: data, invalid: !!P(c.invalid), disabled: !!P(c.disabled), tip: c.tip ? pvText(c.tip, sc, root) : '', label: c.label ? pvText(c.label, sc, root) : '', prefix: c.prefix ? pvText(c.prefix, sc, root) : '',
         multi: !!c.multi, none: c.none ? pvText(c.none, sc, root) : '', act: c.act, args: c.args ? pvArgsObj(c.args, sc, root) : null });   /* 单选、多选与成员选择共用同一个下拉。 */
     }
@@ -661,7 +661,7 @@ function pvRow(t, sc, root, listId) {
   let acts = null;
   if (t.acts && t.acts.slot) { const sl = pv(t.acts.slot, sc, root); acts = sl ? pdlActs(sl, pv(t.acts.ctx, sc, root) || {}) : null; }   /* 插槽可以来自数据（同一种行用在几段里，每段一个行插槽） */
   if (!acts && t.acts && t.acts.items) acts = pvList(t.acts.items, sc, root).filter(function (a) { return !t.acts.item || pvOk(t.acts.item.when, a, root); }).map(function (a) { return t.acts.item ? pvDeep(t.acts.item, root, a) : a; }).map(function (a) { return { label: a.label, icon: a.icon, act: a.act, data: argAttrs(a.args), busy: !!a.busy }; });   /* 数据项也可以带声明在主题里的逐项模板 */
-  else if (Array.isArray(t.acts)) acts = t.acts.filter(function (a) { return pvOk(a.when, sc, root); }).map(function (a) { const menu = a.items ? menuLive(pvMenu(a.items, sc, root)) : ''; return { label: pvText(a.label, sc, root), icon: pv(a.icon, sc, root), act: menu ? 'menu' : pv(a.act, sc, root), data: pvArgs(a.args, sc, root) + (menu ? ' data-menu="' + menu + '"' + MENU_DECL : ''), why: pv(a.why, sc, root), busy: !!pv(a.busy, sc, root) }; });
+  else if (Array.isArray(t.acts)) acts = t.acts.filter(function (a) { return pvOk(a.when, sc, root); }).map(function (a) { const items = a.items && pvMenu(a.items, sc, root), menu = items ? menuLive(items) : ''; if (items && !items.length) return null;   /* 菜单里一项都没有：不画这个按钮 */ return { label: pvText(a.label, sc, root), icon: pv(a.icon, sc, root), act: menu ? 'menu' : pv(a.act, sc, root), data: pvArgs(a.args, sc, root) + (menu ? ' data-menu="' + menu + '"' + MENU_DECL : ''), why: pdlGuardWhy(a, sc, root), busy: !!pv(a.busy, sc, root) }; });
   const bar = t.bar && pv(t.bar.pct, sc, root) != null ? { pct: pv(t.bar.pct, sc, root), tone: pv(t.bar.tone, sc, root) } : null;
   const color = t.color ? (t.color.who ? whoInfo(pv(t.color.who, sc, root)).color : pv(t.color, sc, root)) : null;   /* 颜色是数据：身份自带的颜色，或视图模型给的 token */
   const sub = t.sub && !(t.sub.when && !pvOk(t.sub.when, sc, root)) ? pvParts(t.sub.parts && !Array.isArray(t.sub) && t.sub.sep == null ? t.sub.parts : t.sub, sc, root) : '';

@@ -902,6 +902,8 @@ export function planProgress(
     }
 
     // ── Branch 2: Assignee working directly (no declared waiting) ──────────
+    // This host observes no turns or quota of a remote participant.
+    if (assignee && members.channelFor(assignee) && members.participants(topic.id).some((p) => p.id === assignee && p.canReceive)) return { signals };
     const unavailable = assignee
       ? (!members.get(assignee)?.enabled
         ? { suffix: 'unavail', detail: i18n.render(ltext('host.err.memberUnavailable')) }

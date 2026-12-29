@@ -374,7 +374,7 @@ configuration:
   const heard: string[] = [];
   lab.host.runtime._listen('plugin.job.changed', (payload) => { const job = payload as { status: string; phase: string }; heard.push(`${job.status}:${job.phase}`); });
   const entry = lab.host.runtime.get('entry');
-  const member = { id: 'mem_test', handle: 'tester', name: 'Tester' } as never;
+  const member = lab.host.runtime.get('members').save({ handle: 'tester', name: 'Tester', adapter: 'echo' });
   const viaMember = await entry.invoke('host.plugin_install', { source: { kind: 'npm', package: name }, replace: true },
     { member, approved: 'owner' }) as { name: string; version: string };
   assert.equal(viaMember.name, pluginId);

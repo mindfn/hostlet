@@ -36,6 +36,17 @@ const kind = { type: 'string', enum: [...kinds], description: 'comment：批注�
 const outcome = { type: 'string', enum: [...outcomes] } satisfies Schema;
 const body = { type: 'string', description: '条目正文' } as const;
 const request = { type: 'string', description: '写回追问时填追问消息里的 request；普通编辑不填' } as const;
+const text = { type: 'string' } as const, time = { type: 'number' } as const, by = { type: 'string', member: true } as const;
+const said = { by, role: { type: 'string', enum: ['person', 'agent', 'plugin'] }, body: text, at: time } satisfies Record<string, Schema>;
+const entryOutput = object({
+  ...said, id: text, editedBy: by, editedAt: time, history: array(object(said, ['by', 'role', 'body', 'at'])), request: text, turnId: text,
+}, ['id', 'by', 'role', 'body', 'at']);
+const cardOutput = object({
+  id: text, topicId: text, resource: resourceField, kind, locator: locatorField, excerpt: text, entries: array(entryOutput), title: text,
+  decision: object({ outcome, by, at: time }, ['outcome', 'by', 'at']), available: { type: 'boolean' }, readOnly: { type: 'boolean' },
+  followup: object({ options: array(by), defaultId: by }, ['options']),
+  delivery: object({ status: text, targets: array(object({ memberId: by, status: text, turnId: text, error: text }, ['memberId', 'status'])) }, ['targets']),
+}, ['id', 'topicId', 'resource', 'kind', 'excerpt', 'entries', 'title', 'available', 'readOnly', 'followup']);
 const json = (value: unknown) => JSON.stringify(value);
 const structural = (topic: Topic) => json([topic.parentId, topic.archivedAt, topic.deletedAt, topic.refs, topic.members, topic.routing]);
 
@@ -138,6 +149,7 @@ const annotations: Plugin = {
         throw error;
       }
       books.set(topic.id, cards);
+      ctx.runtime.emit('annotations.changed', { topicId: topic.id });
     };
     const change = (topic: Topic, card: Card) => {
       const next = new Map(cardsOf(topic)).set(card.id, card);
@@ -187,7 +199,7 @@ const annotations: Plugin = {
             return moved;
           });
           save(topics.get(topicId)!, next);
-        }
+        } else ctx.runtime.emit('annotations.changed', { topicId });
         publishUpsert(topics.get(topicId), updated);
       }
     });
@@ -228,12 +240,20 @@ const annotations: Plugin = {
       if (at < 0) throw new HttpError(404, '这个批注条目不在了');
       return at;
     };
+    /** Whoever is asked when nobody is named is settled beforehand, so that it is known who that is. */
+    const asking = <T extends { id: string; annotationId: string; to?: string[] }>(args: T): T => {
+      const topic = need(args.id), whom = args.to ? undefined : followups.defaultTarget(read(topic, args.annotationId).entries, followups.candidates(topic));
+      return whom === undefined ? args : { ...args, to: [whom] };
+    };
     const askFor = (topic: Topic, card: Card, actor: Member, to?: string[]) => {
       let current = card;
       const title = present(topic, card, actor.id).title;
       followups.ask(topic, { ...card, title }, actor, to, (asks) => { current = change(topic, { ...card, asks }); });
       return present(topic, current, actor.id);
     };
+    /** A card as an agent reads it: by name, for the id of a member does not say who that is, nor that they are from outside. */
+    const told = (value: unknown) => JSON.stringify(value, (key, field) =>
+      typeof field === 'string' && ['by', 'editedBy', 'memberId'].includes(key) ? members.toldName(field) ?? field : field);
     const viewerOf = (caller: { member?: Member }) => caller.member?.id ?? OWNER_ID;
     const section = { id, annotationId };
     const comment = { ...section, entryId };
@@ -245,7 +265,8 @@ const annotations: Plugin = {
         scope: { type: 'string', enum: [...scopes], description: 'topic：当前主题；lineage：当前主题及父主题；all：全部主题。默认 topic。' },
         resource: resourceField,
       }, ['topicId']),
-      http: ['GET', '/api/annotations'], topic: 'topicId', agent: true, text: ({ cards }) => json(cards),
+      output: object({ cards: array(cardOutput), document: object({ id: text, label: text }, ['id', 'label']) }, ['cards']),
+      http: ['GET', '/api/annotations'], topic: 'topicId', agent: true, text: ({ cards }) => told(cards),
       run({ topicId, scope = 'topic', resource }: ListQuery, caller) {
         const topic = need(topicId);
         const view = resource === undefined ? undefined : works().open(topic, resource);
@@ -256,7 +277,7 @@ const annotations: Plugin = {
     }));
     ctx.effect(entry.op({
       name: 'annotations.read', about: '按原批注编号读取卡片及全部条目。',
-      input: object(section, ['id', 'annotationId']), http: ['GET', PATH + '/:annotationId'], topic: 'id', agent: true, text: json,
+      input: object(section, ['id', 'annotationId']), output: cardOutput, http: ['GET', PATH + '/:annotationId'], topic: 'id', agent: true, text: told,
       run({ id, annotationId }, caller) {
         const topic = need(id);
         return present(topic, read(topic, annotationId), viewerOf(caller));
@@ -267,7 +288,7 @@ const annotations: Plugin = {
       input: object({ id, resource: resourceField,
         locator: { ...locatorField, description: '选区定位。整篇笔记省略，审阅意见必填。' },
         excerpt: { type: 'string' }, body, kind }, ['id', 'resource', 'body']),
-      http: ['POST', PATH], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
+      output: cardOutput, http: ['POST', PATH], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: told,
       run({ id, resource, locator, excerpt, body, kind = 'comment' }, caller) {
         const topic = need(id, true);
         const anchor = locator && Object.keys(locator).length ? locator : undefined;
@@ -288,7 +309,8 @@ const annotations: Plugin = {
     ctx.effect(entry.op({
       name: 'annotations.append', about: '向批注卡追加一条。回答追问时带上追问里的 request。ask 为 true 时保存后追问成员。投递失败后可用 annotations.ask 重试。',
       input: object({ ...section, body, request, ask: { type: 'boolean' }, to }, ['id', 'annotationId', 'body']),
-      http: ['POST', PATH + '/:annotationId/entries'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
+      output: cardOutput, http: ['POST', PATH + '/:annotationId/entries'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: told,
+      normalize: (args) => args.ask ? asking(args) : args,
       run({ id, annotationId, body, request: answering, ask, to }, caller) {
         const topic = need(id, true), card = read(topic, annotationId), actor = caller.member ?? members.people()[0]!;
         const text = bodyText(body);
@@ -301,7 +323,8 @@ const annotations: Plugin = {
     ctx.effect(entry.op({
       name: 'annotations.ask', about: '在已有批注卡上追问成员或重试投递，沿用现有条目。',
       input: object({ ...section, to }, ['id', 'annotationId']),
-      http: ['POST', PATH + '/:annotationId/ask'], topic: 'id', agent: true, text: json,
+      output: cardOutput, http: ['POST', PATH + '/:annotationId/ask'], topic: 'id', agent: true, text: told,
+      normalize: asking,
       run({ id, annotationId, to }, caller) {
         const topic = need(id, true), actor = caller.member ?? members.people()[0]!;
         return askFor(topic, read(topic, annotationId), actor, to);
@@ -310,7 +333,7 @@ const annotations: Plugin = {
     ctx.effect(entry.op({
       name: 'annotations.edit_entry', about: '订正一条批注正文，并保留改前的版本。以订正回答追问时带上追问里的 request。',
       input: object({ ...comment, body, request }, ['id', 'annotationId', 'entryId', 'body']),
-      http: ['PATCH', PATH + '/:annotationId/entries/:entryId'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
+      output: cardOutput, http: ['PATCH', PATH + '/:annotationId/entries/:entryId'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: told,
       run({ id, annotationId, entryId, body, request: answering }, caller) {
         const topic = need(id, true), card = read(topic, annotationId), at = entryAt(card, entryId);
         const one = card.entries[at]!, updated = bodyText(body);
@@ -330,7 +353,7 @@ const annotations: Plugin = {
     ctx.effect(entry.op({
       name: 'annotations.remove_entry', about: '删除一条批注正文。最后一条移除时删除整张卡。',
       input: object(comment, ['id', 'annotationId', 'entryId']),
-      http: ['DELETE', PATH + '/:annotationId/entries/:entryId'], topic: 'id', agent: true, text: json,
+      http: ['DELETE', PATH + '/:annotationId/entries/:entryId'], topic: 'id', agent: true, text: told,
       run({ id, annotationId, entryId }) {
         const topic = need(id, true), card = read(topic, annotationId), at = entryAt(card, entryId);
         const entries = card.entries.toSpliced(at, 1);
@@ -342,7 +365,7 @@ const annotations: Plugin = {
     ctx.effect(entry.op({
       name: 'annotations.decide', about: '接受或拒绝审阅意见，记录操作者及时间。',
       input: object({ ...section, outcome }, ['id', 'annotationId', 'outcome']),
-      http: ['PATCH', PATH + '/:annotationId'], topic: 'id', agent: true, text: json,
+      output: cardOutput, http: ['PATCH', PATH + '/:annotationId'], topic: 'id', agent: true, text: told,
       run({ id, annotationId, outcome }: { id: string; annotationId: string; outcome: Outcome }, caller) {
         const topic = need(id, true), card = read(topic, annotationId);
         if (card.kind !== 'review') throw new HttpError(400, '只有审阅意见可以接受或拒绝');

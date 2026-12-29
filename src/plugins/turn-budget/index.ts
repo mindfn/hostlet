@@ -1,4 +1,4 @@
-import { Phase } from 'hostlet/sdk';
+import { address, Phase, written } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, LiveTurn, Plugin } from 'hostlet/sdk';
 
 const name = 'turn-budget';
@@ -244,7 +244,7 @@ export default function turnBudgetPlugin(home: Home, plugin: ExternalPluginConte
           release(watch);
           if (turn.status === 'canceled' && turn.error === budgetStop && watch.stop?.cleanupAfter
             && enabled(turn.topicId) && !a2a.held() && endCtx.followUp(
-              cleanupNotice + '\n上一轮回复 #chat-' + turn.topicId + '/' + turn.replyId,
+              cleanupNotice + '\n上一轮回复 ' + written(address.message(turn.topicId, turn.replyId)),
             )) {
             cleanups.add(turn.id);
             queueMicrotask(() => cleanups.delete(turn.id));

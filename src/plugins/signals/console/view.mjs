@@ -5,7 +5,7 @@ export default function (ui) {
   const stateFor = (topicId) => ui.pluginState(topicId);
   const name = (id) => ui.members().find((member) => member.id === id)?.name ?? id;
   const candidates = (topicId) => ui.members().filter((member) => member.enabled && member.kind === 'agent' && (!topicId || ui.topicWorksHere(topicId, member)));
-  const topicOptions = (except) => ui.topicCatalog().filter((topic) => topic.id !== except && topic.archivedAt == null)
+  const topicOptions = (except) => ui.topicCatalog().filter((topic) => topic.id !== except && ui.hostsWork(topic))
     .map((topic) => [topic.id, ui.topicPath(topic.id).map((step) => step.title).join(' › ')]);
 
   const notesPath = (topicId) => '/api/topics/' + encodeURIComponent(topicId) + '/annotations';

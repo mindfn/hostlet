@@ -1029,11 +1029,11 @@ test('local-visibility cards preserve scoped notifications, live inbox, refreshe
   assert.equal(ownerWords.visibility, 'local');
   await assert.rejects(
     () => entry.say('cards.answer', { id: consentCard.id, rev: 0, approved: false, on: ownerWords.id }, { member: { ...ann, id: group.id }, topicId: topic.id }),
-    /没有这条消息/,
+    { status: 403, message: /外部成员未获本主题授权/ },
   );
   await assert.rejects(
     () => entry.say('cards.withdraw', { id: consentCard.id }, { member: { ...ann, id: group.id }, topicId: topic.id }),
-    /没有这张卡/,
+    { status: 403, message: /外部成员未获本主题授权/ },
   );
   const relayed = await entry.say('cards.answer', { id: consentCard.id, rev: 0, approved: false, on: ownerWords.id }, { member: ann, topicId: topic.id });
   assert.match(String(relayed), /已按机主原话拒绝/);

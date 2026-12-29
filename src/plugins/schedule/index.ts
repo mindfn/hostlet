@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import {
-  address, addressLink, ArgsError, check, describeCondition, errorText, evaluateCondition,
+  elsewhere, address, addressLink, ArgsError, array, check, describeCondition, errorText, evaluateCondition,
   HttpError, ltext, memberArgs, newId, object, OWNER_ID,
 } from 'hostlet/sdk';
 import { queryScope } from 'hostlet/sdk';
@@ -41,7 +41,7 @@ export interface Task extends Operation {
   createdAt: number;
   /** Timestamp of the last explicit `schedule.update`; resets the consecutive auto-failure streak across restarts. */
   updatedAt?: number;
-  /** Set only when a member explicitly passes `replyTo` to `wake_later`. */
+  /** Set only when a member explicitly passes `replyTo` to `schedule.wake_later`. */
   replyTo?: string;
   replyThread?: string;
 }
@@ -59,6 +59,28 @@ export interface Run extends Operation {
   open?: string;
   error?: string;
 }
+
+const text = { type: 'string' } as const, number = { type: 'number' } as const, yes = { type: 'boolean' } as const;
+const by = { type: 'string', member: true } as const, called = { type: 'object' } as const;
+const operationOutput = {
+  op: text, args: called, about: text, title: text, ref: text, topicId: text, by,
+  steps: array(object({ as: text, op: text, args: called }, ['as', 'op', 'args'])),
+  notify: object({ when: called, content: text, targets: array(by), fromThread: text, includeResult: yes }),
+} satisfies Record<string, Schema>;
+const runOutput = object({
+  ...operationOutput, id: text, taskId: text, due: number, at: number, missed: number, manual: yes, ok: yes, notified: yes, open: text, error: text, late: yes,
+  outcome: { type: 'string', enum: ['running', 'completed', 'failed'] },
+  stepsResult: array(object({ as: text, op: text, ok: yes, error: text, open: text }, ['as', 'op', 'ok'])),
+}, ['id', 'taskId', 'due', 'at', 'by', 'late', 'outcome']);
+const taskOutput = object({
+  ...operationOutput, id: text, when: called, key: text, enabled: yes, next: number, createdAt: number, updatedAt: number, replyTo: text, replyThread: text,
+  running: yes, rule: text, notifySummary: text, last: runOutput,
+}, ['id', 'when', 'enabled', 'next', 'createdAt', 'by', 'running', 'rule']);
+const eventOutput = object({
+  id: text, title: text, note: text, allDay: yes, startDate: text, endDate: text, start: number, end: number, topicId: text, ref: text, key: text, source: text, by,
+  remind: object({ at: number, beforeMinutes: number, targets: array(by), content: text, sentAt: number, open: text, error: text }, ['at']),
+  createdAt: number, updatedAt: number, spanText: text, remindState: { type: 'string', enum: ['none', 'pending', 'sent', 'failed'] },
+}, ['id', 'title', 'allDay', 'by', 'createdAt', 'updatedAt', 'spanText', 'remindState']);
 
 const LATE = 60_000;
 /** A machine that slept does not count the time it slept. */
@@ -143,7 +165,7 @@ async function withStepTimeout<T>(promise: Promise<T>, remainingMs: number, step
 export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: 'schedule',
-    title: '定时任务',
+    title: '日程',
     about: '到点调用宿主操作。人在「日程」页定任务，成员也能给自己约叫醒。',
     group: '给成员的工具',
     icon: 'clock',
@@ -251,6 +273,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const topic = topics.get(id);
         if (!topic || topic.deletedAt !== null) throw new PermanentTaskError('主题已经删掉了');
         if (topic.archivedAt !== null) throw new PermanentTaskError('主题已归档');
+        // What is about a topic of another host is kept there, and was passed on before it got here.
+        if (elsewhere(id)) throw new PermanentTaskError('这个主题在另一台宿主上，不能把本机的日程放过去。请在那个主题里新建');
         return topic;
       };
       const checkTargetsPermanent = (topicId: string, targets: string[]) => {
@@ -261,6 +285,27 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }
       };
       const declared = (name: string) => entry.ops().ops.find((op) => op.name === name);
+      /**
+       * A member of this host has what it made itself to itself, and may always be reminded in its own topic. For one that
+       * a plugin answers for, the plugin says what it may see, change and send.
+       */
+      const ordinary = (member: Caller['member']) => !!member && !members.channelFor(member.id);
+      /**
+       * By whose leave something is done, once somebody has said anew what is to be done. Those from outside have only
+       * their own to give, so neither do they change what is done by another's, nor does what others say wait for theirs.
+       */
+      const changedBy = (member: Caller['member'], { by }: { by: string }) => {
+        const now = member?.id ?? OWNER_ID;
+        return [now, by].some((id) => members.channelFor(id) || members.get(id)?.kind === 'plugin') ? now : by;
+      };
+      /** Whom a reminder is for, once it is known that the member may send it. The schedule sends it in its own name, whoever asked. */
+      const addressees = (by: string, topicId: string, said: { content: string; targets?: string[] }) => {
+        const author = members.actor(by, topicId);
+        if (!author && by !== OWNER_ID && !by.startsWith('plugin:')) throw new PermanentTaskError('创建任务的成员已经移除或停用了');
+        if (author?.kind !== 'plugin') return said.targets;
+        if (!author.enabled) throw new PermanentTaskError('创建任务的成员已经移除或停用了');
+        return (entry.prepare('schedule.remind', { id: topicId, ...said }, { member: author, topicId }, { resolvedMembers: true }).args as { targets?: string[] }).targets;
+      };
       const needOp = (name: string) => {
         if (!declared(name)) throw new Error('没有 ' + name + ' 这个接口');
       };
@@ -268,17 +313,15 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const topic = task.topicId === undefined ? undefined : topicFor(task.topicId);
         const caller: Caller = topic ? { topicId: topic.id } : {};
         if (task.by !== OWNER_ID && !task.by.startsWith('plugin:')) {
-          const author = members.get(task.by);
+          const author = members.actor(task.by, task.topicId);
           if (!author?.enabled) throw new PermanentTaskError('创建任务的成员已经移除或停用了');
-          if (author.kind === 'agent') {
-            if (!topic || !a2a.worksIn(topic.id, author.id)) throw new PermanentTaskError('创建任务的成员不在这个主题的成员里');
-            // Only `schedule.remind` targeting the task's own topic runs as the reminder sender; every other operation
-            // runs with the author's own member permissions so scheduling never grants extra authority (G1).
-            if (opName === 'schedule.remind') {
-              if (opArgs.id !== topic.id) throw new PermanentTaskError('成员创建的提醒任务只能发到任务所属主题');
-            } else {
-              caller.member = author;
-            }
+          if (!topic || !a2a.worksIn(topic.id, author.id)) throw new PermanentTaskError('创建任务的成员不在这个主题的成员里');
+          // Only `schedule.remind` targeting the task's own topic runs as the reminder sender; every other operation
+          // runs with the author's own member permissions so scheduling never grants extra authority (G1).
+          if (opName === 'schedule.remind' && ordinary(author)) {
+            if (opArgs.id !== topic.id) throw new PermanentTaskError('成员创建的提醒任务只能发到任务所属主题');
+          } else {
+            caller.member = author;
           }
         }
         return caller.member
@@ -371,10 +414,11 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const text = `日程提醒：${event.title}（${span}）${detail}`;
         try {
           if (event.topicId !== undefined) {
+            const targets = addressees(event.by, event.topicId, { content: text, targets: remind.targets });
             const result = await entry.invoke('schedule.remind', {
               id: event.topicId,
               content: text,
-              ...(remind.targets?.length ? { targets: remind.targets } : {}),
+              ...(targets?.length ? { targets } : {}),
             }, { topicId: event.topicId }) as { open?: unknown } | undefined;
             if (signal.aborted) return;
             remind.sentAt = now;
@@ -441,7 +485,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!topicId) return undefined;
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return undefined;
-        const author = members.get(task.by);
+        const author = members.actor(task.by, task.topicId);
         if (!author?.enabled || author.kind !== 'agent') return undefined;
         try {
           a2a.checkTargets(topicId, [author.id]);
@@ -573,7 +617,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               const { message } = reminder.send({
                 topicId: task.topicId,
                 content: body,
-                targets: task.notify.targets,
+                targets: addressees(task.by, task.topicId, { content: body, targets: task.notify.targets }),
                 ...(fromThread ? { fromThread } : {}),
                 parts,
               });
@@ -713,64 +757,57 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.group('schedule', '定时任务、日历和执行记录'));
 
       ctx.effect(entry.op({
-        name: 'schedule.remind', about: '在指定主题主线发提醒，可选挂来源楼胶囊，未指定收件人时按主题接话规则投递。',
-        http: ['POST', '/api/schedule/remind'],
+        name: 'schedule.remind', about: '在指定主题发提醒：默认发在主线，可选挂来源楼胶囊，给出 replyTo 就回在那条消息的楼里。未指定收件人时按主题接话规则投递。',
+        http: ['POST', '/api/schedule/remind'], topic: 'id',
         input: object({
           id: { type: 'string' }, content: { type: 'string', minLength: 1 },
-          targets: { type: 'array', items: { type: 'string', member: true } }, fromThread: { type: 'string' },
+          targets: { type: 'array', items: { type: 'string', member: true } }, fromThread: { type: 'string' }, replyTo: { type: 'string' },
         }, ['id', 'content']),
-        run({ id, content, targets, fromThread }) {
+        output: object({ open: { type: 'string' } }, ['open']),
+        /* A member that names nobody means itself. */
+        normalize: (args, { member }) => member && !args.targets?.length ? { ...args, targets: [member.id] } : args,
+        run({ id, content: said, targets, fromThread, replyTo }, { member }) {
           topicFor(id);
           if (targets) checkTargetsPermanent(id, targets);
-          const { message } = reminder.send({ topicId: id, content, targets, ...(fromThread ? { fromThread } : {}) });
+          const content = member ? `${members.toldName(member.id)} 约的提醒：\n${said}` : said;
+          const { message } = reminder.send({ topicId: id, content, targets, ...(replyTo ? { replyTo } : fromThread ? { fromThread } : {}) });
           return { open: address.message(id, message.id) };
         },
       }));
 
-      ctx.when('tools', (tools) => tools.register('hostlet', {
-        name: 'wake_later',
-        plugin: 'schedule',
-        description: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。replyTo 决定放在哪个楼，省略时按默认（落主线，楼内发起时挂来源楼胶囊）。无固定落点的周期性职责（如巡检、定时汇总）不要填 replyTo，让每次提醒在主线自成一楼。',
-        input: {
-          type: 'object',
-          properties: {
-            minutes: { type: 'number' },
-            note: { type: 'string', description: '到时候要做什么，会原样带回给你' },
-            replyTo: { type: 'string', description: 'replyTo 决定放在哪个楼（msg_…），省略时按默认（落主线，楼内发起时挂来源楼胶囊）。周期性职责不要填 replyTo，让每次提醒在主线自成一楼' },
-          },
-          required: ['minutes'],
-          additionalProperties: false,
-        },
-        run({ minutes, note = '', replyTo }, { topicId, member }) {
-          if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
+      ctx.effect(entry.op({
+        name: 'schedule.wake_later',
+        about: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。replyTo 决定放在哪个楼，省略时按默认（落主线，楼内发起时挂来源楼胶囊）。无固定落点的周期性职责（如巡检、定时汇总）不要填 replyTo，让每次提醒在主线自成一楼。',
+        input: object({
+          topicId: { type: 'string' },
+          minutes: { type: 'number' },
+          note: { type: 'string', description: '到时候要做什么，会原样带回给你' },
+          replyTo: { type: 'string', description: 'replyTo 决定放在哪个楼（msg_…），省略时按默认（落主线，楼内发起时挂来源楼胶囊）。周期性职责不要填 replyTo，让每次提醒在主线自成一楼' },
+        }, ['topicId', 'minutes']),
+        output: taskOutput,
+        http: ['POST', '/api/schedule/wake'], agent: true, topic: 'topicId', tool: { server: 'hostlet', name: 'wake_later', plugin: 'schedule' },
+        run({ topicId, minutes, note = '', replyTo }, { member }) {
+          if (!member) throw new HttpError(400, '只有成员能约自己');
+          topicFor(topicId);
           const now = Date.now();
-          const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
-          let targetReply: string | undefined;
-          let targetThread: string | undefined;
-          if (explicitReply) {
-            const answered = messages.forMember(member.id).get(explicitReply);
-            if (!answered || answered.topicId !== topicId) throw new HttpError(400, `这个主题里没有这条消息：${explicitReply}`);
-            targetReply = answered.id;
-            targetThread = answered.thread ?? ((answered.threadable ?? answered.from.kind === 'member') ? answered.id : undefined);
-          }
-          const fromThread = explicitReply ? undefined : a2a.live(topicId).find((turn) => turn.memberId === member.id)?.thread;
-          const task = add({
-            when: { kind: 'once', at: now + Math.max(0, Number(minutes)) * 60_000 }, op: 'schedule.remind',
-            args: {
-              id: topicId, content: String(note).trim() || '到你约定的时间了。',
-              targets: [member.id], ...(fromThread ? { fromThread } : {}),
-            },
-            ...(targetReply ? { replyTo: targetReply } : {}),
-            ...(targetThread ? { replyThread: targetThread } : {}),
+          const explicitReply = replyTo?.trim() || undefined;
+          const answered = explicitReply ? messages.forMember(member.id).get(explicitReply) : undefined;
+          if (explicitReply && answered?.topicId !== topicId) throw new HttpError(400, `这个主题里没有这条消息：${explicitReply}`);
+          const replyThread = answered && (answered.thread ?? ((answered.threadable ?? answered.from.kind === 'member') ? answered.id : undefined));
+          const fromThread = answered ? undefined : a2a.live(topicId).find((turn) => turn.memberId === member.id)?.thread;
+          return taskView(add({
+            when: { kind: 'once', at: now + Math.max(0, minutes) * 60_000 }, op: 'schedule.remind',
+            args: { id: topicId, content: note.trim() || '到你约定的时间了。', targets: [member.id], ...(fromThread ? { fromThread } : {}) },
             ref: address.topic(topicId), topicId, by: member.id,
-          }, now);
-          return '已约定在 ' + new Date(task.next).toLocaleString() + ' 叫你，编号 ' + task.id + '。';
+            ...(answered ? { replyTo: answered.id } : {}), ...(replyThread ? { replyThread } : {}),
+          }, now));
         },
+        text: (task: Pick<Task, 'id' | 'next'>) => `已约定在 ${new Date(task.next).toLocaleString()} 叫你，编号 ${task.id}。`,
       }));
 
       function listTasks(args: Search, caller: Pick<Caller, 'member' | 'topicId'>) {
         const keep = wanted(args, caller);
-        const matched = tasks.filter((task) => visible(task) && keep(task) && (!caller.member || task.enabled))
+        const matched = tasks.filter((task) => visible(task) && keep(task) && (!ordinary(caller.member) || task.enabled))
           .sort((a, b) => a.next - b.next);
         if (!matched.length) return [];
         const wantedIds = new Set(matched.map((task) => task.id));
@@ -790,7 +827,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const term = q?.trim().toLowerCase();
         const ids = topic ? new Set(scope ? topics.scopeIds(topic, scope) : [topic]) : undefined;
         return (one: Operation) =>
-          (!member || (one.topicId === topicId && one.by === member.id)) &&
+          (!member || (one.topicId === topicId && (!ordinary(member) || one.by === member.id))) &&
           (!ids || (one.topicId !== undefined && ids.has(one.topicId))) &&
           (!term || [one.op, one.about, one.ref, one.args && JSON.stringify(one.args), one.steps && JSON.stringify(one.steps), one.notify && JSON.stringify(one.notify), one.topicId && topics.get(one.topicId)?.title]
             .some((word) => word && word.toLowerCase().includes(term)));
@@ -819,30 +856,31 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         notify: taskNotifySchema,
       } satisfies Record<string, Schema>;
 
-      const isAgentTask = (by: string) =>
-        by !== OWNER_ID && !by.startsWith('plugin:') && members.get(by)?.kind === 'agent';
-      const knownMemberId = (id: string): string => {
-        if (!members.get(id)) throw new ArgsError(`成员已经不在了：${id}`);
+      const isMemberTask = (by: string) => by !== OWNER_ID && !by.startsWith('plugin:') && !!(members.get(by) ?? members.channelFor(by));
+      const topicIdCandidates = (topicId?: string) => topicId ? members.participants(topicId) : undefined;
+      const byName = (topicId?: string) => (ref: string) => members.requireId(ref, topicIdCandidates(topicId));
+      const knownMemberId = (topicId?: string) => (id: string): string => {
+        if (!members.get(id) && !topicIdCandidates(topicId)?.some((p) => p.id === id && p.canReceive)) throw new ArgsError(`成员已经不在了：${id}`);
         return id;
       };
-      const resolveRemindTargets = (targets: string[], resolvedOnly = false): string[] =>
-        targets.map(resolvedOnly ? knownMemberId : (ref) => members.requireId(ref));
+      const resolveRemindTargets = (targets: string[], topicId?: string, resolvedOnly = false): string[] =>
+        targets.map(resolvedOnly ? knownMemberId(topicId) : byName(topicId));
       const normalizeRemindArgs = (raw: Record<string, unknown>, resolvedOnly = false): Record<string, unknown> => (
         Array.isArray(raw.targets) && raw.targets.every((one) => typeof one === 'string')
-          ? { ...raw, targets: resolveRemindTargets(raw.targets, resolvedOnly) }
+          ? { ...raw, targets: resolveRemindTargets(raw.targets, String(raw.id), resolvedOnly) }
           : raw
       );
-      const normalizeOpArgs = (opName: string, raw: Record<string, unknown>): Record<string, unknown> => {
+      const normalizeOpArgs = (opName: string, raw: Record<string, unknown>, topicId?: string): Record<string, unknown> => {
         if (opName === 'schedule.remind') return normalizeRemindArgs(raw);
         const targetOp = declared(opName);
         if (!targetOp) return raw;
-        return memberArgs(targetOp.input, raw, members.requireId) as Record<string, unknown>;
+        return memberArgs(targetOp.input, raw, byName(topicId)) as Record<string, unknown>;
       };
-      const verifyStoredOpArgs = (opName: string, raw: Record<string, unknown>): Record<string, unknown> => {
+      const verifyStoredOpArgs = (opName: string, raw: Record<string, unknown>, topicId?: string): Record<string, unknown> => {
         if (opName === 'schedule.remind') return normalizeRemindArgs(raw, true);
         const targetOp = declared(opName);
         if (!targetOp) return raw;
-        return memberArgs(targetOp.input, raw, knownMemberId) as Record<string, unknown>;
+        return memberArgs(targetOp.input, raw, knownMemberId(topicId)) as Record<string, unknown>;
       };
       const validateRemindArgs = (rawArgs: Record<string, unknown>, topicId: string | undefined, alreadyResolved = false) => {
         const remindOp = declared('schedule.remind');
@@ -863,10 +901,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           : item
       ));
       const digest = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex').slice(0, 16);
-      const normalizeStepsArgs = (steps: readonly TaskStep[]): TaskStep[] =>
-        steps.map((step) => ({ ...step, args: normalizeOpArgs(step.op, step.args) }));
-      const verifyStoredStepsArgs = (steps: readonly TaskStep[]): TaskStep[] =>
-        steps.map((step) => ({ ...step, args: verifyStoredOpArgs(step.op, step.args) }));
+      const normalizeStepsArgs = (steps: readonly TaskStep[], topicId?: string): TaskStep[] =>
+        steps.map((step) => ({ ...step, args: normalizeOpArgs(step.op, step.args, topicId) }));
+      const verifyStoredStepsArgs = (steps: readonly TaskStep[], topicId?: string): TaskStep[] =>
+        steps.map((step) => ({ ...step, args: verifyStoredOpArgs(step.op, step.args, topicId) }));
       const resolveCreateBinding = (
         input: { op?: string; args?: Record<string, unknown>; steps?: readonly TaskStepInput[] },
       ): { kind: 'single'; op: string; args: Record<string, unknown> } | { kind: 'steps'; steps: TaskStep[] } => {
@@ -895,7 +933,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         raw: TaskNotifyInput | null | undefined,
         ops: readonly string[],
         topicId: string | undefined,
-        opts: { resolvedOnly?: boolean } = {},
+        opts: { resolvedOnly?: boolean; member?: Caller['member'] } = {},
       ): TaskNotify | undefined => {
         const parsed = readTaskNotify(raw);
         if (!parsed) return undefined;
@@ -903,16 +941,17 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (ops.includes('schedule.remind')) throw new ArgsError('schedule.remind 本身就会发送主题消息，不需要再配置 notify');
         topicFor(topicId);
         if (parsed.targets?.length) {
-          parsed.targets = resolveRemindTargets(parsed.targets, opts.resolvedOnly);
+          parsed.targets = resolveRemindTargets(parsed.targets, topicId, opts.resolvedOnly);
           a2a.checkTargets(topicId, parsed.targets);
         }
+        if (opts.member) addressees(opts.member.id, topicId, { content: parsed.content || ops.join(' → '), targets: parsed.targets });
         return parsed;
       };
-      const normalizeNotifyForBind = (raw: TaskNotifyInput | null | undefined): TaskNotify | null => {
+      const normalizeNotifyForBind = (raw: TaskNotifyInput | null | undefined, topicId?: string): TaskNotify | null => {
         const parsed = readTaskNotify(raw);
         if (!parsed) return null;
         if (parsed.targets?.length) {
-          parsed.targets = resolveRemindTargets(parsed.targets);
+          parsed.targets = resolveRemindTargets(parsed.targets, topicId);
         }
         return parsed;
       };
@@ -946,10 +985,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!a2a.worksIn(topicId, member.id)) throw new ArgsError('你不在该主题的成员里，不能为该主题创建定时任务');
         if (opName === 'schedule.remind') {
           validateRemindArgs(rawArgs, topicId, alreadyResolved);
-          return;
-        }
-        if (!targetOp.agent) throw new ArgsError('成员不能创建调用 ' + opName + ' 的定时任务（该操作只能由人在控制台执行）');
-        const normalized = alreadyResolved ? rawArgs : normalizeOpArgs(opName, rawArgs);
+          if (ordinary(member)) return;
+        } else if (!targetOp.agent && ordinary(member)) throw new ArgsError('成员不能创建调用 ' + opName + ' 的定时任务（该操作只能由人在控制台执行）');
+        const normalized = alreadyResolved ? rawArgs : normalizeOpArgs(opName, rawArgs, topicId);
         const prepared = entry.prepare(opName, normalized, { member, topicId }, { resolvedMembers: true });
         if (prepared.outside) throw new ArgsError('定时任务调用的目标超出该主题的直接操作范围');
         if (prepared.needsApproval) {
@@ -987,6 +1025,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'schedule.tasks', about: '列出定时任务。成员可查看自己在当前主题约的启用任务。',
         input: object(search),
+        output: array(taskOutput),
         http: ['GET', '/api/schedule/tasks'], topic: 'topic', agent: true,
         run(args, caller) {
           return caller.member ? listTasks(args, caller) : taskViews.read(queryScope(args));
@@ -998,6 +1037,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           ...object(taskFields, ['when']),
           anyOf: [{ required: ['op'] }, { required: ['steps'] }],
         },
+        output: taskOutput,
         http: ['POST', '/api/schedule/tasks'], agent: 'approve', topic: 'topicId', reach: 'own',
         validate({ when, topicId, op, args, steps, notify }, { member }) {
           if (!member) return;
@@ -1005,18 +1045,18 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const binding = resolveCreateBinding({ op, args, steps: steps as TaskStepInput[] | undefined });
           if (binding.kind === 'steps') {
             validateMemberSteps(binding.steps, topicId ?? undefined, member, false);
-            normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, binding.steps.map((s) => s.op), topicId ?? undefined);
+            normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, binding.steps.map((s) => s.op), topicId ?? undefined, { member });
           } else {
             validateMemberBinding(binding.op, binding.args, topicId ?? undefined, member, false);
-            normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, [binding.op], topicId ?? undefined);
+            normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, [binding.op], topicId ?? undefined, { member });
           }
         },
         bind({ when, topicId, op, args, steps, about, ref, notify }) {
           const binding = resolveCreateBinding({ op, args, steps: steps as TaskStepInput[] | undefined });
-          const resolvedNotify = normalizeNotifyForBind(notify as TaskNotifyInput | null | undefined);
+          const resolvedNotify = normalizeNotifyForBind(notify as TaskNotifyInput | null | undefined, topicId ?? undefined);
           const payload = binding.kind === 'steps'
-            ? { op: null, args: null, steps: normalizeStepsArgs(binding.steps) }
-            : { op: binding.op, args: normalizeOpArgs(binding.op, binding.args), steps: null };
+            ? { op: null, args: null, steps: normalizeStepsArgs(binding.steps, topicId ?? undefined) }
+            : { op: binding.op, args: normalizeOpArgs(binding.op, binding.args, topicId ?? undefined), steps: null };
           return `create:${digest({ when, topicId: topicId ?? null, ...payload, about: about ?? null, ref: ref ?? null, notify: resolvedNotify })}`;
         },
         approval({ when, topicId, op, args, steps, about, notify }) {
@@ -1057,13 +1097,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             topicId ?? undefined,
           );
           if (binding.kind === 'steps') {
-            const storedSteps = isAgentTask(by) ? normalizeStepsArgs(binding.steps) : binding.steps;
+            const storedSteps = isMemberTask(by) ? normalizeStepsArgs(binding.steps, topicId ?? undefined) : binding.steps;
             return taskView(add({
               when: readWhen(when, now), steps: storedSteps, about, ref,
               topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}),
             }, now));
           }
-          const storedArgs = isAgentTask(by) ? normalizeOpArgs(binding.op, binding.args) : binding.args;
+          const storedArgs = isMemberTask(by) ? normalizeOpArgs(binding.op, binding.args, topicId ?? undefined) : binding.args;
           return taskView(add({
             when: readWhen(when, now), op: binding.op, args: storedArgs, about, ref,
             topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}),
@@ -1078,6 +1118,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           notify: { ...taskNotifySchema, description: '条件通知；省略保留原值，传 null 清除条件通知' },
           enabled: { type: 'boolean' },
         }, ['id']),
+        output: taskOutput,
         http: ['PATCH', '/api/schedule/tasks/:id'], agent: 'approve',
         targets: ({ id, topicId }) => {
           const previous = tasks.find((one) => one.id === id && visible(one));
@@ -1093,7 +1134,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             throw new ArgsError('插件登记的任务只能改执行时间和开关');
           }
           const bindingChanged = destination !== undefined || op !== undefined || args !== undefined || steps !== undefined || notify !== undefined;
-          if (previous.by !== member.id && bindingChanged) {
+          if (previous.by !== member.id && bindingChanged && ordinary(member)) {
             throw new ArgsError('成员不能修改他人或机主任务的执行操作、参数、条件通知或归属主题，请改为调整时间/开关或新建自己的定时任务');
           }
           if (steps !== undefined && (op !== undefined || args !== undefined)) {
@@ -1102,6 +1143,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (args !== undefined && op === undefined && !previous.op) {
             throw new ArgsError('多步任务请通过 steps 修改各步参数');
           }
+          // Whoever changes what a task does has it done, and has to be one that may.
+          const mine = previous.by === member.id || bindingChanged;
           const nextTopicId = destination === undefined ? previous.topicId : destination ?? undefined;
           const now = Date.now();
           const nextWhen = newRule === undefined ? previous.when : readWhen(newRule, now);
@@ -1114,36 +1157,36 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (steps !== undefined) {
             const parsedSteps = readTaskSteps(steps as TaskStepInput[]);
             nextOps = parsedSteps.map((s) => s.op);
-            if (previous.by === member.id) validateMemberSteps(parsedSteps, nextTopicId, member, false);
+            if (mine) validateMemberSteps(parsedSteps, nextTopicId, member, false);
           } else if (op !== undefined || previous.op) {
             const nextOp = op ?? previous.op!;
             const nextArgs = args ?? (op !== undefined && !previous.op ? {} : previous.args ?? {});
             nextOps = [nextOp];
-            if (previous.by === member.id && (bindingChanged || nextEnabled)) {
+            if (mine && (bindingChanged || nextEnabled)) {
               validateMemberBinding(nextOp, nextArgs, nextTopicId, member, args === undefined && previous.op !== undefined);
             }
           } else {
             const keptSteps = previous.steps!;
             nextOps = keptSteps.map((s) => s.op);
-            if (previous.by === member.id && (bindingChanged || nextEnabled)) {
+            if (mine && (bindingChanged || nextEnabled)) {
               validateMemberSteps(keptSteps, nextTopicId, member, true);
             }
           }
           if (notify === null) {
             // clearing notify is always valid once ownership checks pass
           } else if (notify !== undefined) {
-            normalizeTaskNotify(notify as TaskNotifyInput, nextOps, nextTopicId);
+            normalizeTaskNotify(notify as TaskNotifyInput, nextOps, nextTopicId, { member });
           } else if (previous.notify && (bindingChanged || nextEnabled)) {
-            normalizeTaskNotify(previous.notify, nextOps, nextTopicId, { resolvedOnly: true });
+            normalizeTaskNotify(previous.notify, nextOps, nextTopicId, { resolvedOnly: true, ...(mine ? { member } : {}) });
           }
         },
         bind({ id, when, enabled, topicId, op, args, steps, about, ref, notify }) {
           const previous = tasks.find((one) => one.id === id && visible(one));
           if (!previous) return undefined;
           const nextOp = op ?? previous.op;
-          const resolvedArgs = args !== undefined && nextOp ? normalizeOpArgs(nextOp, args) : undefined;
-          const resolvedSteps = steps !== undefined ? normalizeStepsArgs(readTaskSteps(steps as TaskStepInput[])) : undefined;
-          const resolvedNotify = notify === undefined ? '__keep__' : normalizeNotifyForBind(notify as TaskNotifyInput | null);
+          const resolvedArgs = args !== undefined && nextOp ? normalizeOpArgs(nextOp, args, topicId === undefined ? previous.topicId : topicId ?? undefined) : undefined;
+          const resolvedSteps = steps !== undefined ? normalizeStepsArgs(readTaskSteps(steps as TaskStepInput[]), topicId === undefined ? previous.topicId : topicId ?? undefined) : undefined;
+          const resolvedNotify = notify === undefined ? '__keep__' : normalizeNotifyForBind(notify as TaskNotifyInput | null, topicId === undefined ? previous.topicId : topicId ?? undefined);
           return `update:${id}:${digest({
             current: taskSnapshot(previous),
             patch: {
@@ -1195,6 +1238,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (args !== undefined && op === undefined && !previous.op) {
             throw new ArgsError('多步任务请通过 steps 修改各步参数');
           }
+          const by = [destination, op, args, steps, notify].some((value) => value !== undefined) ? changedBy(member, previous) : previous.by;
           const topicId = destination === undefined ? previous.topicId : destination ?? undefined;
           if (topicId !== undefined) topicFor(topicId);
           if (previous.key !== undefined && [destination, op, args, steps, about, ref, notify].some((value) => value !== undefined)) {
@@ -1211,25 +1255,25 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (steps !== undefined) {
             const parsedSteps = readTaskSteps(steps as TaskStepInput[]);
             for (const step of parsedSteps) needOp(step.op);
-            const storedSteps = isAgentTask(previous.by) ? normalizeStepsArgs(parsedSteps) : parsedSteps;
+            const storedSteps = isMemberTask(by) ? normalizeStepsArgs(parsedSteps, topicId) : parsedSteps;
             bindingFields = { steps: storedSteps };
             nextOps = storedSteps.map((s) => s.op);
           } else if (op !== undefined || previous.op) {
             if (op !== undefined) needOp(op);
             const nextOp = op ?? previous.op!;
             const baseArgs = previous.op ? (previous.args ?? {}) : {};
-            const nextArgs = !isAgentTask(previous.by)
+            const nextArgs = !isMemberTask(by)
               ? (args ?? baseArgs)
               : args !== undefined
-                ? normalizeOpArgs(nextOp, args)
+                ? normalizeOpArgs(nextOp, args, topicId)
                 : (op !== undefined || enabled)
-                  ? verifyStoredOpArgs(nextOp, baseArgs)
+                  ? verifyStoredOpArgs(nextOp, baseArgs, topicId)
                   : baseArgs;
             bindingFields = { op: nextOp, args: nextArgs };
             nextOps = [nextOp];
           } else {
-            const storedSteps = isAgentTask(previous.by) && enabled
-              ? verifyStoredStepsArgs(previous.steps!)
+            const storedSteps = isMemberTask(by) && enabled
+              ? verifyStoredStepsArgs(previous.steps!, topicId)
               : previous.steps!;
             bindingFields = { steps: storedSteps };
             nextOps = storedSteps.map((s) => s.op);
@@ -1242,7 +1286,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
                 ? normalizeTaskNotify(previous.notify, nextOps, topicId, { resolvedOnly: true })
                 : previous.notify;
           const task: Task = {
-            ...rest, ...bindingFields, topicId, about: about ?? previous.about,
+            ...rest, ...bindingFields, by, topicId, about: about ?? previous.about,
             ref: ref ?? previous.ref, when, enabled, next, updatedAt: now,
             ...(nextNotify ? { notify: nextNotify } : {}),
           };
@@ -1255,6 +1299,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'schedule.run', about: '立即执行一次定时任务，保留原来的下次执行时间。',
         input: object({ id: { type: 'string' } }, ['id']),
+        output: runOutput,
         http: ['POST', '/api/schedule/tasks/:id/run'], agent: 'approve',
         targets: ({ id }) => {
           const task = tasks.find((one) => one.id === id && visible(one));
@@ -1303,10 +1348,11 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'schedule.remove', about: '按编号取消定时任务。成员只能取消自己约的任务。',
         input: object({ id: { type: 'string' } }, ['id']),
-        http: ['DELETE', '/api/schedule/tasks/:id'], agent: true,
+        http: ['DELETE', '/api/schedule/tasks/:id'], agent: true, reach: 'any',
+        targets: ({ id }) => [found(id).topicId ?? []].flat(),
         run({ id }, { member }) {
           const task = found(id);
-          if (member && task.by !== member.id) throw new HttpError(403, '这个定时任务不是你约的');
+          if (ordinary(member) && task.by !== member!.id) throw new HttpError(403, '这个定时任务不是你约的');
           tasks = tasks.filter((other) => other !== task);
           notices.removeKey('schedule:' + id);
           changed();
@@ -1319,7 +1365,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         http: ['DELETE', '/api/schedule/topics/:topicId/pending'], agent: true, topic: 'topicId', reach: 'own', named: true,
         run({ topicId }, { member }) {
           topicFor(topicId);
-          return clearPending((row) => row.topicId === topicId && (!member || row.by === member.id));
+          return clearPending((row) => row.topicId === topicId && (!ordinary(member) || row.by === member!.id));
         },
       }));
       ctx.effect(entry.op({
@@ -1381,7 +1427,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         properties: {
           at: { type: ['number', 'string'] as const, description: '提醒时间，毫秒时间戳或日期时间字符串' },
           beforeMinutes: { type: 'number' as const, description: '提前多少分钟提醒（0 为开始时；全天事项按开始日 09:00 算）' },
-          targets: { type: 'array' as const, items: { type: 'string' as const }, description: '主题提醒的收件人（@ 名或成员编号，仅归属主题的事项可用）' },
+          targets: { type: 'array' as const, items: { type: 'string' as const, member: true as const }, description: '主题提醒的收件人（@ 名或成员编号，仅归属主题的事项可用）' },
           content: { type: 'string' as const, description: '自定义提醒文案（选填）' },
         },
         additionalProperties: false,
@@ -1445,7 +1491,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!parsed) return undefined;
         if (parsed.targets?.length) {
           if (topicId === undefined) throw new ArgsError('全局日程提醒不支持指定主题收件人');
-          parsed.targets = resolveRemindTargets(parsed.targets);
+          parsed.targets = resolveRemindTargets(parsed.targets, topicId);
           a2a.checkTargets(topicId, parsed.targets);
         }
         if (existing?.sentAt !== undefined && parsed.at === existing.at) {
@@ -1471,6 +1517,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           : readEventSpan({ allDay: nextAllDay, startDate: patch.startDate, endDate: patch.endDate, start: patch.start, end: patch.end });
         return { span, changed: eventSpanChanged(previous, span) };
       };
+      /** Whose an event is once changed. */
+      const reminderBy = (remind: unknown, member: Caller['member'], event: CalendarEvent) => remind ? changedBy(member, event) : event.by;
       const eventSpanFields = (span: EventSpan) => span.allDay
         ? { allDay: true as const, startDate: span.startDate, endDate: span.endDate }
         : { allDay: false as const, start: span.start, end: span.end };
@@ -1483,6 +1531,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           key: { type: 'string', description: '按幂等键精确查找' },
           ...search,
         }),
+        output: array(eventOutput),
         http: ['GET', '/api/schedule/events'], topic: 'topic', agent: true,
         run({ from, to, key, topic, scope, q }, caller) {
           const keep = wantedEvent({ topic, scope, q, key }, caller);
@@ -1503,6 +1552,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'schedule.event_create', about: '新建通用日程事项（单日/跨多日或时间段），可选提醒；传入 key 时按 key 幂等更新。成员可在当前主题直接写入。',
         input: object(eventFields, ['title']),
+        output: eventOutput,
         http: ['POST', '/api/schedule/events'], agent: true, topic: 'topicId', reach: 'own',
         targets: ({ key, topicId }) => {
           const existing = key ? events.find((one) => one.key === key) : undefined;
@@ -1521,11 +1571,11 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (member) {
             if (!topicId) throw new ArgsError('成员创建的日程事项必须归属一个主题（不能为全局事项）');
             if (!a2a.worksIn(topicId, member.id)) throw new ArgsError('你不在该主题的成员里，不能为该主题创建日程事项');
-            if (existing && !approved && existing.by !== member.id) {
+            if (existing && !approved && existing.by !== member.id && ordinary(member)) {
               throw new HttpError(403, '该 key 对应的日程事项不是你创建的，不能直接覆盖');
             }
           }
-          normalizeEventRemind(
+          const remind = normalizeEventRemind(
             args.remind as EventReminderInput | null | undefined,
             span,
             topicId,
@@ -1533,6 +1583,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             existing?.remind,
             eventSpanChanged(existing, span),
           );
+          if (member && args.remind && remind) addressees(member.id, topicId!, { content: remind.content || title, targets: remind.targets });
         },
         approval(args) {
           const span = readEventSpan(args);
@@ -1570,7 +1621,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               ...(ref ? { ref } : {}),
               ...(existing.key ? { key: existing.key } : {}),
               ...(source ?? existing.source ? { source: source ?? existing.source } : {}),
-              by: existing.by,
+              by: reminderBy(args.remind, member, existing),
               ...(remind ? { remind } : {}),
               createdAt: existing.createdAt,
               updatedAt: now,
@@ -1609,6 +1660,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           ...eventFields,
           remind: { ...remindSchema, description: '提醒设置；省略保留原值，传 null 清除提醒' },
         }, ['id']),
+        output: eventOutput,
         http: ['PATCH', '/api/schedule/events/:id'], agent: true, reach: 'own',
         targets: ({ id, topicId }) => {
           const previous = events.find((one) => one.id === id);
@@ -1621,7 +1673,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const previous = foundEvent(args.id);
           if (args.title !== undefined && !args.title.trim()) throw new ArgsError('日程事项标题不能为空');
           if (member) {
-            if (!approved && previous.by !== member.id) {
+            if (!approved && previous.by !== member.id && ordinary(member)) {
               throw new HttpError(403, '这个日程事项不是你创建的，不能修改');
             }
             if (args.topicId === null) throw new ArgsError('成员不能将日程事项改为全局事项');
@@ -1635,7 +1687,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             throw new HttpError(409, `幂等键 ${args.key} 已被其他日程事项使用`);
           }
           const { span, changed: spanChanged } = mergeEventSpan(previous, args);
-          normalizeEventRemind(args.remind as EventReminderInput | null | undefined, span, nextTopicId, Date.now(), previous.remind, spanChanged);
+          const remind = normalizeEventRemind(args.remind as EventReminderInput | null | undefined, span, nextTopicId, Date.now(), previous.remind, spanChanged);
+          if (member && args.remind && remind && nextTopicId) addressees(member.id, nextTopicId, { content: remind.content || previous.title, targets: remind.targets });
         },
         approval(args) {
           const previous = events.find((one) => one.id === args.id);
@@ -1647,7 +1700,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             impact: '更新跨主题日程事项',
           };
         },
-        run(args) {
+        run(args, { member }) {
           const now = Date.now();
           const previous = foundEvent(args.id);
           if ((Object.keys(eventFields) as (keyof typeof eventFields)[]).every((key) => args[key] === undefined)) {
@@ -1671,7 +1724,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             ...(ref ? { ref } : {}),
             ...(key ? { key } : {}),
             ...(source ? { source } : {}),
-            by: previous.by,
+            by: reminderBy(args.remind, member, previous),
             ...(remind ? { remind } : {}),
             createdAt: previous.createdAt,
             updatedAt: now,
@@ -1684,17 +1737,22 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
 
+      const removable = ({ id, key }: { id?: string; key?: string }) => {
+        if (!id && !key) throw new ArgsError('请提供日程事项 id 或 key');
+        const event = id ? events.find((one) => one.id === id) : events.find((one) => one.key === key);
+        if (!event) throw new HttpError(404, '没有这项日程事项');
+        return event;
+      };
       ctx.effect(entry.op({
         name: 'schedule.event_remove', about: '按编号或幂等键删除日程事项。成员只能删除自己在当前主题创建的事项。',
         input: object({ id: { type: 'string', description: '日程事项编号' }, key: { type: 'string', description: '按幂等键删除（用于插件/成员同步撤销）' } }),
-        http: ['DELETE', '/api/schedule/events/:id'], agent: true,
-        run({ id, key }, { member, topicId }) {
-          if (!id && !key) throw new ArgsError('请提供日程事项 id 或 key');
-          const event = id ? events.find((one) => one.id === id) : events.find((one) => one.key === key);
-          if (!event) throw new HttpError(404, '没有这项日程事项');
+        http: ['DELETE', '/api/schedule/events/:id'], agent: true, reach: 'any',
+        targets: (args) => [removable(args).topicId ?? []].flat(),
+        run(args, { member, topicId }) {
+          const event = removable(args);
           if (member) {
             if (event.topicId !== topicId) throw new HttpError(403, '只能删除当前主题的日程事项');
-            if (event.by !== member.id) throw new HttpError(403, '这个日程事项不是你创建的');
+            if (event.by !== member.id && ordinary(member)) throw new HttpError(403, '这个日程事项不是你创建的');
           }
           events = events.filter((one) => one !== event);
           heldEvents.delete(event.id);
@@ -1729,7 +1787,11 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'schedule.day', about: '查看某一天的日程事项、已执行和等待执行的任务。date 用 YYYY-MM-DD。',
         input: object({ date: { type: 'string' }, ...search }, ['date']),
-        http: ['GET', '/api/schedule/day'], agent: true,
+        output: object({
+          date: text, events: array(eventOutput), ran: array(runOutput), more: number,
+          due: array(object({ ...operationOutput, at: number, taskId: text, rule: text }, ['at', 'taskId', 'rule', 'by'])),
+        }, ['date', 'events', 'ran', 'due', 'more']),
+        http: ['GET', '/api/schedule/day'], topic: 'topic', agent: true,
         async run(args, caller) {
           return caller.member ? readDay(args, caller) : (await dayViews.read(queryScope(args)))[0];
         },
@@ -1756,7 +1818,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'schedule.days', about: '查看一段日期内每天还会执行的已启用任务数（同一任务一天只算一次）与覆盖的日程事项数。从 from 到 to，两端都包含，日期用 YYYY-MM-DD。',
         input: object({ from: { type: 'string' }, to: { type: 'string' }, ...search }, ['from', 'to']),
-        http: ['GET', '/api/schedule/days'], agent: true,
+        output: array(object({
+          date: text, tasks: number, events: number, span: { type: 'string', enum: ['start', 'mid', 'end', 'single'] },
+        }, ['date', 'tasks'])),
+        http: ['GET', '/api/schedule/days'], topic: 'topic', agent: true,
         run(args, caller) {
           return caller.member ? readDays(args, caller) : daysViews.read(queryScope(args));
         },

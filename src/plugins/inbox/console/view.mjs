@@ -16,7 +16,7 @@ export default function (ui) {
   function mentionItem(x) {
     const who = whoOf(x.from);
     return Object.assign({}, x, {
-      key: 'm:' + x.messageId, go: 'chat-' + x.topicId + '/' + x.messageId,
+      key: 'm:' + x.messageId, go: ui.topicAddress(x.topicId, x.messageId),
       newsLabel: x.mentioned ? ui.tc('hl.chat.newsMentionWho', who) : who,
       newsBody: x.excerpt || x.content, tone: 'info', readMessageId: x.messageId,
       sig: [ui.lang(), who, x.excerpt, x.content, x.createdAt],
@@ -213,7 +213,7 @@ export default function (ui) {
     const m = memberOf(x.from), val = EDIT.get(key)?.text ?? '', sending = !!SENDING.get(key);
     return { key: key, cardKind: 'mention', who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : x.from.kind === 'system' ? sysLabel() : x.from.id) + ' · ' + plain(x.excerpt, 48), sub: sub(m ? ui.t('forYou') : ui.t('notice'), x.topicId, x.createdAt), full: x.content, topicId: x.topicId, replyTo: x.messageId, seen: true,
       hasInput: true, canReply: true, inputId: 'hl-inb-' + key, inputLabel: ui.t('replyInline'), inputPh: ui.t('replyPh', m ? ' ' + m.name : ''), inputVal: val, sending: sending,
-      go: 'chat-' + x.topicId + '/' + x.messageId, goLabel: ui.t('goMessage'), goMid: x.messageId };
+      go: ui.topicAddress(x.topicId, x.messageId), goLabel: ui.t('goMessage'), goMid: x.messageId };
   }
   function draftRow(d) {
     const key = d.key;
@@ -225,7 +225,7 @@ export default function (ui) {
     const targetMid = d.replyTo || d.quote || '';
     return { key: key, cardKind: 'draft', who: '', icon: 'edit', title: (t ? t.title : d.topicId) + ' · ' + plain(preview, 40), sub: sub(where, d.topicId, d.updatedAt), topicId: d.topicId, replyTo: d.replyTo || '',
       hasInput: true, isDraft: true, inputId: 'hl-inb-' + key, inputLabel: ui.t('editDraft'), inputPh: ui.t('editDraftPh'), inputVal: val, draftSource: source, sending: sending,
-      go: targetMid ? 'chat-' + d.topicId + '/' + targetMid : 'chat-' + d.topicId, goLabel: ui.t('continueEdit'), goReply: d.replyTo || '' };
+      go: ui.topicAddress(d.topicId, targetMid), goLabel: ui.t('continueEdit'), goReply: d.replyTo || '' };
   }
   function noticeRow(n) {
     if (n.isGroup) {
@@ -316,7 +316,7 @@ export default function (ui) {
     if (!content || SENDING.peek(key)) return;
     SENDING.set(key, true); ui.render('drawer');
     const body = { content: content }; if (replyTo) body.replyTo = replyTo;
-    return ui.request('POST', '/api/topics/' + topicId + '/messages', body).then(function () {
+    return ui.request('POST', '/api/topics/' + encodeURIComponent(topicId) + '/messages', body).then(function () {
       EDIT.delete(key);
     }).catch(function (error) { ui.fail(error); }).then(function () {
       SENDING.delete(key); ui.render('drawer');
@@ -357,8 +357,8 @@ export default function (ui) {
           if (d.notice) ui.request('DELETE', '/api/notices/' + d.notice + '?at=' + d.at).catch(function (error) { ui.fail(error); });
         };
         if (d.reply) {
-          const chat = /^chat-([^/]+)(?:\/(.+))?$/.exec(String(d.a || '').replace(/^#/, ''));
-          if (chat) return ui.openTopic(chat[1], { mid: chat[2] || d.reply, openReply: true, after: after });
+          const at = ui.readAddress(d.a);
+          if (at.topicId) return ui.openTopic(at.topicId, { mid: at.mid || d.reply, openReply: true, after: after });
         }
         return ui.go(d.a, after);
       },

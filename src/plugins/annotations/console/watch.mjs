@@ -31,7 +31,7 @@ export function applyAnnotationChange(rows, change, matches) {
 }
 
 export function watchList(api, options) {
-  const { filters, apply, error, signal, listen, lineageIds } = options;
+  const { filters, apply, error, signal, listen, lineageIds, scope: from } = options;
   let latest = 0, rows = [], ready = false, inFlight = false, queued = [], filterKey = '';
   const matches = (card) => {
     const query = filters();
@@ -65,6 +65,9 @@ export function watchList(api, options) {
     }
   };
   listen('annotations', (change) => {
+    /* Of those kept on another host it is only told that something changed. Those of this host come as they are, and are not theirs. */
+    if (change?.op === 'stale' && change.topic === from && (ready || inFlight)) void reload();
+    if (from || change?.op === 'stale') return;
     if (inFlight) queued.push(change);
     if (!ready) return;
     const next = applyAnnotationChange(rows, change, matches);

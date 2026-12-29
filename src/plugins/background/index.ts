@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, Phase, readJson, startChild, visibleInTurn, writeDocuments,
+  address, addressLink, cleanExternalText, elsewhere, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, Phase, readJson, startChild, visibleInTurn, writeDocuments,
 } from 'hostlet/sdk';
 import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Lang, Message, Part, Plugin, SystemTopicRecord } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
@@ -766,6 +766,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         http: ['POST', '/api/jobs'], topic: 'topicId', agent: true,
         tool: { server: JOB_SERVER, name: 'job_start', plugin: ctx.name, eager: true },
         async run({ topicId, memberId, replyTo, ...options }, { member }) {
+          if (elsewhere(topicId)) throw new HttpError(409, '这个主题在另一台宿主上，任务做完的消息发不过去。请在本机的主题里启动');
           const live = member && a2a.live(topicId).find((turn) => turn.memberId === member.id);
           const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
           let targetReply: string | undefined;

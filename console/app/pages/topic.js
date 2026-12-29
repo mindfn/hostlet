@@ -184,7 +184,7 @@ ENGINE_PARTS.deferRender = function (keep, skipTransition) {
   return false;
 };
 function hlMainViewOptions(id) {
-  return hlViewEntries('main', id).map(function (v) { return [v.id, hlMainViewLabel(v.id, id)]; });
+  return hlViewMenu('main', id).map(function (v) { return [v.id, hlMainViewLabel(v.id, id)]; });
 }
 function hlConversationPinned(id) {
   if (!id || HL.topic?.id !== id || S.route !== 'chat') return false;
@@ -244,7 +244,7 @@ VM.hlMainLauncher = function () {
   if (S.route !== 'chat' || !HL.topic) return null;
   const current = hlEffectiveMain();
   return { picker: { label: tc('hl.main.openInMain'), items: hlMainViewOptions().map(function ([id, label]) {
-    return { label: label, act: 'hlMainOpen', args: { k: id }, current: current === id };
+    return { label: label, act: 'hlMainOpen', args: { k: id }, current: current === id, why: hlViewCant(id) };
   }) } };
 };
 A.hlMainOpen = function (d) { S.mainPop = false; hlMainOpen(HL.topic?.id, d && d.k); };
@@ -507,7 +507,8 @@ VM.hlTopicHead = function () {
   const hasLocalMain = hlMainHasLocalOverride(t.id), hasCustomView = !!topic.view?.main;
   return {
     navHidden: navHidden, showHeader: true, hasTopic: true, panelClosed: !navTabOpen('panel'),
-    id: topic.id, title: topic.title, titleEditKey: 'topic-head:' + topic.id, archived: archived, canArchive: topic.archivedAt === null,
+    id: topic.id, title: topic.title, titleEditKey: 'topic-head:' + topic.id, archived: archived, canArchive: topic.archivedAt === null, renameOff: !!hlCant(topic.id, 'topics.update'),
+    pluginIcons: hlTopicIndicators(HL_NAV.state.own(hlNavPath(topic.id))).icons,
     pinned: topic.pinned, pinLabel: topic.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'),
     searchOpen: S.chatSearchOpen, hasChildren: hlNavChild(topic.id),
     main: tabs.open, showTitle: tabs.tabs.length === 1, showMainTabs: tabs.tabs.length > 1, mainPopOpen: !!S.mainPop,
@@ -517,7 +518,7 @@ VM.hlTopicHead = function () {
     resetViewLabel: hasLocalMain && hasCustomView ? tc('hl.head.resetTopicView')
       : hlTopicLocal(t.id)?.snapshot.exists ? tc('hl.head.followTopicView') : tc('hl.head.resetChatView'),
     chatView: t.chatView || 'floors',
-    canSelectMessages: !t.selection && !!hlStreamPlace(t.id) && !!t.messages?.some((m) => hlSelectableMessage(t, m)),
+    canSelectMessages: !t.selection && !t.gone && !!hlStreamPlace(t.id) && !!t.messages?.some((m) => hlSelectableMessage(t, m)),
     timelineView: (t.chatView || 'floors') === 'timeline',
     chatViewLabel: tc((t.chatView || 'floors') === 'timeline' ? 'hl.head.viewFloors' : 'hl.head.viewTimeline')
   };
@@ -551,13 +552,14 @@ VM.hlStream = function () {
   const showWelcome = !archived && !all.length;
   const { greet, intro, available } = showWelcome ? welcome() : { greet: '', intro: '', available: [] };
   /* The stream keeps every floor together; a member is a search condition, not a filter on the conversation. */
-  const items = pdlKeyedList(plan.keys, function (mid) { return hlStreamReadItem(topicId, mid); }, { initialKey: t.reading?.mid });
+  const held = hlGone(t), more = t.more && !held;
+  const items = pdlKeyedList(held ? [] : plan.keys, function (mid) { return hlStreamReadItem(topicId, mid); }, { initialKey: t.reading?.mid });
   return {
-    none: false, hasTopic: true, id: topicId, items: items, empty: !plan.keys.length, more: t.more,
-    earlier: t.more ? { act: 'hlEarlier', loading: !!t.earlierLoading, label: tc('hl.chat.loadEarlier'), loadingLabel: tc('hl.common.loadingShort') } : null,
+    none: false, hasTopic: true, id: topicId, items: items, empty: !items.length, more: more,
+    earlier: more ? { act: 'hlEarlier', loading: !!t.earlierLoading, label: tc('hl.chat.loadEarlier'), loadingLabel: tc('hl.common.loadingShort') } : null,
     channel: true, archived: archived,
-    selection: t.selection ? { count: tc('hl.select.count', selected.length), empty: !selected.length, writable: !archived } : null,
-    needMember: false, fresh: showWelcome && available.length > 0, greet: greet, intro: intro,
+    selection: t.selection && !held ? { count: tc('hl.select.count', selected.length), empty: !selected.length, writable: hlHostsWork(topic) } : null,
+    needMember: false, held: held, fresh: showWelcome && !held && available.length > 0, greet: greet, intro: intro,
     post: true, filtering: false
   };
 };
@@ -619,11 +621,12 @@ VM.hlComposer = function () {
   const quoted = !archived && HU.quote && (t.messages.find(function (m) { return m.id === HU.quote; }) || t.draftTargets?.[HU.quote]);
   const floor = !archived && HU.floor && HU.floor.thread ? hlComposerFloor(t, HU.floor) : null;
   const refs = archived ? [] : hlComposeRefs(t.id);
+  const cant = hlCant(t.id, 'channel.send');
   const routeHint = !archived && !noComposer && typeof hlComposerRoutingState === 'function' ? hlComposerRoutingState(t, HU.floor, HU.quote) : null;
   if (typeof hlComposerHintRemember === 'function') hlComposerHintRemember(routeHint?.sig || '');
   return Object.assign(hlComposerModel({
     key: 'composer', draft: t, inputId: HL_COMPOSE_INPUT, label: tc('hl.composer.label'), inputAct: 'hlCompose', sendAct: 'send',
-    sending: t.draft?.sending || HU.newSending,
+    sending: t.draft?.sending || HU.newSending, cant: cant,
     on: { enter: 'send' }, lanes: true, running: live.length > 0, refs: refs,
     hasReferences: !!quoted || !!refs.length || !!floor, hasQuote: !!quoted,
     quoteLabel: quoted ? tc('hl.composer.quotePrefix', quoted.from.kind === 'member' ? name(quoted.from.id) : who(hlFrom(quoted.from), 'text'), hlLine(quoted.gist || quoted.content, 40)) : '',
@@ -631,7 +634,7 @@ VM.hlComposer = function () {
     placeholder: floor ? tc('hl.composer.floorPh', floor.head) : tc('hl.composer.placeholder'),
     routeHint: routeHint
   }), { compose: !archived && !noComposer, dockKey: 'hl-dock-full',
-    showJump: !archived && (t.messages.length > 0 || live.length > 0),
+    showJump: !t.gone && !archived && (t.messages.length > 0 || live.length > 0),
     runners: hlRunners(live, name), notices: hlNewsItems(t) });
 };
 /* Combined projection kept for navigation/trajectory tests that inspect the whole chat state at once. */
@@ -707,7 +710,7 @@ function hlEarlier(t = HL.topic) {
   if (t.earlierPromise) return t.earlierPromise;
   const before = t.before, view = t.chatView || 'floors';
   t.earlierLoading = true;
-  const req = hlFetch('GET', '/api/topics/' + t.id + '/messages?view=' + view + '&before=' + before + '&summary=true').then(function (page) {
+  const req = hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages?view=' + view + '&before=' + before + '&summary=true').then(function (page) {
     if (t.earlierPromise !== req || t.before !== before || (t.chatView || 'floors') !== view) return t.more;
     hlSyncChanged(t);
     const byId = new Map(hlVisibleMessages(page).map(function (m) { return [m.id, m]; }));
@@ -743,7 +746,7 @@ A.hlChatViewToggle = function () {
   t.earlierLoading = false;
   t.viewSwitch?.controller.abort();
   const req = t.viewSwitch = { mode: next, controller: new AbortController() };
-  return hlFetch('GET', '/api/topics/' + t.id + '/messages?view=' + next + '&summary=true', undefined, req.controller.signal).then(function (page) {
+  return hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages?view=' + next + '&summary=true', undefined, req.controller.signal).then(function (page) {
     if (HL.topic !== t || t.viewSwitch !== req) return;
     t.messages = hlVisibleMessages(page);
     t.before = hlPageCursor(page, next);

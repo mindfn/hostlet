@@ -2,5 +2,14 @@
   "channel.send: targets[] member changed": "Resolve targets in the destination topic, including external URIs and topic-scoped handles, instead of the global member table.",
   "topics.update: defaultMember removed": "Replaced by routing ({ mode: 'recent' } | { mode: 'fix', target }); data migration v3 drops the old field (Clowder-AI Air routing RFC).",
   "hostlet/sdk: type WordParagraph removed": "The viewer retired fragmented, run-level DOCX editing in favor of in-place layout segment editing.",
-  "files.save: runs removed": "The viewer retired fragmented, run-level DOCX editing; files.save now takes text, segments (DOCX), or cells (XLSX)."
+  "files.save: runs removed": "The viewer retired fragmented, run-level DOCX editing; files.save now takes text, segments (DOCX), or cells (XLSX).",
+  "schedule.create: notify.targets[] member changed": "Resolve reminder recipients in the destination topic, including its external participants.",
+  "schedule.update: notify.targets[] member changed": "Resolve reminder recipients in the destination topic, including its external participants.",
+  "schedule.event_create: remind.targets[] member changed": "Resolve reminder recipients in the destination topic, including its external participants.",
+  "schedule.event_update: remind.targets[] member changed": "Resolve reminder recipients in the destination topic, including its external participants.",
+  "topics.update: parentId scope changed": "Only the joining host owns this field when its topic is remote. Local topic updates are unchanged.",
+  "topics.update: tags scope changed": "Only the joining host owns this field when its topic is remote. Local topic updates are unchanged.",
+  "topics.update: pinned scope changed": "Only the joining host owns this field when its topic is remote. Local topic updates are unchanged.",
+  "topics.update: view scope changed": "Only the joining host owns this field when its topic is remote. Local topic updates are unchanged.",
+  "plans.list: summary projection changed": "Declare summary as an optional display hint for older hosts. No accepted input changes."
 }

@@ -199,10 +199,8 @@ let hlSubClient = '', hlSubSaid = '', hlSubOpened = '', hlSubGate = null, hlSubO
 /* The topic a pushed scope belongs to, as the host works it out (scopeTopic in src/core/push.ts). */
 function hlScopeTopic(scope) {
   scope = String(scope ?? '');
-  if (scope.startsWith('top_') && !scope.includes('=')) return scope;
-  if (!scope.includes('=')) return '';
-  const params = new URLSearchParams(scope), id = params.get('topicId') ?? params.get('id');
-  return id?.startsWith('top_') ? id : '';
+  const params = new URLSearchParams(scope), named = scope.includes('=') ? ['topicId', 'id', 'topic'].map(function (key) { return params.get(key) ?? ''; }) : [scope];
+  return named.find(function (id) { return id.startsWith('top_') || webAway(id) === id && id; }) ?? '';
 }
 function hlSubscriptionWanted() {
   const topics = new Set(), events = new Set(HL_EVENTS.names());
@@ -234,10 +232,10 @@ const HL_EVENTS = hlPushStream(hlSubscribeSoon);
 onRender(function () { hlSubscribe(); });
 let hlLocalFilePickerOpen = false;
 let hlBrowserFilePickerSeq = 0;
-async function hlPickFileSources({ title, accept = '', multiple = false } = {}, signal) {
+async function hlPickFileSources({ title, accept = '', multiple = false, bytes = false } = {}, signal) {
   if (signal?.aborted) return [];
   const address = location.hash;
-  if (webLocalConsole()) {
+  if (!bytes && webLocalConsole()) {
     if (hlLocalFilePickerOpen) return [];
     hlLocalFilePickerOpen = true;
     try {
@@ -308,6 +306,8 @@ function hlTopicMetaChanged(prev, next) {
     || JSON.stringify(prev.refs) !== JSON.stringify(next.refs)
     || JSON.stringify(prev.members) !== JSON.stringify(next.members);
 }
+/* Whether this host's own work can be put in a topic (offered as a place to file, move or forward something to). */
+function hlHostsWork(topic) { return topic.archivedAt == null && !webAway(topic.id); }
 function hlRememberTopic(topic) {
   const prev = HL.topics.get(topic.id);
   const oldParent = prev?.parentId;
@@ -405,7 +405,8 @@ function hlMsgRemoved(d) {
    reconnect, which may have missed changes, reads what is held once more. Every part of the page shares one cache per
    resource name, and combines resources by id for what it shows.
    spec: `read(scope)` the query; `key(item)` (default `item.id`); `readIds(ids, scope)` a query by ids, which enables
-   `ensure`; `scoped` when the query is asked within a scope (a topic); `resident` for data the shell always shows.
+   `ensure`; `scoped` when the query is asked within a scope (a topic); `byTopic: false` when what is pushed of it also
+   comes without the page looking at that topic (see ScopedSpec); `resident` for data the shell always shows.
    Anything else is kept while some holder says it is in use (a view that is shown) or it was asked for lately; once
    neither holds for a while, the next push or reconnect drops it instead of keeping it in step. */
 const HL_RESOURCES = new Map();
@@ -545,6 +546,7 @@ function hlResource(name, spec, owner = '') {
   /* Its pushes are taken while the page holds some of it (watching), not because it listens to them. */
   HL_EVENTS.listen(name, function (change) {
     if (!change) return;
+    if (change.op === 'stale') return again(change.topic);
     const state = stateFor(change.scope, false);
     if (!state || !alive(scopeOf(change.scope), state)) return;   /* nobody on this page holds that list */
     if (state.inFlight) state.queued.push(change);
@@ -552,13 +554,15 @@ function hlResource(name, spec, owner = '') {
     const prevItems = state.items;
     if (apply(state, change)) notify(state, change, prevItems);
   }, { counted: false, signal: resourceAbort.signal });
-  HL_EVENTS.listen('push.connected', function () {
+  /* What was read is read again: pushes were missed meanwhile. All of it, or only what is of one topic. */
+  const again = function (topic) {
     states.forEach(function (state, k) {
-      if (!alive(k, state)) return;
+      if ((topic && !(def.scoped && hlScopeTopic(state.scope) === topic)) || !alive(k, state)) return;
       if (def.read && state.reading) read(state).catch(function () {});
       else if (def.readIds && state.byKey.size) reread(state).catch(function () {});
     });
-  }, { signal: resourceAbort.signal });
+  };
+  HL_EVENTS.listen('push.connected', function () { again(); }, { signal: resourceAbort.signal });
   const disposeIfUnused = function () {
     if (resource.owner !== null || listeners.size || holders.size) return;
     if (HL_RESOURCES.get(name) !== resource) return;
@@ -589,6 +593,7 @@ function hlResource(name, spec, owner = '') {
     peek: function (scope) { return stateFor(scope, false)?.items || []; },
     ready: function (scope) { ver.get(scopeOf(scope)); return !!stateFor(scope, false)?.ready; },
     load: load,
+    again: again,
     /* Read again on request (a reload the person asked for, or after a failed read). */
     refresh: function (scope) {
       const state = stateFor(scope, true);
@@ -660,7 +665,7 @@ function hlResource(name, spec, owner = '') {
       states.forEach(function (state, k) {
         if (!alive(k, state)) return;
         any = true;
-        const topic = def.scoped ? hlScopeTopic(state.scope) : '';
+        const topic = def.scoped && def.byTopic !== false ? hlScopeTopic(state.scope) : '';
         if (topic) topics.add(topic);
       });
       return any;
@@ -879,11 +884,73 @@ function hlTopicViewAvailability(id) {
    shape and held while that topic is the one open. */
 const HL_TOPIC_ABOUT = hlResource('topic.about', {
   scoped: true, key: function (about) { return about.topic.id; },
-  read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/about').then(function (about) { return [about]; }); },
+  read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/about').then(function (about) { return [about]; }); },
 });
 const HL_TOPIC_CAPS = hlResource('topic.caps', {
-  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/caps'); },
+  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/caps'); },
 });
+/* What can be done on a topic when that is not everything: it is archived, or it lives on another host. */
+const HL_TOPIC_OPS = hlResource('topic.ops', {
+  scoped: true, byTopic: false, key: function () { return 'ops'; },
+  read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/ops').then(function (now) { return [now]; }); },
+});
+/* The tree says of each topic of another host what can be done there, so that is kept in step on every page. It is sent
+   without the page looking at the topic (`byTopic`), which would bring all that is said in it as well. */
+HL_TOPIC_OPS.hold(function (id) { return HL.topic?.id === id || !!webAway(id) && HL.topics.has(id); });
+/* What could be done on a topic of another host when last heard of. Once more can be (its host is reachable again, or
+   opens more of it), what the page shows of it is read again, as after a break of its own connection: of what could not
+   be read, no change was told either. */
+const HL_TOPIC_COULD = new Map();
+/* What is on screen of such a topic stays this long, so that a short break of the connection does not make it flicker. */
+const HL_GONE_AFTER_MS = 10000;
+HL_TOPIC_OPS.on(function (items, change, id) {
+  const t = HL.topic?.id === id ? HL.topic : null, now = items[0], could = HL_TOPIC_COULD.get(id);
+  if (now?.ops && webAway(id)) HL_TOPIC_COULD.set(id, now.ops);
+  if (now?.ops && !now.ops.includes('channel.messages')) {
+    if (t) t.going ??= setTimeout(function () { t.gone = true; if (HL.topic === t) { hlStreamMarkDirty(); render(true); } }, HL_GONE_AFTER_MS);
+  } else if (now && t) {
+    clearTimeout(t.going); t.going = undefined; t.gone = false;
+    if (could && !could.includes('channel.messages') && !t.held) void hlResyncTopic();
+  }
+  if (could && now?.ops?.some(function (op) { return !could.includes(op); })) {
+    HL_RESOURCES.forEach(function (resource) { if (resource !== HL_TOPIC_OPS) resource.again(id); });
+    plugAgain(id);
+  }
+  hlFillHeld();
+  if (t) { hlStreamMarkDirty(); hlRunTouchAll(); hlReadViewed(); }
+  render(true);
+});
+/* A topic on screen that was opened without its messages is opened again once they can be read, unless another is on its
+   way: that one takes its place. */
+function hlFillHeld() {
+  const t = HL.topic;
+  if (hlHeldBack(t) && !HL_TOPIC_OPEN) hlSelectTopic(t.id, function () { render(true); });
+}
+function hlHeldBack(topic) { return !!topic?.held && !hlCant(topic.id, 'channel.messages'); }
+/* Why the conversation of the open topic is not shown; '' while it is. Whatever the reason, it reads the same. */
+function hlGone(t) {
+  const why = hlCant(t.id, 'channel.messages');
+  if (!why || !t.gone && (t.messages?.length || Object.keys(t.live ?? {}).length)) return '';
+  return hlTopicOps(hlTopic(t.id)) ? tc('hl.cant.unreachable') : why;
+}
+/* What is held of that for a topic; nothing when all can be done there. */
+function hlTopicOps(topic) { return topic && (webAway(topic.id) || topic.archivedAt != null) ? HL_TOPIC_OPS.list(topic.id)[0] : undefined; }
+/* Why an operation cannot be done on a topic now; '' when it can. The one place the console decides this. Until the
+   answer is here the operation is held back, so that nothing is offered and then taken away. Registered as a read, so
+   that whatever was drawn from an answer is drawn again when the answer changes. */
+function hlCant(id, op) {
+    const topic = hlTopic(id);
+    /* The topic itself is in the tree of this host, whatever can be done in it. */
+    if (!topic || op === 'topics.get' || (!webAway(id) && topic.archivedAt == null)) return '';
+    const now = hlTopicOps(topic);
+    if (now && (!now.ops || now.ops.includes(op))) return '';
+    if (!webAway(id)) return tc('hl.cant.archived');
+    return tc(!now ? 'hl.cant.asking' : now.reachable ? 'hl.cant.closed' : 'hl.cant.unreachable');
+}
+/* Declared as `guard: [name, operation]` on a menu item, a button or an entry: about the open topic (a message, a view), or
+   about the topic the row or the menu is of. */
+PDL_GUARDS.hereOp = function (row, op) { return hlCant(HL.topic?.id, op); };
+PDL_GUARDS.topicOp = function (row, op) { return hlCant(row.id, op); };
 function hlTopicAbout(id) {
   if (!id || !HL_TOPIC_ABOUT.ready(id)) return null;
   return HL_TOPIC_ABOUT.list(id)[0] || null;
@@ -943,7 +1010,7 @@ function hlParticipantsRead(topic) {
   topic.participantsTimer = null;
   topic.participantsDirty = false;
   const reading = topic.participantsReading = {};
-  return hlFetch('GET', '/api/topics/' + topic.id + '/participants')
+  return hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/participants')
     .catch(function () { return null; })
     .then(function (participants) {
       if (HL.topic !== topic || topic.participantsReading !== reading) return;
@@ -1037,7 +1104,7 @@ function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; 
 function hlRunSessionFoldKey(topic, memberId, key) { return hlRunMembersId(topic) + '-' + memberId + '-' + encodeURIComponent(key); }
 function hlTurnSessionPath(topic, memberId, sessionId) {
   const filter = sessionId == null ? '&withoutSession=true' : '&sessionId=' + encodeURIComponent(sessionId);
-  return '/api/topics/' + topic.id + '/turns?memberId=' + encodeURIComponent(memberId) + filter + '&limit=50&summary=true';
+  return '/api/topics/' + encodeURIComponent(topic.id) + '/turns?memberId=' + encodeURIComponent(memberId) + filter + '&limit=50&summary=true';
 }
 function hlRunSessionOpen(topic, participant, key) {
   return S.folds[hlRunSessionFoldKey(topic, participant.memberId, key)] ?? (!!participant.sessionId && key === hlRunSessionKey(participant.sessionId));
@@ -1141,7 +1208,7 @@ function hlTraceMore(topic, key) {
 function hlTraceFull(topic, turnId) {
   const reads = topic.traceFullReads ??= new Map();
   if (!turnId || reads.has(turnId)) return reads.get(turnId);
-  const reading = hlFetch('GET', '/api/topics/' + topic.id + '/turns?detail=true&turnId=' + encodeURIComponent(turnId)).then(function (turns) {
+  const reading = hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/turns?detail=true&turnId=' + encodeURIComponent(turnId)).then(function (turns) {
     if (HL.topic !== topic || reads.get(turnId) !== reading) return;
     const turn = turns[0];
     if (turn) {
@@ -1163,7 +1230,7 @@ function hlRetryPartsRead(topic, message) {
   if (reads.has(message)) return;
   const read = {};
   reads.set(message, read);
-  return hlFetch('GET', '/api/topics/' + topic.id + '/messages/' + encodeURIComponent(message.id)).then(function (full) {
+  return hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/messages/' + encodeURIComponent(message.id)).then(function (full) {
     if (topic.retryPartsReads !== reads || HL.topic !== topic || HL_DELETED.has(message.id) || !topic.messages.includes(message)) return;
     hlUpdateMessage(topic, full);
     hlStreamMarkDirty();
@@ -1202,12 +1269,12 @@ function hlViewedTopic() { return HL.topic && hlStreamVisible(HL.topic.id) ? HL.
 const HL_READS = new Map();
 function hlReadViewed() {
   const id = hlViewedTopic();
-  if (!id || !hlNavUnread(id)) return;
+  if (!id || !hlNavUnread(id) || hlCant(id, 'channel.read')) return;
   const pending = HL_READS.get(id);
   if (pending) { pending.again = true; return; }
   const reading = { again: false };
   HL_READS.set(id, reading);
-  hlFetch('POST', '/api/topics/' + id + '/read', { messageId: null }).then(function () {
+  hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/read', { messageId: null }).then(function () {
     HL_READS.delete(id);
     if (reading.again && id === hlViewedTopic()) hlReadViewed();
   }, function (error) { HL_READS.delete(id); hlFail(error); });
@@ -1286,7 +1353,7 @@ function hlEnsureFloor(t, thread) {
   const reads = t.floorReads ??= new Set();
   if (reads.has(thread)) return;
   reads.add(thread);
-  const path = '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(thread);
+  const path = '/api/topics/' + encodeURIComponent(t.id) + '/messages?thread=' + encodeURIComponent(thread);
   Promise.all([hlFetch('GET', path + '&limit=1&summary=true'),
     hlFetch('GET', path + '&before=' + Number.MAX_SAFE_INTEGER + '&limit=20&summary=true')]).then(function (pages) {
     const page = pages.flat();
@@ -1305,7 +1372,7 @@ function hlEnsureFloor(t, thread) {
 function hlEnsureDraftTarget(t, mid, kind) {
   if (!t || !mid || t.draftTargets?.[mid]) return;
   const draft = t.draft;
-  hlFetch('GET', '/api/topics/' + t.id + '/messages/' + encodeURIComponent(mid)).then(function (msg) {
+  hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages/' + encodeURIComponent(mid)).then(function (msg) {
     if (HL.topic !== t || t.draft !== draft || !msg || HL_DELETED.has(mid)) return;
     (t.draftTargets ||= {})[msg.id] = msg;
     if (kind === 'reply' && HU.floor?.mid === mid) {
@@ -1358,7 +1425,7 @@ function hlQueueTopicDetails(topic, warm) {
     }
     if (topic.participants === undefined && !topic.participantsReading) hlParticipantsRead(topic);
     const turns = topic.turns;
-    hlFetch('GET', '/api/topics/' + topic.id + '/turns?summary=true', undefined, signal).then(function (recent) {
+    hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/turns?summary=true', undefined, signal).then(function (recent) {
       if (signal.aborted || HL.topic !== topic || topic.turns !== turns) return;
       const changed = new Set();
       for (const turn of recent) {
@@ -1502,10 +1569,18 @@ function hlReadTopic(id, chatView, signal) {
   const readChannel = bindSpan(function () {
     if (signal?.aborted) return Promise.resolve(null);
     const writeSeq = hlDraftWriteSeq.get(id) || 0;
-    return Promise.all(['messages?view=' + chatView + '&summary=true', 'state', 'draft'].map(function (name) {
-      return hlFetch('GET', '/api/topics/' + id + '/' + name, undefined, signal);
-    })).then(bindSpan(function (res) {
+    const parts = ['messages?view=' + chatView + '&summary=true', 'state', 'draft'].map(function (name) {
+      return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/' + name, undefined, signal);
+    });
+    return Promise.all(parts).then(function (res) {
       return { res: res, writeSeq: writeSeq };
+    }, bindSpan(async function (error) {
+      /* A topic whose host does not let it be read now still opens, with no messages and the reason. */
+      await record;
+      if (!webAway(id)) throw error;
+      await HL_TOPIC_OPS.refresh(id);
+      if (!hlCant(id, 'channel.messages')) throw error;
+      return { res: [[], { live: [], unread: [], queuedRetries: [] }, await parts[2]], writeSeq: writeSeq, held: true };
     }));
   });
   const channel = drainDraft(readChannel);
@@ -1518,7 +1593,7 @@ function hlReadTopic(id, chatView, signal) {
         const live = {}, messages = hlVisibleMessages(r[0]);
         const finished = new Set(messages.filter(function (m) { return m.status !== 'processing'; }).map(function (m) { return m.turnId; }).filter(Boolean));
         r[1].live.forEach(function (t) { if (!finished.has(t.turnId) && !HL_DELETED.has(t.messageId)) live[t.messageId] = hlMarkDeletedRefs(t); });
-        const topic = { id, chatView, messages, live, unread: hlVisibleUnread(r[1].unread), stalled: hlVisibleStalled(r[1].stalled),
+        const topic = { id, held: !!current.held, chatView, messages, live, unread: hlVisibleUnread(r[1].unread), stalled: hlVisibleStalled(r[1].stalled),
           queuedRetries: hlQueuedRetries(r[1].queuedRetries, live),
           recentContacts: Array.isArray(r[1].recentContacts) ? r[1].recentContacts : null,
           turns: {}, before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
@@ -1580,7 +1655,7 @@ async function hlResyncTopic() {
   const read = t.resync = { from, controller, changed: false };
   const current = function () { return HL.topic === t && S.route === 'chat' && t.resync === read; };
   try {
-    const state = await hlFetch('GET', '/api/topics/' + t.id + '/state?from=' + from + '&view=' + view + '&summary=true', undefined, signal);
+    const state = await hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/state?from=' + from + '&view=' + view + '&summary=true', undefined, signal);
     if (!current()) return;
     if (view === 'floors' && !read.changed) await hlRecheckFloorPages(t, state, from, signal);
     if (!current()) return;
@@ -1709,7 +1784,7 @@ NAV_RESET.push(function (o) { if (!o.popupsOnly) hlCancelTopicOpen(); });
 /* Load the older pages leading back to a selected message. */
 async function hlReadMessageRange(id, from, before, signal, view) {
   const size = 200, history = [], mode = view || 'floors';
-  const path = '/api/topics/' + id + '/messages?view=' + mode + '&before=' + before + '&limit=' + size + '&summary=true';
+  const path = '/api/topics/' + encodeURIComponent(id) + '/messages?view=' + mode + '&before=' + before + '&limit=' + size + '&summary=true';
   while (from < before) {
     const page = await hlFetch('GET', path + '&from=' + from, undefined, signal);
     if (signal.aborted) return;
@@ -1738,7 +1813,7 @@ function hlSelectTopic(id, show) {
     return HL_TOPIC_OPEN.promise;
   }
   hlCancelTopicOpen();
-  if (HL.topic?.id === id && S.route === 'chat') {
+  if (HL.topic?.id === id && S.route === 'chat' && !hlHeldBack(HL.topic)) {
     show(HL.topic, false);
     return Promise.resolve(HL.topic);
   }
@@ -1748,6 +1823,7 @@ function hlSelectTopic(id, show) {
     HL_TOPIC_OPEN = null;
     job.finish?.(true);
     job.show(topic, true);
+    hlFillHeld();   /* Its host may have come back while it was opening without it. */
     return topic;
   }), function (e) {
     if (HL_TOPIC_OPEN === job) { hlCancelTopicOpen(); hlFail(e); }
@@ -1953,6 +2029,7 @@ function hlPushHandlers(es) {
       HL_TOPIC_CACHE.delete(id);
       if (HL_TOPIC_OPEN?.id === id) hlCancelTopicOpen();
       HL.topics.delete(id);
+      HL_TOPIC_COULD.delete(id);
       HL_TOPIC_VER.touch(id);
       HL_TOPIC_VER.touchStruct();
       delete HU.composeRefs[id];

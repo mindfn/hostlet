@@ -3,7 +3,7 @@
 /* Beside the channel: the overview renders the topic's own description; plugin sections register via PDL inserts. */
 function hlTopicLinkRow(ref, canRemove) {
   return {
-    id: ref.topicId, title: ref.path, go: 'chat-' + ref.topicId,
+    id: ref.topicId, title: ref.path, go: webAddress(ref.topicId),
     sub: [ref.note, (ref.summary || '').split(/\r?\n/)[0]].filter(Boolean).join('　· '),
     state: ref.archivedAt != null ? tc('hl.overview.archived') : '',
     canRemove: !!canRemove,
@@ -12,7 +12,7 @@ function hlTopicLinkRow(ref, canRemove) {
 VM.hlOverview = function () {
   const topic = HL.topic && hlTopic(HL.topic.id);
   if (!topic) return { tagChips: [], summary: '', summaryEmpty: '', canEdit: false, canEditSummary: false, editingSummary: false, summaryDraft: '', summarySaving: false, summaryConflict: false, summaryConflictText: '', summaryConflictEmpty: '', parentRows: [], hasParent: false, dirRows: [], refRows: [], hasRefs: false, refsEmpty: '', backrefRows: [], hasBackrefs: false, maintainerMd: '' };
-  const about = hlTopicAbout(topic.id);
+  const gone = hlGone(HL.topic), about = !gone && hlTopicAbout(topic.id);
   const archived = topic.archivedAt != null;
   const summary = about ? (about.summary || '') : '';
   const above = about?.above || [];
@@ -46,7 +46,7 @@ VM.hlOverview = function () {
     summaryConflictText: summaryConflict ? summaryConflict.summary : '',
     summaryConflictEmpty: summaryConflict && !summaryConflict.summary ? tc('hl.overview.summaryEmpty') : '',
     tagChips: topic.tags.map(function (g) { return { id: g, label: g, tag: g }; }),
-    summary: summary, summaryEmpty: about && !summary ? tc('hl.overview.summaryEmpty') : '',
+    summary: summary, summaryEmpty: gone || (about && !summary ? tc('hl.overview.summaryEmpty') : ''),
     parentRows: parentRows, hasParent: parentRows.length > 0,
     dirRows: dirRows,
     refRows: refRows, hasRefs: refRows.length > 0, refsEmpty: !refRows.length ? tc('hl.overview.refsEmpty') : '',
@@ -65,7 +65,7 @@ function hlTopicSetCaps(id) {
 }
 function hlTopicSetCapsRead(id) {
   if (!id) return Promise.resolve([]);
-  return hlFetch('GET', '/api/topics/' + id + '/caps').then(function (caps) {
+  return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/caps').then(function (caps) {
     const list = Array.isArray(caps) ? caps : [];
     if (HU.topicSet && HU.topicSet.id === id) HU.topicSet.caps = list;
     render(true);
@@ -108,6 +108,7 @@ function hlTsTargetFits(topicId, who, memberList) {
 function hlTsDraft(s) {
   const id = s.id, t = hlTopic(id);
   const patch = { title: s.title.trim(), parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members.slice() };
+  if (hlCant(id, 'topics.update')) return { parentId: patch.parentId, tags: patch.tags };
   const curRouting = t.routing?.mode === 'fix' ? { mode: 'fix', target: t.routing.target } : { mode: 'recent' };
   const nextRouting = s.routingMode === 'fix' && hlTsTargetFits(id, s.routingTarget, s.members)
     ? { mode: 'fix', target: s.routingTarget }
@@ -193,7 +194,7 @@ VM.hlTopicSet = function () {
   const hasExternal = hlTopicHasExternal(t.id) || t.visibility === 'local';
   const visibility = s.visibility === 'local' ? 'local' : 'all';
   return {
-    topicId: t.id, open: S.dialog?.kind === 'hlTopicSet',
+    fixed: hlCant(t.id, 'topics.update'), id: t.id, topicId: t.id, open: S.dialog?.kind === 'hlTopicSet',
     optionGroups: (s.groups || []).map(function (group) {
       return { title: group.title, form: Object.assign(cfModel(group), { inline: true }) };
     }),
@@ -716,7 +717,9 @@ function hlPanelReconcile() {
   const id = HL.topic.id, main = hlEffectiveMain(id);
   const visit = hlPanelVisit?.topic === HL.topic ? hlPanelVisit : null;
   const mainLost = visit?.shown?.mainTabs?.some(function (k) { return !hlMainViewAllowed(k, id); });
-  if (mainLost || (S.panel && (S.panel === main || !hlPanelViewAllowed(S.panel, id)))) {
+  const beside = S.panel && navTabs('panel').split;
+  const halfLost = beside && [beside.left, beside.right].some(function (k) { return k && !hlPanelViewAllowed(k, id); });
+  if (mainLost || halfLost || (S.panel && (S.panel === main || !hlPanelViewAllowed(S.panel, id)))) {
     if (visit) hlPanelApplyTopic(id);
     else S.panel = hlPanelFallback(main, id);
   } else if (visit?.pending.some(function (k) {
@@ -785,7 +788,7 @@ function hlOverviewCommitSummary(expectedVersion) {
   edit.saving = true;
   render(true);
   const body = expectedVersion !== undefined ? { text: text, expectedVersion: expectedVersion } : { text: text };
-  return hlFetch('PUT', '/api/topics/' + id + '/summary', body).then(function (r) {
+  return hlFetch('PUT', '/api/topics/' + encodeURIComponent(id) + '/summary', body).then(function (r) {
     if (HU.overviewSummaryEdit === edit) HU.overviewSummaryEdit = null;
     return hlAboutRead(id).then(function () { if (r && r.warning) toast(r.warning, null, 'warn'); });
   }, function (err) {
@@ -835,12 +838,12 @@ A.hlOverviewAddDir = function () {
   const id = HL.topic?.id; if (!id) return;
   return hlDirPick(tc('hl.overview.addDir'), function (path) {
     if (HL.topic?.id !== id) return;
-    return hlFetch('POST', '/api/topics/' + id + '/refs', { path: path }).then(function () { return hlAboutRead(id); }, hlFail);
+    return hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs', { path: path }).then(function () { return hlAboutRead(id); }, hlFail);
   });
 };
 A.hlOverviewRemoveDir = function (d) {
   const id = HL.topic?.id; if (!id || !d.path) return;
-  hlFetch('POST', '/api/topics/' + id + '/refs/remove', { path: d.path }).then(function () { return hlAboutRead(id); }, hlFail);
+  hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs/remove', { path: d.path }).then(function () { return hlAboutRead(id); }, hlFail);
 };
 A.hlOverviewAddRef = async function () {
   const id = HL.topic?.id; if (!id) return;
@@ -862,13 +865,13 @@ A.hlOverviewAddRef = async function () {
     on: function () {
       const topicId = val('hl-ov-ref-topic'); if (!topicId) return false;
       const note = val('hl-ov-ref-note');
-      return hlFetch('POST', '/api/topics/' + id + '/refs', { topicId: topicId, ...(note ? { note: note } : {}) }).then(function () { return hlAboutRead(id); });
+      return hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs', { topicId: topicId, ...(note ? { note: note } : {}) }).then(function () { return hlAboutRead(id); });
     },
   });
 };
 A.hlOverviewRemoveRef = function (d) {
   const id = HL.topic?.id; if (!id || !d.id) return;
-  hlFetch('POST', '/api/topics/' + id + '/refs/remove', { topicId: d.id }).then(function () { return hlAboutRead(id); }, hlFail);
+  hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs/remove', { topicId: d.id }).then(function () { return hlAboutRead(id); }, hlFail);
 };
 /* What a topic uses: its own word, or (taken back) whatever the topic above or the default says. */
 function hlCapTargetId() { return S.dialog?.kind === 'hlTopicSet' && HU.topicSet?.id ? HU.topicSet.id : HL.topic?.id; }
@@ -879,7 +882,7 @@ function hlCapToggle(cap) {
   const id = hlCapTargetId(); if (!id) return;
   const c = hlTopicSetCaps(id).find(function (x) { return x.id === cap; });
   if (c && !c.blockedByPlugin) {
-    return hlFetch('PUT', '/api/topics/' + id + '/caps', { id: c.id, on: !c.on }).then(function () { return hlCapRefresh(id); }, hlFail);
+    return hlFetch('PUT', '/api/topics/' + encodeURIComponent(id) + '/caps', { id: c.id, on: !c.on }).then(function () { return hlCapRefresh(id); }, hlFail);
   }
 }
 A.hlCapToggle = function (d) { return hlCapToggle(d.id); };
@@ -887,7 +890,7 @@ A.hlCapReset = function () {
   const id = hlCapTargetId(); if (!id) return;
   const ids = VM.hlTopicConfig(id).resetIds;
   if (!ids.length) return;
-  return hlFetch('PUT', '/api/topics/' + id + '/caps', { ids: ids, on: null }).then(function () { return hlCapRefresh(id); }, hlFail);
+  return hlFetch('PUT', '/api/topics/' + encodeURIComponent(id) + '/caps', { ids: ids, on: null }).then(function () { return hlCapRefresh(id); }, hlFail);
 };
 A.hlTagAdd = function (d) {
   const id = HL.topic?.id; if (!id) return false;

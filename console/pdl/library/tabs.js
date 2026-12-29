@@ -27,7 +27,7 @@ function pdlPanelEntries(r, others) {
 }
 function rtToolAttrs(k) { return ' data-k="' + h(k) + '"' + (S.editLayout ? ' data-edit="tool"' : ''); }
 /* 菜单里的一项：一行 lrow（小行），放在格子里；行尾一个图钉（固定这一项）。菜单和首页的“最近打开”画同一种行 */
-function rtToolRow(r, k) { const d = VIEW_ENTRIES.get(k), title = pdlText(d.title), about = pdlText(d.about || ''), b = REGION_TABS[r]; return lrow({ layout: 'record', hook: 'ws-tool' + (rtHas(r, k) ? ' open' : ''), rootAttrs: rtToolAttrs(k), act: 'wsTool', data: ' data-k="' + h(k) + '"', headAttrs: ' data-tip="' + h(about) + (rtHas(r, k) ? tc('frame.alreadyOpen') : '') + '"', cur: rtHas(r, k), lead: icon(d.icon, 15), title: h(title), actsHtml: b && b.acts ? pvControls(b.acts(k), {}, {}) : '' }); }
+function rtToolRow(r, k) { const d = VIEW_ENTRIES.get(k), title = pdlText(d.title), about = pdlText(d.about || ''), b = REGION_TABS[r], cant = b?.cant?.(k) || ''; return lrow({ layout: 'record', hook: 'ws-tool' + (rtHas(r, k) ? ' open' : ''), rootAttrs: rtToolAttrs(k), act: 'wsTool', data: ' data-k="' + h(k) + '"', headAttrs: ' data-tip="' + (cant ? h(cant) : h(about) + (rtHas(r, k) ? tc('frame.alreadyOpen') : '')) + '"', cur: rtHas(r, k), disabled: !!cant, lead: icon(d.icon, 15), title: h(title), actsHtml: b && b.acts && !cant ? pvControls(b.acts(k), {}, {}) : '' }); }
 function wsLauncher() {
   const q = S.wsQ.trim().toLowerCase(), r = 'panel', menu = rtMenuItems(r), tool = function (k) { return rtToolRow(r, k); };   /* 菜单里的项和顺序（固定的在前，其余按分组、名字） */
   let body = '';
@@ -45,7 +45,7 @@ function wsLauncher() {
 }
 PDL_COMPONENTS.tabPicker = function (p) {
   return floatHtml({ cls: 'ws-pop ws-launcher', label: p.label, body: '<div class="ws-grid">' + p.items.map(function (item) {
-    return btn(item.label, { act: item.act, data: argAttrs(item.args), current: item.current, link: true, sm: true });
+    return btn(item.label, { act: item.act, data: argAttrs(item.args), current: item.current, why: item.why, link: true, sm: true });
   }).join('') + '</div>' });
 };
 POPUPS['ws.launcher'] = function () { return rtWhen(rtCfg('panel').launcher, 'panel') ? wsLauncher() : ''; };   /* 贴着打开它的按钮：工作台头上的 + */

@@ -91,7 +91,7 @@ function hitOf(doc: RankedDoc, query: string): MemoryHit {
   } : undefined);
   return {
     id: doc.id, kind: doc.kind, state: doc.state, topicId: doc.topicId, path: doc.topicPath.join(' › '),
-    who: doc.who, title: doc.title, text: from + excerpt + (more ? '…' : ''), createdAt: doc.createdAt,
+    who: doc.who, ...(doc.meta?.authorId === undefined ? {} : { authorId: doc.meta.authorId }), title: doc.title, text: from + excerpt + (more ? '…' : ''), createdAt: doc.createdAt,
     where: whereOf(doc.origin, range, query), score: doc.score,
   };
 }
@@ -169,7 +169,7 @@ const exactReasons = {
   broad: '候选过多', busy: '并发检索较多，可稍后重试', connection: '引擎连接中断', author: '按原文作者过滤',
 } as const;
 
-function searchText(result: MemorySearchResult): string {
+function searchText(result: MemorySearchResult, told: (who: string, authorId?: string) => string): string {
   return [
     `检索方式：${result.by}${result.degraded ? `（${exactReasons[result.degraded]}）` : ''}`,
     ...result.hits.map((hit) => {
@@ -178,7 +178,7 @@ function searchText(result: MemorySearchResult): string {
       const stateTag = hit.state !== 'active' ? `state=${hit.state}` : '';
       const title = hit.kind === 'note' || hit.kind === 'message' ? hit.title : '';
       const excerpt = title ? `【${hit.kind === 'message' ? '原消息' : '笔记摘录'}】${hit.text}\n${brief(title, 512)}` : hit.text;
-      return `[${[hit.id, hit.kind, stateTag, day, hit.who, hit.path].filter(Boolean).join(' · ')}] [${label}](${hit.where.url})\n${excerpt}`;
+      return `[${[hit.id, hit.kind, stateTag, day, told(hit.who, hit.authorId), hit.path].filter(Boolean).join(' · ')}] [${label}](${hit.where.url})\n${excerpt}`;
     }),
     ...(!result.hits.length ? [result.partial ? '（已查范围内没有找到）' : '（没有找到）'] : []),
     `${result.partial ? '至少' : '共'} ${result.total} 条，显示 ${result.hits.length} 条（可用 memory_get 读全文或当前版本，或按 author/topicId/kinds/since 收窄）`,
@@ -493,6 +493,8 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
     try { await opts.onRead?.(action, ids, caller.member.id); }
     catch (error) { ctx.runtime.onError(`memory ${action} onRead`, error); }
   }
+  /** An author as agents are told of them: what is found may be the words of somebody outside. */
+  const told = (who: string, authorId?: string) => authorId === undefined ? who : members.toldName(authorId) ?? who;
   registerTool(
     'memory_search',
     '查找消息、资料和笔记。不确定某件事是否发生过时按意图先搜一次，并核对返回结果的 state 与时效。可只传 author 或 topicId 浏览最近记录；scope=topic/subtree 未指定 topicId 时从当前主题起查；用 memory_get 读全文或当前版本。',
@@ -500,7 +502,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
     async ({ query = '', ...searchOpts }: MemorySearchOpts & { query?: string }, caller) => {
       const topicId = searchOpts.topicId ?? (searchOpts.scope === 'topic' || searchOpts.scope === 'subtree' ? caller.topicId : undefined);
       const result = await service.search(query, { ...searchOpts, topicId });
-      const text = searchText(result);
+      const text = searchText(result, told);
       if (query.trim()) void reportRead('search', result.hits.map(hit => hit.id), caller);
       return text;
     },
@@ -514,7 +516,10 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
       if (!result) throw new HttpError(404, '没有这条记忆');
       const { fingerprint: _fingerprint, note, history, ...doc } = result;
       void reportRead('get', [result.id], caller);
-      return note ? { ...note, where: doc.where, history } : doc;
+      if (note) return { ...note, who: told(note.who, note.authorId), where: doc.where, history };
+      const known = <D extends { who: string; meta?: { authorId?: string } }>(one: D): D => ({ ...one, who: told(one.who, one.meta?.authorId) });
+      const { context, ...found } = doc;
+      return { ...known(found), ...(context ? { context: { before: context.before && known(context.before), after: context.after && known(context.after) } } : {}) };
     },
   );
 

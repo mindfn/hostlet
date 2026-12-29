@@ -8,7 +8,7 @@ function hlExportMessages(topic, messages, format) {
       .map((p) => p.summary ? p.title + ' · ' + p.summary : p.title);
     return { by: who(hlFrom(m.from), 'text'), time: new Date(m.createdAt).toLocaleString(),
       text: hlStripMentionMarks([m.content || m.gist, ...receipts].filter(Boolean).join('\n\n')),
-      url: location.origin + '/#chat-' + topic.id + '/' + m.id,
+      url: location.origin + '/#' + webAddress(topic.id, m.id),
       files: (m.attachments || []).map((path) => [hlFileName(path), location.origin + hlFileUrl(path, topic.id)]) };
   });
   const source = tc('hl.select.source');
@@ -105,7 +105,7 @@ A.hlForwardMessages = async function () {
   if (!ids.length) return;
   const topics = await hlTopicCatalogRead().catch(hlFail);
   if (!topics || HL.topic !== t || t.selection !== selection) return;
-  const choices = topics.filter((topic) => topic.id !== t.id && topic.archivedAt == null)
+  const choices = topics.filter((topic) => topic.id !== t.id && hlHostsWork(topic))
     .map((topic) => [topic.id, hlTopicPath(topic.id).map((part) => part.title).join(' › ')]);
   if (!choices.length) return toast(tc('hl.select.noTarget'));
   HU.forward = { fromTopic: t.id, ids: ids, selection: selection, choices: choices, targetTopic: '', targets: [], note: '' };
@@ -117,14 +117,14 @@ A.hlForwardMessages = async function () {
     const targets = (f?.targets || []).filter(function (x) { return pool.has(x); });
     if (!targets.length) { dlgError(tc('hl.select.needRecipient')); return false; }
     const note = f ? f.note : val('hl-forward-note', true);
-    return hlFetch('POST', '/api/topics/' + id + '/relay', { fromTopic: t.id, messageIds: ids, content: note, targets: targets }).then(function () {
+    return hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/relay', { fromTopic: t.id, messageIds: ids, content: note, targets: targets }).then(function () {
       HU.forward = null;
       toast(tc('hl.select.sent', ids.length));
       if (HL.topic === t && t.selection === selection) A.hlSelectDone();
     });
   } });
 };
-function hlPatch(id, body) { return hlFetch('PATCH', '/api/topics/' + id, body); }
+function hlPatch(id, body) { return hlFetch('PATCH', '/api/topics/' + encodeURIComponent(id), body); }
 /* Topic actions come from the page head (the open topic) or from a row's menu in the side list (that row's topic). */
 function hlTid(d) { return (d && d.id) || (HL.topic && HL.topic.id); }
 /* A sub-topic of any topic, from its menu: it is made under that topic and the way down to it opens in the side tree. */
@@ -201,21 +201,21 @@ A.hlTopicTitleSave = function (d) {
 };
 A.hlRename = function (d) {
   const id = hlTid(d), topic = hlTopic(id);
-  if (!topic || topic.archivedAt != null) return;
+  if (!topic || hlCant(id, 'topics.update')) return;
   const rowKey = (hlTopicFiltering() ? 'topic-hit:' : 'topic:') + id;
   if (inlineEditOpen(rowKey)) return;
   if (HL.topic?.id === id) inlineEditOpen('topic-head:' + id);
 };
 A.hlPin = function (d) { const id = hlTid(d); hlPatch(id, { pinned: !hlTopic(id).pinned }).catch(hlFail); };
 /* Archiving and deleting ask nothing: both are undone from the archive and the trash. */
-A.hlArchive = function (d) { return hlFetch('POST', '/api/topics/' + hlTid(d) + '/archive').catch(hlFail); };
-A.hlUnarchive = function (d) { return hlFetch('POST', '/api/topics/' + hlTid(d) + '/unarchive').catch(hlFail); };
+A.hlArchive = function (d) { return hlFetch('POST', '/api/topics/' + encodeURIComponent(hlTid(d)) + '/archive').catch(hlFail); };
+A.hlUnarchive = function (d) { return hlFetch('POST', '/api/topics/' + encodeURIComponent(hlTid(d)) + '/unarchive').catch(hlFail); };
 A.hlDelete = function (d) {
   const id = hlTid(d);
   const inSubtree = function (which) { return hlTopicPath(which).some(function (topic) { return topic.id === id; }); };
   const open = HL.topic?.id;
   const selected = open && inSubtree(open);
-  return hlFetch('DELETE', '/api/topics/' + id).then(function () {
+  return hlFetch('DELETE', '/api/topics/' + encodeURIComponent(id)).then(function () {
     if (!selected || HL.topic?.id !== open) return;
     HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; HU.composeLocal = false;
     return hlNavQuery({ view: 'recent' }).then(function (data) {
