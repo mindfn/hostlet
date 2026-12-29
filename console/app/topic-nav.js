@@ -359,11 +359,18 @@ function hlNavTreePatched(tree) {
     const page = state.pages.get(parent);
     if (!page || page.stale || page.version >= tree.version) continue;
     if (reorderedParent !== undefined && parent === reorderedParent) continue;
+    const wasInPage = page.ids.includes(id);
     const ids = page.ids.filter(function (one) { return one !== id; });
     const view = parent === HL_ARCHIVE_NODE ? 'archive' : 'tree';
     if (current === parent && hlNavAcceptTopic(topic)) {
       ids.push(id);
       ids.sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), view), hlNavOrder(hlTopic(b), view)); });
+    } else if (wasInPage && current === parent && view === 'tree' && page.next) {
+      const wantCount = Math.max(80, page.ids.length);
+      page.next = null;
+      page.stale = true;
+      hlNavReloadParent(parent, tree.version, wantCount);
+      continue;
     }
     hlNavSetPageIds(page, ids);
   }

@@ -14,6 +14,7 @@ body.pdl-dragging .drop-before { box-shadow: 0 -2px 0 0 var(--accent); }
 .tree-drag-slot { position: relative; height: var(--drag-h, var(--row-h-sm)); margin: 1px 0; border-radius: var(--r-m); box-sizing: border-box; pointer-events: none; }
 .tree-drag-slot::before { display: none !important; }
 .tree-drag-slot::after { content: ""; position: absolute; top: 2px; bottom: 2px; left: calc(var(--lr-pad) - var(--sp-xs) + var(--d, 0) * var(--sp-l)); right: var(--sp-xs); border-radius: var(--r-m); border: 1.5px dashed color-mix(in oklab, var(--accent) 62%, transparent); background: color-mix(in srgb, var(--accent-soft) 80%, transparent); transition: left var(--dur-fast) ease-out; }
+.tree-drag-slot[data-hidden="true"]::after { display: none; }
 .lr.tree-drag-ghost { position: fixed; z-index: var(--z-drag); pointer-events: none; margin: 0; border-radius: var(--r-m); background: var(--bg-raised); color: var(--fg-strong); box-shadow: var(--shadow-raised), 0 0 0 1.5px color-mix(in oklab, var(--accent) 55%, transparent); opacity: 0.96; transform: scale(1.01); will-change: top, transform; }
 .lr.tree-drag-ghost[data-layout="tree"] > .lr-head { padding-left: calc(var(--lr-pad) - var(--sp-xs) + var(--d, 0) * var(--sp-l)); gap: var(--sp-xs); min-height: var(--row-h-sm); padding-top: var(--sp-hair); padding-bottom: var(--sp-hair); transition: padding-left var(--dur-fast) ease-out; }
 .lr.tree-drag-ghost > .lr-head > .lr-main { padding-right: 0; }

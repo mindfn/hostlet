@@ -28705,6 +28705,37 @@ test('reorderedParent drops delayed page-2 cursor responses, reloads 80-item bat
   assert.deepEqual(races.map((r: any) => r.n), [81, 81], 'both responseBeforePush and newerPush preserve full 81-item pagination');
   assert.deepEqual(races.map((r: any) => r.stale), [false, false]);
   assert.deepEqual(races.map((r: any) => r.second), ['race_responseBeforePush_k80', 'race_newerPush_k80']);
+
+  // Same-parent single-topic reorder past page.next (e.g. item #79 moved after #80 without rebalance) reloads page 1 instead of dropping #79 off page 1.
+  await nav.run(`(async () => {
+    const pid = 'tail_swap';
+    const base = HL_NAV.treeVersion, v = base + 1;
+    addTopic(pid, { title: pid, parentId: null });
+    const kids = Array.from({ length: 82 }, (_, i) => addTopic(pid + '_k' + i, { title: 'K' + i, parentId: pid, deletedAt: null, order: 1000 + i * 2 }));
+    const page = hlNavPageAt(pid, 1);
+    Object.assign(page, { ids: kids.slice(0, 80).map(k => k.id), loaded: true, version: base, baseVersion: base, next: { at: kids[79].order, id: kids[79].id } });
+    // Swap #78 after #79 without rebalance: #78 gets midpoint order between #79 (1158) and #80 (1160) = 1159 > page.next.at (1158).
+    const moved = { ...hlTopic(kids[78].id), order: kids[79].order + 1 };
+    hlRememberTopic(moved);
+    const updatedSeq = [...kids.slice(0, 78).map(k => hlTopic(k.id)), hlTopic(kids[79].id), moved, ...kids.slice(80).map(k => hlTopic(k.id))];
+    hlFetch = (method, path, body) => {
+      const cur = body.parents[0].cursor;
+      const items = updatedSeq.filter(x => !cur || x.order > cur.at).slice(0, 80).map(t => ({ topic: t, hasChildren: false }));
+      const last = items.at(-1)?.topic;
+      return Promise.resolve({
+        epoch: 'ep1', treeVersion: v, ancestors: [],
+        pages: [{ parent: pid, items, next: last && last !== updatedSeq.at(-1) ? { at: last.order, id: last.id } : null }],
+      });
+    };
+    hlNavTreePatched({ topicId: moved.id, version: v, oldParent: pid, totalDelta: 0, archiveDelta: 0, hasChildren: false, parents: [] });
+    await new Promise(r => setTimeout(r, 40));
+    globalThis.__tailSwap = { n: page.ids.length, last: page.ids.at(-1), next: page.next, stale: !!page.stale };
+  })()`);
+  const tailSwap = nav.value('__tailSwap');
+  assert.equal(tailSwap.n, 80, 'page 1 keeps 80 items instead of shrinking to 79');
+  assert.equal(tailSwap.last, 'tail_swap_k78', 'item moved after #80 remains visible at end of page 1');
+  assert.deepEqual(tailSwap.next, { at: 1159, id: 'tail_swap_k78' });
+  assert.equal(tailSwap.stale, false);
 });
 
 test('EDGE_DRAG touch long-press consumes click before TAP_HOST, sends zero PATCH on in-place release, and cancels on swipe or Escape', async () => {
