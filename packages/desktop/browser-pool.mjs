@@ -40,6 +40,12 @@ export function createBrowserPool({
   let stateRevision = 0;
   let stateTimer = null;
   let stateImmediatePending = false;
+  let lastAgentActivityTs = 0;
+
+  function nextAgentActivityTs() {
+    lastAgentActivityTs = Math.max(Date.now(), lastAgentActivityTs + 1);
+    return lastAgentActivityTs;
+  }
 
   let nextTabId = 1;
   let nextSessionId = 1;
@@ -81,6 +87,9 @@ export function createBrowserPool({
       adoptedByHuman: Boolean(entry.adoptedByHuman),
       ephemeral: Boolean(entry.ephemeral),
       mode: entry.mode,
+      isPopup: Boolean(entry.popupWin),
+      popupOf: entry.popupOf ?? null,
+      popupVisible: Boolean(entry.popupWin && !entry.popupWin.isDestroyed() && entry.popupWin.isVisible?.()),
       devToolsOpen: Boolean(entry.devToolsOpen),
       activeAgent: Boolean(entry.topicId && activeAgentTabs.get(entry.topicId) === entry.tabId),
       lastAgentActivityAt: entry.lastAgentActivityAt || 0,
@@ -90,7 +99,7 @@ export function createBrowserPool({
   function getStateSnapshot() {
     const tabs = [];
     for (const entry of entries.values()) {
-      if (!entry.view || entry.wc.isDestroyed()) continue;
+      if ((!entry.view && !entry.popupWin) || entry.wc.isDestroyed()) continue;
       tabs.push(serializeTab(entry));
     }
     return {
@@ -411,7 +420,7 @@ export function createBrowserPool({
         containerWindow: null,
         pendingCdpInputs: [],
         lastHumanInputAt: 0,
-        lastAgentActivityAt: 0,
+        lastAgentActivityAt: entry.origin === 'agent' ? nextAgentActivityTs() : 0,
         devToolsOpen: false,
         debuggerWired: false,
         attachPromise: null,
@@ -419,14 +428,15 @@ export function createBrowserPool({
       };
       entries.set(popupEntry.tabId, popupEntry);
       wireWebContents(popupEntry);
+      emitState(true);
       if (popupEntry.topicId && bridge?.hasAutoAttachForTopic?.(popupEntry.topicId)) {
         void attachTab(popupEntry).catch(() => {});
       }
     });
 
-    if (entry.view) {
+    if (entry.view || entry.popupWin) {
       const onNavEvent = () => {
-        pushDetachedToolbarState(entry.tabId);
+        if (entry.view) pushDetachedToolbarState(entry.tabId);
         emitState();
       };
       for (const evt of ['did-navigate', 'did-navigate-in-page', 'page-title-updated', 'did-start-loading', 'did-stop-loading']) {
@@ -434,14 +444,18 @@ export function createBrowserPool({
       }
       wc.on('devtools-opened', () => {
         entry.devToolsOpen = true;
-        pushDetachedToolbarState(entry.tabId);
+        if (entry.view) pushDetachedToolbarState(entry.tabId);
         emitState(true);
       });
       wc.on('devtools-closed', () => {
         entry.devToolsOpen = false;
-        pushDetachedToolbarState(entry.tabId);
+        if (entry.view) pushDetachedToolbarState(entry.tabId);
         emitState(true);
       });
+    }
+    if (entry.popupWin) {
+      entry.popupWin.on?.('show', () => emitState(true));
+      entry.popupWin.on?.('hide', () => emitState(true));
     }
 
     wc.once('destroyed', () => {
@@ -553,7 +567,7 @@ export function createBrowserPool({
       containerWindow: null,
       pendingCdpInputs: [],
       lastHumanInputAt: 0,
-      lastAgentActivityAt: origin === 'agent' ? Date.now() : 0,
+      lastAgentActivityAt: origin === 'agent' ? nextAgentActivityTs() : 0,
       devToolsOpen: false,
       debuggerWired: false,
       attachPromise: null,
@@ -771,7 +785,18 @@ export function createBrowserPool({
 
   function popOutTab(tabId) {
     const entry = entries.get(Number(tabId));
-    if (!entry?.view || entry.wc.isDestroyed()) return { ok: false, error: 'Unknown tab' };
+    if (!entry || entry.wc.isDestroyed()) return { ok: false, error: 'Unknown tab' };
+    if (entry.popupWin) {
+      if (entry.popupWin.isDestroyed()) return { ok: false, error: 'Popup closed' };
+      markHumanInteraction(entry.tabId);
+      if (!smoke) {
+        entry.popupWin.show?.();
+        entry.popupWin.focus?.();
+      }
+      emitState(true);
+      return { ok: true, tabId: entry.tabId, mode: 'popup', visible: Boolean(entry.popupWin.isVisible?.() ?? !smoke) };
+    }
+    if (!entry.view) return { ok: false, error: 'Unknown tab' };
     dockOpSeq++;
     markHumanInteraction(entry.tabId);
     attachEntryToDetachedWindow(entry);
@@ -983,7 +1008,7 @@ export function createBrowserPool({
   function recordAgentActivity(entry, { activate = false } = {}) {
     if (!entry || !entry.topicId || entry.wc.isDestroyed()) return;
     const prevActive = activeAgentTabs.get(entry.topicId);
-    entry.lastAgentActivityAt = Date.now();
+    entry.lastAgentActivityAt = nextAgentActivityTs();
     if (activate) activeAgentTabs.set(entry.topicId, entry.tabId);
     const activeChanged = activate && prevActive !== entry.tabId;
     emitState(activeChanged);

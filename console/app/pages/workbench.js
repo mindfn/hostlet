@@ -84,11 +84,15 @@ function hlOpenPreview(input, key) {
   provider.openPreview(input, key);
   return true;
 }
-function webOpenBuiltin(url) {
-  if (S.route !== 'chat' || !HL.topic) return false;
+function webBuiltinTopic() {
+  return S.route === 'chat' && HL.topic?.id ? HL.topic.id : null;
+}
+function webOpenBuiltin(url, topicId) {
+  const targetTopic = topicId !== undefined ? topicId : webBuiltinTopic();
+  if (!targetTopic) return false;
   const provider = hlResourceProvider();
   if (!provider?.openBuiltinUrl) return false;
-  return provider.openBuiltinUrl(url);
+  return provider.openBuiltinUrl(url, targetTopic);
 }
 A.fileOpen = function (d, el) {
   if (!HL.topic || !d.v) return;

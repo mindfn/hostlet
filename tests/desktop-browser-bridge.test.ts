@@ -1276,11 +1276,12 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
         return {};
       },
     });
+    windowOpenHandler: ((details: { url: string }) => { action: string; overrideBrowserWindowOptions?: Record<string, unknown> }) | null = null;
     isDestroyed() { return this.destroyed; }
     isLoading() { return this.loading; }
     getURL() { return this.url; }
     getTitle() { return this.title; }
-    setWindowOpenHandler() {}
+    setWindowOpenHandler(fn: (details: { url: string }) => { action: string; overrideBrowserWindowOptions?: Record<string, unknown> }) { this.windowOpenHandler = fn; }
     async loadURL(u: string) {
       this.url = u;
       this.title = `Title(${u})`;
@@ -1476,4 +1477,170 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
   assert.equal(focusRequests.at(-1)?.tabId, sa.tabId);
   assert.ok(cdp.events.some((e: Record<string, unknown>) => e.method === 'Target.attachedToTarget' && (e.params as { sessionId?: string })?.sessionId === saEntry.sessionId));
   assert.ok(created.targetId);
+
+  // 7. Agent Target.createTarget (no URL) & Page.bringToFront both update activeAgentTabs & strictly increase lastAgentActivityAt.
+  const blankCreated = await cdp.cdp('Target.createTarget', {});
+  const blankEntry = pool.getTabByTargetIdForTopic(blankCreated.targetId, 'top_s3')!;
+  assert.ok(blankEntry, 'blank Target.createTarget must create and attach tab');
+  assert.equal(pool.getActiveAgentTab('top_s3'), blankEntry.tabId, 'blank Target.createTarget must activate new tab');
+  assert.equal(pool.getStateSnapshot().activeAgentTabs['top_s3'], blankEntry.tabId);
+  const blankActTs = blankEntry.lastAgentActivityAt;
+  assert.ok(blankActTs > 0);
+  // Switch back to agentTab via Playwright browser_tabs(select) -> Page.bringToFront!
+  const btfRes = await cdp.cdp('Page.bringToFront', {}, origSessionId);
+  assert.deepEqual(btfRes, {});
+  assert.equal(pool.getActiveAgentTab('top_s3'), agentTab.tabId, 'Page.bringToFront must activate target tab');
+  assert.equal(pool.getStateSnapshot().activeAgentTabs['top_s3'], agentTab.tabId);
+  assert.ok(entry.lastAgentActivityAt > blankActTs, 'activity timestamp must strictly increase');
+});
+
+test('Step 3 background login popup stays hidden on creation, appears in snapshot, and opens original window with opener/CDP intact', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-step3-popup-'));
+  const socketPath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\hostlet-browser-s3pop-${randomBytes(8).toString('hex')}`
+    : join(dir, 'browser.sock');
+  const key = randomBytes(32).toString('hex');
+  const snapshots: Array<Record<string, unknown>> = [];
+
+  class PopupAwareWindow extends EventEmitter {
+    destroyed = false;
+    visible: boolean;
+    shownCount = 0;
+    focusedCount = 0;
+    children = new Set<unknown>();
+    contentView = {
+      addChildView: (v: unknown) => this.children.add(v),
+      removeChildView: (v: unknown) => this.children.delete(v),
+    };
+    webContents?: PopupAwareWebContents;
+    constructor(opts: { show?: boolean } = {}) {
+      super();
+      this.visible = opts.show !== false;
+    }
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible && !this.destroyed; }
+    show() { this.visible = true; this.shownCount++; this.emit('show'); }
+    focus() { this.focusedCount++; }
+    close() { if (!this.destroyed) { this.destroyed = true; this.emit('closed'); } }
+    destroy() { this.close(); }
+    getContentBounds() { return { width: 1280, height: 800 }; }
+  }
+
+  class PopupAwareWebContents extends EventEmitter {
+    destroyed = false;
+    url = 'about:blank';
+    title = '';
+    attached = false;
+    windowOpenHandler: ((details: { url: string }) => { action: string; overrideBrowserWindowOptions?: Record<string, unknown> }) | null = null;
+    navigationHistory = { canGoBack: () => false, canGoForward: () => false, goBack() {}, goForward() {} };
+    debugger = Object.assign(new EventEmitter(), {
+      isAttached: () => this.attached,
+      attach: () => { this.attached = true; },
+      detach: () => { this.attached = false; this.emit('detach'); },
+      sendCommand: async (method: string) => method === 'Target.getTargetInfo'
+        ? { targetInfo: { targetId: `pt-${Math.random().toString(36).slice(2)}`, url: this.url, title: this.title } }
+        : {},
+    });
+    isDestroyed() { return this.destroyed; }
+    isLoading() { return false; }
+    getURL() { return this.url; }
+    getTitle() { return this.title; }
+    setWindowOpenHandler(fn: (details: { url: string }) => { action: string; overrideBrowserWindowOptions?: Record<string, unknown> }) { this.windowOpenHandler = fn; }
+    async loadURL(u: string) { this.url = u; this.title = `T(${u})`; this.emit('did-navigate'); }
+    async loadFile() {}
+    close() { if (!this.destroyed) { this.destroyed = true; this.emit('destroyed'); } }
+  }
+
+  class PopupAwareView {
+    webContents = new PopupAwareWebContents();
+    setBounds() {}
+  }
+
+  const fakeSession = {
+    fromPartition() {
+      return Object.assign(new EventEmitter(), {
+        setPermissionRequestHandler() {},
+        setPermissionCheckHandler() {},
+        setDevicePermissionHandler() {},
+        webRequest: { onBeforeRequest() {} },
+        getUserAgent: () => 'FakeElectron',
+        cookies: { get: async () => [], set: async () => {} },
+        clearStorageData: async () => {},
+        clearCache: async () => {},
+      });
+    },
+  };
+
+  // smoke: false so we verify real background show: false vs explicit show/focus behavior!
+  const pool = createBrowserPool({
+    BaseWindow: PopupAwareWindow,
+    WebContentsView: PopupAwareView,
+    session: fakeSession,
+    shell: { openExternal() {} },
+    here: dir,
+    smoke: false,
+    zh: true,
+    onStateChange: (s: Record<string, unknown>) => snapshots.push(s),
+  });
+  const bridge = createCdpBridge({ pool, key, socketPath });
+  await bridge.start();
+  t.after(async () => {
+    await bridge.close();
+    pool.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const cdp = await connectBridge(socketPath);
+  t.after(() => cdp.close());
+  await cdp.auth({ key, role: 'cdp', topicId: 'top_oauth' });
+  await cdp.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+
+  const parentRes = await cdp.cdp('Target.createTarget', { url: 'https://app.example/signin' });
+  const parentEntry = pool.getTabByTargetIdForTopic(parentRes.targetId, 'top_oauth')!;
+  assert.equal(parentEntry.mode, 'parked');
+  const openDecision = parentEntry.wc.windowOpenHandler!({ url: 'https://idp.example/oauth/authorize' });
+  assert.equal(openDecision.action, 'allow');
+  assert.equal(openDecision.overrideBrowserWindowOptions?.show, false, 'background popup from parked page must NOT steal focus on creation');
+
+  const popupWin = new PopupAwareWindow({ show: Boolean(openDecision.overrideBrowserWindowOptions?.show) });
+  const popupWc = new PopupAwareWebContents();
+  popupWc.url = 'https://idp.example/oauth/authorize';
+  popupWc.title = 'Sign in with IdP';
+  popupWin.webContents = popupWc;
+  parentEntry.wc.emit('did-create-window', popupWin);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Popup stays hidden on creation, yet IS present in getStateSnapshot() for same-topic human owner!
+  assert.equal(popupWin.isVisible(), false);
+  assert.equal(popupWin.shownCount, 0);
+  const snapBefore = pool.getStateSnapshot();
+  const popupTab = snapBefore.tabs.find((x: { mode: string }) => x.mode === 'popup');
+  assert.ok(popupTab, 'hidden background popup must appear in workbench state snapshot');
+  assert.equal(popupTab.topicId, 'top_oauth');
+  assert.equal(popupTab.isPopup, true);
+  assert.equal(popupTab.popupOf, parentEntry.tabId);
+  assert.equal(popupTab.popupVisible, false);
+  assert.equal(popupTab.url, 'https://idp.example/oauth/authorize');
+  assert.ok(popupTab.lastAgentActivityAt > 0, 'Agent popup updates activity timestamp so badge/capsule notifies owner');
+
+  const popupEntry = pool.getEntry(popupTab.tabId)!;
+  const popupSessionId = popupEntry.sessionId;
+  assert.ok(popupSessionId, 'popup auto-attached to topic CDP');
+  assert.equal(pool.dockTab(popupTab.tabId, new PopupAwareWindow(), { x: 0, y: 0, width: 400, height: 300 }).ok, false, 'BrowserWindow popup cannot be docked');
+
+  // Human explicitly opens the original popup window -> preserves exact popupWin, wc, opener & CDP!
+  const opened = pool.popOutTab(popupTab.tabId);
+  assert.equal(opened.ok, true);
+  assert.equal(opened.mode, 'popup');
+  assert.equal(opened.visible, true);
+  assert.equal(popupWin.isVisible(), true);
+  assert.equal(popupWin.shownCount, 1);
+  assert.equal(popupWin.focusedCount, 1);
+  assert.equal(popupEntry.popupWin, popupWin);
+  assert.equal(popupEntry.wc, popupWc);
+  assert.equal(popupEntry.sessionId, popupSessionId);
+  assert.equal(popupEntry.adoptedByHuman, true);
+  await cdp.cdp('Page.enable', {}, popupSessionId);
+  const snapAfter = pool.getStateSnapshot();
+  assert.equal(snapAfter.tabs.find((x: { tabId: number }) => x.tabId === popupTab.tabId)?.popupVisible, true);
 });

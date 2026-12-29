@@ -1094,11 +1094,16 @@ export default function (ui) {
     ui.render([]);
   }
 
+  function pinHumanSelection(topicId, tabId) {
+    const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
+    selectedTabByTopic.set(topicId, tabId);
+    /* Selecting any tab other than the currently active Agent tab (including before any Agent activity exists) pins focus. */
+    humanPinnedByTopic.set(topicId, activeAgentTabId == null || activeAgentTabId !== tabId);
+  }
+
   function applyDesktopFocus({ topicId, tabId }) {
     if (!topicId || tabId == null) return;
-    selectedTabByTopic.set(topicId, Number(tabId));
-    const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
-    humanPinnedByTopic.set(topicId, activeAgentTabId != null && activeAgentTabId !== Number(tabId));
+    pinHumanSelection(topicId, Number(tabId));
     if (ui.topic()?.id === topicId && ui.route().route === 'chat') {
       pendingDesktopFocus = null;
       previewVer.touch(PREVIEW_VIEW_ID);
@@ -1137,32 +1142,33 @@ export default function (ui) {
     void Promise.resolve(api.getState()).then(applyDesktopSnapshot, function () {});
   }
 
-  function openDesktopTopicUrl(url, { replaceBlank = true } = {}) {
+  function openDesktopTopicUrl(url, { replaceBlank = true, topicId } = {}) {
     const api = desktopBrowserApi();
-    const current = ensureTopic();
-    if (!api || !current || !url) return false;
-    const topicId = current.id;
-    const topicTabs = desktopTabsForTopic(topicId);
-    const { selectedId, activeAgentTabId } = resolveDesktopSelection(topicId, topicTabs);
+    const targetTopicId = topicId !== undefined ? topicId : ensureTopic()?.id;
+    if (!api || !targetTopicId || !url) return false;
+    const stillOnTopic = function () { return ui.route().route === 'chat' && ui.topic()?.id === targetTopicId; };
+    const topicTabs = desktopTabsForTopic(targetTopicId);
+    const { selectedId } = resolveDesktopSelection(targetTopicId, topicTabs);
     const selectedTab = topicTabs.find(function (t) { return t.tabId === selectedId; });
     const canReuseBlank = replaceBlank && selectedTab && selectedTab.origin === 'human' && !selectedTab.ephemeral
-      && selectedTab.mode !== 'window' && (!selectedTab.url || selectedTab.url === 'about:blank');
+      && selectedTab.mode !== 'window' && selectedTab.mode !== 'popup' && (!selectedTab.url || selectedTab.url === 'about:blank');
 
     if (canReuseBlank) {
-      if (activeAgentTabId != null && selectedTab.tabId !== activeAgentTabId) humanPinnedByTopic.set(topicId, true);
+      pinHumanSelection(targetTopicId, selectedTab.tabId);
       void Promise.resolve(api.navigate({ tabId: selectedTab.tabId, url })).catch(ui.fail);
-      if (ui.viewOpen(PREVIEW_VIEW_ID)) ui.render([]);
-      else ui.panel.openTab(PREVIEW_VIEW_ID, { from: null });
+      if (stillOnTopic()) {
+        if (ui.viewOpen(PREVIEW_VIEW_ID)) ui.render([]);
+        else ui.panel.openTab(PREVIEW_VIEW_ID, { from: null });
+      }
       return true;
     }
 
-    void Promise.resolve(api.open({ url, topicId })).then(function (res) {
+    void Promise.resolve(api.open({ url, topicId: targetTopicId })).then(function (res) {
       if (!res?.ok || res.tabId == null) return;
-      selectedTabByTopic.set(topicId, res.tabId);
-      if (activeAgentTabId != null && res.tabId !== activeAgentTabId) humanPinnedByTopic.set(topicId, true);
+      pinHumanSelection(targetTopicId, res.tabId);
       previewVer.touch(PREVIEW_VIEW_ID);
       desktopBrowserVer.touch('state');
-      if (ui.topic()?.id === topicId) {
+      if (stillOnTopic()) {
         if (ui.viewOpen(PREVIEW_VIEW_ID)) ui.render([]);
         else ui.panel.openTab(PREVIEW_VIEW_ID, { from: null });
       }
@@ -1207,12 +1213,19 @@ export default function (ui) {
         if (maxAct > (lastSeenAgentActByTopic.get(topicId) || 0)) lastSeenAgentActByTopic.set(topicId, maxAct);
       }
       const isPoppedOut = !!active && active.mode === 'window';
+      const isPopup = !!active && active.mode === 'popup';
+      const pendingPopup = !isPopup
+        ? (topicTabs.find(function (tab) { return tab.mode === 'popup' && !tab.popupVisible && tab.popupOf === active?.tabId; })
+          || topicTabs.find(function (tab) { return tab.mode === 'popup' && !tab.popupVisible; })
+          || null)
+        : null;
       const desktopTabs = topicTabs.map(function (tab) {
         const label = desktopTabLabel(tab);
         const isSelected = !!active && tab.tabId === active.tabId;
         const agentDot = tab.tabId === activeAgentTabId && !isSelected && (tab.lastAgentActivityAt || 0) > 0;
         const tipParts = [label, tab.url && tab.url !== label ? tab.url : ''];
         if (tab.ephemeral) tipParts.push(t('ephemeralNotice'));
+        if (tab.mode === 'popup') tipParts.push(t('openPopup'));
         return {
           tabId: tab.tabId,
           label,
@@ -1220,6 +1233,7 @@ export default function (ui) {
           selected: isSelected,
           ephemeral: !!tab.ephemeral,
           poppedOut: tab.mode === 'window',
+          isPopup: tab.mode === 'popup',
           agentDot,
         };
       });
@@ -1238,10 +1252,13 @@ export default function (ui) {
         empty: !active,
         isEphemeral: !!active?.ephemeral,
         isPoppedOut,
-        canPopOut: !!active && !isPoppedOut,
+        isPopup,
+        hasPendingPopup: !!pendingPopup,
+        pendingPopupTabId: pendingPopup ? pendingPopup.tabId : null,
+        canPopOut: !!active && !isPoppedOut && !isPopup,
         canDevTools: !!active,
         devToolsOpen: !!active?.devToolsOpen,
-        nativeViewport: active && !isPoppedOut ? {
+        nativeViewport: active && !isPoppedOut && !isPopup ? {
           tabId: active.tabId,
           key: 'desktop:' + topicId + ':' + active.tabId,
           title: desktopTabLabel(active),
@@ -1304,21 +1321,21 @@ export default function (ui) {
     const api = desktopBrowserApi();
     if (api && current) {
       const topicId = current.id;
-      const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
       return void Promise.resolve(api.open({ url: 'about:blank', topicId })).then(function (res) {
         if (!res?.ok || res.tabId == null) return;
-        selectedTabByTopic.set(topicId, res.tabId);
-        if (activeAgentTabId != null && res.tabId !== activeAgentTabId) humanPinnedByTopic.set(topicId, true);
+        pinHumanSelection(topicId, res.tabId);
         previewVer.touch(PREVIEW_VIEW_ID);
         desktopBrowserVer.touch('state');
-        if (ui.viewOpen(PREVIEW_VIEW_ID)) {
-          ui.render([]);
-          requestAnimationFrame(function () { ui.focusField('hl-preview-url'); });
-        } else {
-          ui.panel.openTab(PREVIEW_VIEW_ID, {
-            from: null,
-            after: function () { requestAnimationFrame(function () { ui.focusField('hl-preview-url'); }); },
-          });
+        if (ui.route().route === 'chat' && ui.topic()?.id === topicId) {
+          if (ui.viewOpen(PREVIEW_VIEW_ID)) {
+            ui.render([]);
+            requestAnimationFrame(function () { ui.focusField('hl-preview-url'); });
+          } else {
+            ui.panel.openTab(PREVIEW_VIEW_ID, {
+              from: null,
+              after: function () { requestAnimationFrame(function () { ui.focusField('hl-preview-url'); }); },
+            });
+          }
         }
       }, ui.fail);
     }
@@ -1337,11 +1354,7 @@ export default function (ui) {
   actions.hlPreviewSelectTab = function (d) {
     const current = ensureTopic();
     if (!current || d?.tabId == null) return;
-    const tabId = Number(d.tabId);
-    const topicId = current.id;
-    const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
-    selectedTabByTopic.set(topicId, tabId);
-    humanPinnedByTopic.set(topicId, activeAgentTabId != null && activeAgentTabId !== tabId);
+    pinHumanSelection(current.id, Number(d.tabId));
     previewVer.touch(PREVIEW_VIEW_ID);
     desktopBrowserVer.touch('state');
     ui.render([]);
@@ -1369,9 +1382,7 @@ export default function (ui) {
     const topicId = current.id;
     void Promise.resolve(api.openInNormalTab({ tabId: Number(d.tabId) })).then(function (res) {
       if (!res?.ok || res.tabId == null) return;
-      selectedTabByTopic.set(topicId, res.tabId);
-      const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
-      humanPinnedByTopic.set(topicId, activeAgentTabId != null && activeAgentTabId !== res.tabId);
+      pinHumanSelection(topicId, res.tabId);
       previewVer.touch(PREVIEW_VIEW_ID);
       desktopBrowserVer.touch('state');
       ui.render([]);
@@ -1528,7 +1539,7 @@ export default function (ui) {
     fileModel,
     readFile: fileRead,
     openPreview: previewShow,
-    openBuiltinUrl: function (url) { return openDesktopTopicUrl(url); },
+    openBuiltinUrl: function (url, topicId) { return openDesktopTopicUrl(url, { topicId }); },
     cancelPreviewLocation,
     readExternalSelection: previewReadSelection,
     clearExternalSelection: previewClearSelection,

@@ -603,12 +603,39 @@
         {
           "type": "notice",
           "tone": "info",
+          "text": "t:wsWorks.pendingPopupNotice",
+          "when": "$.hasPendingPopup",
+          "action": {
+            "type": "button",
+            "label": "t:wsWorks.openPopup",
+            "act": "plugin:works/hlPreviewPopOut",
+            "args": {
+              "tabId": "$.pendingPopupTabId"
+            }
+          }
+        },
+        {
+          "type": "notice",
+          "tone": "info",
           "text": "t:wsWorks.ephemeralNotice",
           "when": "$.isEphemeral",
           "action": {
             "type": "button",
             "label": "t:wsWorks.openInNormalTab",
             "act": "plugin:works/hlPreviewOpenNormal",
+            "args": {
+              "tabId": "$.activeTabId"
+            }
+          }
+        },
+        {
+          "type": "empty",
+          "text": "t:wsWorks.popupNotice",
+          "when": "$.isPopup",
+          "action": {
+            "type": "button",
+            "label": "t:wsWorks.openPopup",
+            "act": "plugin:works/hlPreviewPopOut",
             "args": {
               "tabId": "$.activeTabId"
             }
@@ -633,7 +660,8 @@
           "when": [
             "$.desktop",
             "!$.nativeViewport",
-            "!$.isPoppedOut"
+            "!$.isPoppedOut",
+            "!$.isPopup"
           ]
         },
         {
@@ -733,6 +761,9 @@
       "devTools": "开发者工具",
       "ephemeralNotice": "临时无痕标签（随 Agent 会话结束自动关闭，不保留登录态）",
       "openInNormalTab": "在普通标签打开",
+      "pendingPopupNotice": "本主题有后台登录或认证弹窗等待处理（已保持与原页关联，未自动抢占焦点）。",
+      "popupNotice": "此标签页为独立登录/认证弹窗（保留与原页的 opener 关联），点击下方按钮显示原弹窗完成操作。",
+      "openPopup": "打开原弹窗",
       "poppedOutNotice": "此标签页已在独立窗口打开，登录态与调试连接保持同步。",
       "desktopEmpty": "输入网址或本机开发服务地址（如 https://example.com 或 http://localhost:5173），然后按回车。",
       "browserName": "浏览器",
@@ -761,6 +792,9 @@
       "devTools": "DevTools",
       "ephemeralNotice": "Temporary incognito tab (auto-closed with the Agent session; not persisted)",
       "openInNormalTab": "Open in normal tab",
+      "pendingPopupNotice": "A background login or auth popup in this topic is ready for you (opener preserved; created without stealing focus).",
+      "popupNotice": "This tab is a standalone login/auth popup with its original window.opener preserved. Click below to show it.",
+      "openPopup": "Open popup window",
       "poppedOutNotice": "This tab is open in a standalone window; session state and CDP remain active.",
       "desktopEmpty": "Enter a web URL or local dev server address (e.g. https://example.com or http://localhost:5173), then press Enter.",
       "browserName": "Browser",

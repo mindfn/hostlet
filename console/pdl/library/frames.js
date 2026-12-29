@@ -275,6 +275,14 @@ PDL_COMPONENTS.nativeViewport = function (p) {
       document.addEventListener('pointerdown', function (e) {
         if (e.target?.closest?.('[data-resize]')) queueMicrotask(function () { nativeViewportSync(false); });
       }, true);
+      /* Native Popover API (e.g. lifted capsules via showPopover/hidePopover) does not mutate data-pops or re-render the page.
+         Both beforetoggle and toggle are non-bubbling, so listen in capture phase on document. */
+      document.addEventListener('beforetoggle', function () {
+        queueMicrotask(function () { nativeViewportSync(false); });
+      }, true);
+      document.addEventListener('toggle', function () {
+        nativeViewportSync(false);
+      }, true);
     }
     if (typeof window !== 'undefined' && window.addEventListener) {
       const afterResize = function () { queueMicrotask(function () { nativeViewportSync(false); }); };

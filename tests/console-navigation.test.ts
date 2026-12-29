@@ -27753,9 +27753,25 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
       appendChild(node) { this.children.push(node); node.remove = () => { this.children = []; }; },
     };
     let hasPops = false;
+    let popoverOpen = false;
+    const docListeners = new Map();
+    const origDocAdd = document.addEventListener?.bind(document);
+    document.addEventListener = (type, fn, opts) => {
+      const cap = opts === true || (opts && opts.capture === true);
+      const list = docListeners.get(type) || [];
+      list.push({ fn, cap });
+      docListeners.set(type, list);
+      origDocAdd?.(type, fn, opts);
+    };
+    const fireDocCapture = (type, event = {}) => {
+      for (const l of docListeners.get(type) || []) {
+        if (l.cap) l.fn(event);
+      }
+    };
     document.hidden = false;
     document.documentElement = document.documentElement || {};
     document.documentElement.hasAttribute = (k) => k === 'data-pops' && hasPops;
+    document.querySelector = (sel) => sel === ':popover-open' ? (popoverOpen ? { matches: () => true } : null) : null;
     document.querySelectorAll = (sel) => sel === '[data-native-viewport]' ? [slotEl] : [];
     document.createElement = (tag) => ({ tagName: tag.toUpperCase(), src: '', className: '', alt: '', draggable: false, remove() {} });
 
@@ -27772,6 +27788,30 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
     ENGINE_PARTS.nativeViewportSync(false);
     await Promise.resolve();
     globalThis.__restoredImg = slotEl.children[0]?.src || null;
+
+    // Native Popover API (e.g. lifted capsule showPopover/hidePopover) drives freeze & restore WITHOUT any page re-render!
+    const freezesBeforePop = __calls.filter((c) => c[0] === 'freeze').length;
+    const docksBeforePop = __calls.filter((c) => c[0] === 'dock').length;
+    popoverOpen = true;
+    fireDocCapture('toggle', { oldState: 'closed', newState: 'open' });
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.__popoverFreezes = __calls.filter((c) => c[0] === 'freeze').length - freezesBeforePop;
+    globalThis.__popoverFrozenImg = slotEl.children[0]?.src || null;
+    popoverOpen = false;
+    fireDocCapture('toggle', { oldState: 'open', newState: 'closed' });
+    await Promise.resolve();
+    globalThis.__popoverRestoreDocks = __calls.filter((c) => c[0] === 'dock').length - docksBeforePop;
+    globalThis.__popoverRestoredImg = slotEl.children[0]?.src || null;
+    // Also verify beforetoggle capture triggers microtask freeze before toggle arrives!
+    const freezesBeforeBT = __calls.filter((c) => c[0] === 'freeze').length;
+    fireDocCapture('beforetoggle', { oldState: 'closed', newState: 'open' });
+    popoverOpen = true;
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.__beforeToggleFreezes = __calls.filter((c) => c[0] === 'freeze').length - freezesBeforeBT;
+    popoverOpen = false;
+    fireDocCapture('toggle', { oldState: 'open', newState: 'closed' });
+    await Promise.resolve();
+
     // Sub-17ms race: overlay opens (slow freeze in flight) then closes before freeze resolves -> must NOT paint stale PNG!
     let releaseSlowFreeze;
     const origFreeze = window.hostletDesktop.browser.freeze;
@@ -27801,8 +27841,14 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
   assert.equal(nav.run('__frozenAttr'), 'true');
   assert.equal(nav.run('__frozenImg'), 'data:image/png;base64,QUJD');
   assert.equal(nav.run('__restoredImg'), null);
+  assert.equal(nav.run('__popoverFreezes'), 1, 'native popover toggle open must trigger freeze without page re-render');
+  assert.equal(nav.run('__popoverFrozenImg'), 'data:image/png;base64,QUJD');
+  assert.equal(nav.run('__popoverRestoreDocks'), 1, 'native popover toggle close must restore live dock without page re-render');
+  assert.equal(nav.run('__popoverRestoredImg'), null);
+  assert.equal(nav.run('__beforeToggleFreezes'), 1, 'beforetoggle capture must freeze in microtask before paint');
   assert.equal(nav.run('__staleRaceImg'), null, 'superseded async freeze must not paint stale PNG');
   assert.equal(nav.run('__docksAfterPopPush'), 0, 'popped-out window state push must never trigger re-dock');
+
   // 6. Focus handoff from detached window back to topic opens preview on requested tab.
   nav.run(`__pushState({
     revision: 7, dockedTabId: null, activeAgentTabs: {},
@@ -27813,6 +27859,111 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
   nav.run(`navTabs('panel').open = false; __pushFocus({ topicId: 'top_a', tabId: 9 });`);
   assert.equal(nav.run('hlViewOpen("preview")'), true);
   assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 9);
+
+  // 7. Human manually selects a tab BEFORE any Agent activity exists -> pin MUST survive when Agent later opens/selects tabs!
+  nav.run(`
+    HL.topic = { id: 'top_b', messages: [], live: {} };
+    S.route = 'chat';
+    navTabs('panel').open = true;
+    __pushState({
+      revision: 8, dockedTabId: null, activeAgentTabs: {},
+      tabs: [
+        { tabId: 20, topicId: 'top_b', url: 'https://human1.example/', title: 'H1', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 21, topicId: 'top_b', url: 'https://human2.example/', title: 'H2', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+      ],
+    });
+    A['plugin:works/hlPreviewSelectTab']({ tabId: 20 });
+    // Now first Agent activity arrives in top_b (blank new tab 22): must NOT steal focus from human tab 20!
+    __pushState({
+      revision: 9, dockedTabId: null, activeAgentTabs: { top_b: 22 },
+      tabs: [
+        { tabId: 20, topicId: 'top_b', url: 'https://human1.example/', title: 'H1', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 21, topicId: 'top_b', url: 'https://human2.example/', title: 'H2', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 22, topicId: 'top_b', url: 'about:blank', title: '', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 4000 },
+      ],
+    });
+  `);
+  const vmPreAgentPin = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmPreAgentPin.activeTabId, 20, 'human manual selection before first Agent activity must stay pinned');
+  assert.equal(vmPreAgentPin.desktopTabs.find((t: { tabId: number }) => t.tabId === 22).agentDot, true);
+  // Clicking the active Agent tab 22 unpins -> subsequent Agent switch (e.g. Page.bringToFront to tab 23) auto-follows!
+  nav.run(`
+    A['plugin:works/hlPreviewSelectTab']({ tabId: 22 });
+    __pushState({
+      revision: 10, dockedTabId: null, activeAgentTabs: { top_b: 23 },
+      tabs: [
+        { tabId: 20, topicId: 'top_b', url: 'https://human1.example/', title: 'H1', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 22, topicId: 'top_b', url: 'about:blank', title: '', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 4000 },
+        { tabId: 23, topicId: 'top_b', url: 'https://agent-selected.example/', title: 'Selected', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 5000 },
+      ],
+    });
+  `);
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 23, 'unpinned spectator follows Agent bringToFront/select');
+
+  // 8. Hidden background login popup appears in ws.preview notice + popup tab view and opens original popup via popOut!
+  nav.run(`
+    __pushState({
+      revision: 11, dockedTabId: null, activeAgentTabs: { top_b: 23 },
+      tabs: [
+        { tabId: 23, topicId: 'top_b', url: 'https://agent-selected.example/', title: 'App', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', isPopup: false, popupOf: null, popupVisible: false, devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 5000 },
+        { tabId: 24, topicId: 'top_b', url: 'https://idp.example/oauth', title: 'IdP Login', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'popup', isPopup: true, popupOf: 23, popupVisible: false, devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 5001 },
+      ],
+    });
+  `);
+  const vmParentWithPopup = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmParentWithPopup.hasPendingPopup, true);
+  assert.equal(vmParentWithPopup.pendingPopupTabId, 24);
+  nav.run("A['plugin:works/hlPreviewSelectTab']({ tabId: 24 })");
+  const vmPopupSelected = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmPopupSelected.isPopup, true);
+  assert.equal(vmPopupSelected.nativeViewport, null);
+  nav.run("A['plugin:works/hlPreviewPopOut']({ tabId: 24 })");
+  await flushConsolePromises();
+  assert.ok(JSON.parse(nav.run('JSON.stringify(__calls)') as string).some((c: [string, { tabId?: number }]) => c[0] === 'popOut' && c[1]?.tabId === 24));
+
+  // 9. External link clicked in Topic A keeps Topic A ownership even if user switches to Topic B before /api/console/browser/open returns (and does NOT pull UI back)!
+  await nav.run(`(async () => {
+    HL.topic = { id: 'top_a', messages: [], live: {} };
+    S.route = 'chat';
+    navTabs('panel').open = false;
+    globalThis.navigator = Object.assign({}, globalThis.navigator || {}, { userActivation: { isActive: true } });
+    let resolveFetch;
+    globalThis.fetch = () => new Promise((r) => {
+      resolveFetch = () => r({ ok: true, json: async () => ({ open: 'builtin' }) });
+    });
+    const opensBefore = __calls.filter((c) => c[0] === 'open').length;
+    const opening = webOpenExternal(new URL('https://secret-from-a.example/doc'));
+    // User immediately switches to Topic B before fetch returns!
+    HL.topic = { id: 'top_b', messages: [], live: {} };
+    navTabs('panel').open = false;
+    resolveFetch();
+    await opening;
+    await Promise.resolve();
+    const addedOpens = __calls.filter((c) => c[0] === 'open').slice(opensBefore);
+    globalThis.__raceOpen = addedOpens[0]?.[1] || null;
+    globalThis.__raceTopicAfter = HL.topic.id;
+    globalThis.__racePreviewOpenOnB = hlViewOpen('preview');
+
+    // Also clicking from System/Settings -> switching to Topic B before fetch returns -> standalone (topicId: null), NEVER Topic B!
+    go('system');
+    let resolveSettingsFetch;
+    globalThis.fetch = () => new Promise((r) => {
+      resolveSettingsFetch = () => r({ ok: true, json: async () => ({ open: 'builtin' }) });
+    });
+    const opensBeforeSettings = __calls.filter((c) => c[0] === 'open').length;
+    const openingFromSettings = webOpenExternal(new URL('https://from-settings.example/'));
+    go('chat');
+    HL.topic = { id: 'top_b', messages: [], live: {} };
+    resolveSettingsFetch();
+    await openingFromSettings;
+    await Promise.resolve();
+    globalThis.__settingsRaceOpen = __calls.filter((c) => c[0] === 'open').slice(opensBeforeSettings)[0]?.[1] || null;
+  })()`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__raceOpen)') as string), { url: 'https://secret-from-a.example/doc', topicId: 'top_a' }, 'link clicked in Topic A must stay bound to Topic A even after switching to B');
+  assert.equal(nav.run('__raceTopicAfter'), 'top_b', 'must not pull user back from Topic B');
+  assert.equal(nav.run('__racePreviewOpenOnB'), false, 'must not open preview on Topic B');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__settingsRaceOpen)') as string), { url: 'https://from-settings.example/', topicId: null }, 'link clicked in Settings must stay standalone even after switching to Topic B');
+
   const ops = JSON.parse(nav.run('JSON.stringify(__calls.map(c => c[0]))') as string) as string[];
   assert.ok(ops.includes('dock'));
   assert.ok(ops.includes('freeze'));
