@@ -40,9 +40,19 @@
   #file-actions > div { position: absolute; inset: calc(100% + 5px) 0 auto auto; z-index: 6; min-inline-size: 9rem; padding: 4px; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 7px; box-shadow: var(--shadow-raised); }
   #file-actions button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; text-align: start; border: 0; white-space: nowrap; }
   #file-actions button:disabled { opacity: .5; cursor: default; }
-  #file-status { flex: none; padding: 5px 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
+  #file-status:not([hidden]) { display: flex; align-items: center; gap: 10px; flex: none; padding: 5px 12px; color: var(--fg-muted); border-bottom: 1px solid var(--line); background: var(--bg-raised); font-size: 13px; }
+  #file-status-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #file-status-save { flex: none; font: inherit; font-size: 12px; font-weight: 500; padding: 2px 10px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent-soft); color: var(--accent); cursor: pointer; white-space: nowrap; }
+  #file-status-save:hover:not(:disabled) { background: var(--accent); color: var(--bg-raised); }
+  #file-status-save:disabled { opacity: .5; cursor: default; }
   #file-editor { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
   #file-editor textarea { box-sizing: border-box; width: 100%; height: 100%; resize: none; padding: 9px; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 6px; font: 13px/1.65 var(--font-mono); }
+  #stage.docx-editing .hl-docx-seg { border-radius: 2px; box-decoration-break: clone; -webkit-box-decoration-break: clone; outline: 1px dashed rgba(23, 94, 138, 0.28); outline-offset: 1px; cursor: text; }
+  #stage.docx-editing .hl-docx-seg:hover { background: rgba(23, 94, 138, 0.08); }
+  #stage.docx-editing .hl-docx-seg:focus { outline: 2px solid #175e8a; background: rgba(23, 94, 138, 0.06); }
+  #stage.docx-editing .hl-docx-seg.hl-docx-dirty { background: rgba(163, 119, 52, 0.16); outline-color: rgba(163, 119, 52, 0.55); }
+  #stage.docx-editing .hl-docx-seg:empty { display: inline-block; min-inline-size: 1.5ch; vertical-align: top; }
+  #stage.docx-editing a { cursor: default; }
   #sheet-picker { max-inline-size: 8rem; }
   #pos, #sheet-rows { white-space: nowrap; }
   #stage { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
@@ -84,6 +94,13 @@
   .sheet thead th:first-child { inset-inline-start: 0; z-index: 3; }
   .sheet td { min-inline-size: 3em; max-inline-size: 28ch; background: var(--bg-raised); white-space: pre-wrap; overflow-wrap: anywhere; }
   .sheet td.number { text-align: end; font-variant-numeric: tabular-nums; }
+  .sheet.sheet-editing td[data-editable="1"] { cursor: cell; }
+  .sheet.sheet-editing td[data-editable="1"]:hover { background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-raised)); }
+  .sheet.sheet-editing td[data-editable="1"]:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .sheet.sheet-editing td[data-lock] { background: color-mix(in srgb, var(--bg-code) 65%, var(--bg-raised)); color: var(--fg-muted); cursor: not-allowed; }
+  .sheet.sheet-editing td.cell-dirty { background: color-mix(in srgb, var(--warn) 18%, var(--bg-raised)); }
+  .sheet.sheet-editing td.cell-active { padding: 0; }
+  .sheet .cell-input { display: block; box-sizing: border-box; width: 100%; min-width: 6ch; min-height: 1.8em; margin: 0; padding: .25em .5em; border: 2px solid var(--accent); border-radius: 0; background: var(--bg-raised); color: var(--fg); font: inherit; resize: none; outline: none; }
   #note { display: flex; gap: 6px; min-width: 0; color: var(--fg-muted); font-size: 12px; }
   #note span:empty { display: none; }
   #notice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -133,7 +150,7 @@
   </details>
 </header>
 <div id="document-tools"></div>
-<div id="file-status" role="status" hidden></div>
+<div id="file-status" role="status" hidden><span id="file-status-text"></span><button type="button" id="file-status-save" hidden></button></div>
 <div id="stage"></div>
 <div id="viewer-loading" role="status" aria-live="polite" hidden>
   <div class="viewer-loading-card">
@@ -731,7 +748,7 @@ function cellText(value) {
 }
 
 const SHEET_ROW_LIMIT = 2000;
-function showSheet(view, rows) {
+function showSheet(view, rows, sheetIndex = 0) {
   view.replaceChildren();
   const count = rows.length;
   $('sheet-rows').textContent = count + ' 行' + (count > SHEET_ROW_LIMIT ? ' · 显示前 ' + SHEET_ROW_LIMIT + ' 行' : '');
@@ -743,6 +760,7 @@ function showSheet(view, rows) {
   const columns = Math.max(...preview.map((row) => row.length));
   const table = element(view, 'table');
   table.className = 'sheet';
+  table.dataset.sheetIndex = String(sheetIndex);
   const head = element(element(table, 'thead'), 'tr');
   element(head, 'th').setAttribute('aria-label', '行号');
   for (let col = 0; col < columns; col++) element(head, 'th', columnName(col)).scope = 'col';
@@ -753,6 +771,9 @@ function showSheet(view, rows) {
     for (let col = 0; col < columns; col++) {
       const value = row[col];
       const cell = element(line, 'td', cellText(value));
+      cell.dataset.ref = columnName(col) + (index + 1);
+      cell.dataset.row = String(index + 1);
+      cell.dataset.col = String(col + 1);
       if (typeof value === 'number') cell.className = 'number';
     }
   }
@@ -864,6 +885,8 @@ async function readContent(url, as, loading) {
   return bytes.buffer;
 }
 
+let xlsxState = null, docxState = null;
+
 async function showSpreadsheet(content, ext, loading) {
   let sheets, source;
   if (ext === 'xlsx') {
@@ -882,21 +905,26 @@ async function showSpreadsheet(content, ext, loading) {
   }
   const view = element(stage, 'div');
   if (source !== undefined) sourceMode(view, source, '表格');
+  if (ext === 'xlsx') xlsxState = { view, sheets, page: 1 };
   if (sheets.length < 2) {
-    showSheet(view, sheets[0]?.data ?? []);
+    showSheet(view, sheets[0]?.data ?? [], 0);
     return;
   }
   const picker = $('sheet-picker');
+  picker.replaceChildren();
   for (const [index, sheet] of sheets.entries()) {
     const page = index + 1;
     element(picker, 'option', sheet.sheet).value = page;
   }
   picker.hidden = false;
   picker.onchange = () => goPage(Number(picker.value));
-  await pager(sheets.length, (page) => {
+  await pager(sheets.length, async (page) => {
+    fileEditor?.beforeSheetChange?.();
     picker.value = page;
-    showSheet(view, sheets[page - 1].data);
+    if (xlsxState) xlsxState.page = page;
+    showSheet(view, sheets[page - 1].data, page - 1);
     stage.scrollTo(0, 0);
+    await fileEditor?.onSheetChanged?.(page - 1);
   });
 }
 
@@ -1097,9 +1125,9 @@ let mediaReady, sourceReady = false;
    Commands that arrive before the document is shown wait for it, so the first link always counts. */
 let linkShown, linkMuted = false, scrollCommand, scrollFrame = 0;
 const linkWaiting = [];
-/* Text is edited in a textarea that scrolls by itself. */
+/* Text is edited in a textarea that scrolls by itself; Office in-place editing scrolls with #stage. */
 function linkScroller() {
-  if (fileEditor?.active) return $('file-editor').querySelector(':scope > textarea');
+  if (fileEditor?.active && !$('file-editor').hidden) return $('file-editor').querySelector(':scope > textarea') ?? $('file-editor');
   return stage.querySelector(':scope > .pdf-scroll') ?? stage;
 }
 function scrollRatio() {
@@ -1165,6 +1193,8 @@ if (!standalone) {
 }
 async function renderViewer({ content, open: { renderer }, ...view }, loading) {
   mdArticleState = null;
+  xlsxState = null;
+  docxState = null;
   anchorRoot = stage;
   $('title').textContent = view.title;
   if (renderer === 'commit') element(stage, 'pre', (await readContent(content, 'json', loading)).text);
@@ -1233,6 +1263,7 @@ async function renderViewer({ content, open: { renderer }, ...view }, loading) {
         return data;
       }),
     ]);
+    docxState = { content, buffer };
     await window.docx.renderAsync(buffer, stage);
   } else if (renderer === 'pptx') {
     await showPptx(content, loading);
@@ -1273,6 +1304,41 @@ try {
         fileEditor = documentEdit({
           topic, resource, view, words, windowWithDrafts: draftOwner,
           onMode: () => { documentTools?.update(); positionQuote(); },
+          office: {
+            async getDocxBuffer(forceRefetch) {
+              if (!docxState) return null;
+              if (!forceRefetch && docxState.buffer) return docxState.buffer;
+              const response = await fetch(docxState.content, { cache: 'no-store' });
+              if (!response.ok) throw new Error('读取文件失败（' + response.status + '）');
+              docxState.buffer = await response.arrayBuffer();
+              return docxState.buffer;
+            },
+            async renderDocxBuffer(buffer) {
+              const top = stage.scrollTop, left = stage.scrollLeft;
+              await window.docx.renderAsync(buffer, stage);
+              stage.scrollTop = top;
+              stage.scrollLeft = left;
+            },
+            async restoreDocxRead() {
+              if (!docxState?.buffer) return;
+              const top = stage.scrollTop, left = stage.scrollLeft;
+              await window.docx.renderAsync(docxState.buffer, stage);
+              stage.scrollTop = top;
+              stage.scrollLeft = left;
+              documentTools?.update();
+            },
+            activeSheetIndex() {
+              return xlsxState ? xlsxState.page - 1 : 0;
+            },
+            restoreSheetRead() {
+              if (!xlsxState) return;
+              const top = stage.scrollTop, left = stage.scrollLeft;
+              showSheet(xlsxState.view, xlsxState.sheets[xlsxState.page - 1]?.data ?? [], xlsxState.page - 1);
+              stage.scrollTop = top;
+              stage.scrollLeft = left;
+              documentTools?.update();
+            },
+          },
           async refreshReading() {
             await withLoading(async (reloadLoading) => {
               const current = await readResource(resource, locator);
@@ -1355,7 +1421,7 @@ function revealRange(range) {
   return opened;
 }
 async function restoreLocator(locator, status = $('reference-status'), { scroll: move = true } = {}) {
-  fileEditor?.read();
+  await fileEditor?.read();
   const page = Number.isInteger(locator.page) && locator.page > 0 ? locator.page : undefined;
   const time = Number.isFinite(locator.time) && locator.time >= 0 ? locator.time : undefined;
   const hasText = typeof locator.text === 'string' && !!locator.text;

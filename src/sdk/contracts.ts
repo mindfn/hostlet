@@ -920,10 +920,39 @@ export interface ResourceView {
   open: OpenTarget;
 }
 
-export type DocumentChange = { text: string };
-type EditModel = { format: 'text'; text: string };
+export type DocxSegment = { index: number; text: string };
+type DocxSplitPiece = { kind: 't'; index: number; start: number; end: number } | { kind: 'br'; start: number; end: number };
+type DocxSegmentMark =
+  | { kind: 'run'; rStart: number; firstText: string; drops?: number[]; prefix?: string }
+  | { kind: 'split'; rStart: number; rEnd: number; rpr?: [number, number]; items: DocxSplitPiece[]; firstText: string; prefix?: string }
+  | { kind: 'split-part'; firstText: string }
+  | { kind: 'empty-p'; start: number; end: number; empty: boolean; rpr?: [number, number]; prefix?: string };
+
+export type XlsxCellValue = string | number | boolean | null;
+export type XlsxCellChange = { sheet: number; ref: string; value: XlsxCellValue };
+type XlsxCellLock = 'formula' | 'date' | 'richText' | 'error' | 'complex';
+type XlsxSheetEditModel = {
+  index: number;
+  name: string;
+  protected: boolean;
+  hasFormulas: boolean;
+  truncated: boolean;
+  rowLimit: number;
+  merges: string[];
+  formulaRanges: string[];
+  locked: Record<string, XlsxCellLock>;
+  textFormatRefs: string[];
+  rawValues: Record<string, string | number | boolean>;
+};
+
+export type EditReadOptions = { sheet?: number };
+export type DocumentChange = { text?: string; segments?: DocxSegment[]; cells?: XlsxCellChange[] };
+type EditModel =
+  | { format: 'text'; text: string }
+  | { format: 'docx'; part: string; segments: DocxSegment[]; marks: DocxSegmentMark[] }
+  | { format: 'xlsx'; sheetCount: number; sheet: XlsxSheetEditModel };
 export interface FileEditor {
-  read(bytes: Buffer): EditModel | Promise<EditModel>;
+  read(bytes: Buffer, options?: EditReadOptions): EditModel | Promise<EditModel>;
   apply(bytes: Buffer, change: DocumentChange): Buffer | Promise<Buffer>;
 }
 
