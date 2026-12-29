@@ -29,9 +29,13 @@
     ],
     "files": [
       "main.mjs",
+      "browser-pool.mjs",
+      "cdp-bridge.mjs",
+      "cdp-policy.mjs",
       "listening.mjs",
       "paste-image.mjs",
       "preload.cjs",
+      "smoke-browser.mjs",
       "browser/**"
     ],
     "mac": {

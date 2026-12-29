@@ -1,0 +1,898 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+// @ts-expect-error The desktop shell is plain JavaScript without types.
+import { createBrowserPool } from '../packages/desktop/browser-pool.mjs';
+// @ts-expect-error The desktop shell is plain JavaScript without types.
+import { createCdpBridge } from '../packages/desktop/cdp-bridge.mjs';
+import {
+  canonicalPath,
+  cdpCookieToElectron,
+  CONTROL_OP_ALLOWLIST,
+  electronCookieToCdp,
+  insideCanonicalRoot,
+  insideFileRoot,
+  isAllowedChildTarget,
+  isAllowedPageUrl,
+  isAllowedSubresourceUrl,
+  MAX_UNIX_SOCKET_BYTES,
+  PERSIST_BROWSER_PARTITION,
+  resolveBrowserSocketPath,
+  ROOT_COMMAND_ALLOWLIST,
+  ROOT_EVENT_ALLOWLIST,
+  TAB_COMMAND_ALLOWLIST,
+  TAB_EVENT_ALLOWLIST,
+  validatePathsInRoots,
+  validateRootCommand,
+  validateTabCommand,
+// @ts-expect-error The desktop shell is plain JavaScript without types.
+} from '../packages/desktop/cdp-policy.mjs';
+
+interface BridgeClient {
+  auth: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  cdp: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<Record<string, unknown>>;
+  control: (op: string, args?: Record<string, unknown>, rawControlConn?: boolean) => Promise<unknown>;
+  events: Array<Record<string, unknown>>;
+  waitEvent: (pred: (ev: Record<string, unknown>) => boolean, timeoutMs?: number) => Promise<Record<string, unknown>>;
+  close: () => Promise<void>;
+}
+
+function connectBridge(socketPath: string): Promise<BridgeClient> {
+  return new Promise((resolve, reject) => {
+    const sock = connect(socketPath);
+    let buf = '';
+    let nextId = 1;
+    const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+    const events: Array<Record<string, unknown>> = [];
+    const waiters: Array<{ pred: (ev: Record<string, unknown>) => boolean; res: (ev: Record<string, unknown>) => void; timer: NodeJS.Timeout }> = [];
+    let authResolve: ((v: Record<string, unknown>) => void) | null = null;
+    let authReject: ((e: Error) => void) | null = null;
+
+    sock.setEncoding('utf8');
+    sock.on('data', (chunk) => {
+      buf += chunk;
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (msg.type === 'auth_ok' && authResolve) {
+          const r = authResolve;
+          authResolve = authReject = null;
+          r(msg);
+          continue;
+        }
+        if (msg.type === 'auth_error' && authReject) {
+          const r = authReject;
+          authResolve = authReject = null;
+          r(new Error(String(msg.error ?? 'auth_error')));
+          continue;
+        }
+        if (typeof msg.id === 'number' && pending.has(msg.id)) {
+          const entry = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) {
+            const errMsg = typeof msg.error === 'string'
+              ? msg.error
+              : String((msg.error as { message?: unknown }).message ?? msg.error);
+            entry.rej(new Error(errMsg));
+          } else {
+            entry.res(msg.result);
+          }
+          continue;
+        }
+        events.push(msg);
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i].pred(msg)) {
+            const w = waiters.splice(i, 1)[0];
+            clearTimeout(w.timer);
+            w.res(msg);
+          }
+        }
+      }
+    });
+    sock.once('error', (err) => {
+      if (authReject) {
+        const r = authReject;
+        authResolve = authReject = null;
+        r(err);
+      }
+      reject(err);
+    });
+    sock.once('connect', () => {
+      resolve({
+        auth(payload) {
+          return new Promise((res, rej) => {
+            authResolve = res;
+            authReject = rej;
+            sock.write(`${JSON.stringify({ type: 'auth', ...payload })}\n`);
+          });
+        },
+        cdp(method, params = {}, sessionId) {
+          return new Promise((res, rej) => {
+            const id = nextId++;
+            pending.set(id, { res: (v) => res(v as Record<string, unknown>), rej });
+            sock.write(`${JSON.stringify({ id, ...(sessionId ? { sessionId } : {}), method, params })}\n`);
+          });
+        },
+        control(op, args = {}, rawControlConn = false) {
+          return new Promise((res, rej) => {
+            const id = nextId++;
+            pending.set(id, { res, rej });
+            sock.write(`${JSON.stringify({ ...(rawControlConn ? {} : { control: true }), id, op, args })}\n`);
+          });
+        },
+        events,
+        waitEvent(pred, timeoutMs = 5_000) {
+          const existing = events.find(pred);
+          if (existing) return Promise.resolve(existing);
+          return new Promise((res, rej) => {
+            const timer = setTimeout(() => rej(new Error('Timed out waiting for event')), timeoutMs);
+            waiters.push({ pred, res, timer });
+          });
+        },
+        close() {
+          return new Promise((res) => {
+            if (sock.destroyed) return res();
+            sock.once('close', () => res());
+            sock.destroy();
+          });
+        },
+      });
+    });
+  });
+}
+
+interface MockTabEntry {
+  tabId: number;
+  topicId: string | null;
+  origin: 'agent' | 'human';
+  adoptedByHuman: boolean;
+  ephemeral: boolean;
+  partition: string;
+  browserContextId: string | null;
+  mode: string;
+  url: string;
+  title: string;
+  targetInfo: { targetId: string; type: string; title: string; url: string; browserContextId?: string } | null;
+  sessionId: string | null;
+  childSessions: Map<string, { targetId: string | null; type: string; url: string }>;
+  lastHumanInputAt: number;
+  getUrl: () => string;
+  getTitle: () => string;
+}
+
+function makeMockPool() {
+  let bridge: ReturnType<typeof createCdpBridge> | null = null;
+  let nextTabId = 1;
+  let nextSessionId = 1;
+  let nextCtxId = 1;
+  const tabs = new Map<number, MockTabEntry>();
+  const ephemerals = new Map<string, { partition: string; topicId: string; ownerId: number }>();
+  const cookiesByPartition = new Map<string, Array<Record<string, unknown>>>([
+    [PERSIST_BROWSER_PARTITION, []],
+  ]);
+  const sentTabCommands: Array<{ tabId: number; method: string; params: Record<string, unknown>; childSessionId?: string }> = [];
+
+  const addTab = ({ url = 'https://example.com/', topicId = null as string | null, origin = 'agent' as 'agent' | 'human', browserContextId = null as string | null, mode = 'parked' }): MockTabEntry => {
+    const tabId = nextTabId++;
+    const ephemeral = !!browserContextId;
+    const partition = ephemeral ? browserContextId! : PERSIST_BROWSER_PARTITION;
+    const entry: MockTabEntry = {
+      tabId,
+      topicId,
+      origin,
+      adoptedByHuman: !ephemeral && origin === 'human',
+      ephemeral,
+      partition,
+      browserContextId,
+      mode,
+      url,
+      title: `Tab ${tabId}`,
+      targetInfo: null,
+      sessionId: null,
+      childSessions: new Map(),
+      lastHumanInputAt: 0,
+      getUrl() { return entry.url; },
+      getTitle() { return entry.title; },
+    };
+    tabs.set(tabId, entry);
+    return entry;
+  };
+
+  const closeTab = async (entry: MockTabEntry) => {
+    const sid = entry.sessionId;
+    const tid = entry.targetInfo?.targetId ?? null;
+    entry.sessionId = null;
+    entry.childSessions.clear();
+    tabs.delete(entry.tabId);
+    if (sid) bridge?.onTabDetached(entry, sid, tid);
+  };
+
+  const disposeEphemeralContext = (ctxId: string, topicId: string) => {
+    const ctx = ephemerals.get(ctxId);
+    if (!ctx || ctx.topicId !== topicId) return false;
+    ephemerals.delete(ctxId);
+    cookiesByPartition.delete(ctxId);
+    for (const entry of [...tabs.values()]) {
+      if (entry.browserContextId === ctxId) void closeTab(entry);
+    }
+    return true;
+  };
+
+  const disposeEphemeralsForTopic = (topicId: string) => {
+    let count = 0;
+    for (const [ctxId, ctx] of [...ephemerals.entries()]) {
+      if (ctx.topicId === topicId && disposeEphemeralContext(ctxId, topicId)) count++;
+    }
+    return count;
+  };
+
+  const pool = {
+    tabs,
+    ephemerals,
+    cookiesByPartition,
+    sentTabCommands,
+    setBridge(next: ReturnType<typeof createCdpBridge>) { bridge = next; },
+    getVersion() {
+      return { protocolVersion: '1.3', product: 'Chrome/134.0.0.0', revision: 'test', userAgent: 'MockUA', jsVersion: '13.0' };
+    },
+    addTab,
+    listTabsForTopic(topicId: string) {
+      return [...tabs.values()].filter((t) => t.topicId === topicId);
+    },
+    getTabByTargetIdForTopic(targetId: string, topicId: string) {
+      return [...tabs.values()].find((t) => t.topicId === topicId && t.targetInfo?.targetId === targetId) ?? null;
+    },
+    getTabBySessionIdForTopic(sessionId: string, topicId: string) {
+      for (const entry of tabs.values()) {
+        if (entry.topicId !== topicId) continue;
+        if (entry.sessionId === sessionId) return { entry, childSessionId: undefined };
+        if (entry.childSessions.has(sessionId)) return { entry, childSessionId: sessionId };
+      }
+      return null;
+    },
+    async attachTab(entry: MockTabEntry) {
+      if (entry.sessionId && entry.targetInfo) return entry;
+      entry.targetInfo = {
+        targetId: `tgt-${entry.tabId}`,
+        type: 'page',
+        title: entry.title,
+        url: entry.url,
+        ...(entry.browserContextId ? { browserContextId: entry.browserContextId } : {}),
+      };
+      entry.sessionId = `hl-tab-${nextSessionId++}`;
+      bridge?.onTabAttached(entry);
+      return entry;
+    },
+    async createTab(opts: { url: string; topicId: string; browserContextId: string | null; origin: 'agent'; mode: string }) {
+      return addTab(opts);
+    },
+    closeTab,
+    async closeAgentTabsForTopic(topicId: string) {
+      let closed = 0;
+      let kept = 0;
+      for (const entry of [...tabs.values()]) {
+        if (entry.topicId !== topicId) continue;
+        if (entry.ephemeral || (entry.origin === 'agent' && !entry.adoptedByHuman)) {
+          await closeTab(entry);
+          closed++;
+        } else {
+          kept++;
+        }
+      }
+      const disposedEphemerals = disposeEphemeralsForTopic(topicId);
+      return { closed, kept, disposedEphemerals };
+    },
+    async activateTab() {},
+    async createEphemeralContext(topicId: string, ownerId: number) {
+      const id = `ephemeral-${nextCtxId++}`;
+      ephemerals.set(id, { partition: id, topicId, ownerId });
+      cookiesByPartition.set(id, []);
+      return { browserContextId: id };
+    },
+    disposeEphemeralContext,
+    disposeEphemeralsForTopic,
+    disposeEphemeralsByOwner(ownerId: number) {
+      let count = 0;
+      for (const [ctxId, ctx] of [...ephemerals.entries()]) {
+        if (ctx.ownerId === ownerId && disposeEphemeralContext(ctxId, ctx.topicId)) count++;
+      }
+      return count;
+    },
+    listEphemeralContexts(topicId: string) {
+      return [...ephemerals.entries()].filter(([, c]) => c.topicId === topicId).map(([id]) => id);
+    },
+    resolvePartitionForContext(browserContextId: string | null, topicId: string) {
+      if (!browserContextId) return PERSIST_BROWSER_PARTITION;
+      const ctx = ephemerals.get(browserContextId);
+      if (!ctx || ctx.topicId !== topicId) throw new Error(`Unknown browserContextId: ${browserContextId}`);
+      return ctx.partition;
+    },
+    async getCookies(partition: string) {
+      return cookiesByPartition.get(partition) ?? [];
+    },
+    async setCookies(partition: string, cookies: Array<Record<string, unknown>>) {
+      const list = cookiesByPartition.get(partition) ?? [];
+      for (const c of cookies) list.push(c);
+      cookiesByPartition.set(partition, list);
+    },
+    async clearCookies(partition: string) {
+      cookiesByPartition.set(partition, []);
+    },
+    async sendTabCommand(entry: MockTabEntry, method: string, params: Record<string, unknown>, childSessionId?: string) {
+      sentTabCommands.push({ tabId: entry.tabId, method, params, childSessionId });
+      return { forwarded: method, childSessionId: childSessionId ?? null };
+    },
+  };
+  return pool;
+}
+
+test('desktop packaging includes browser bridge modules and adds zero runtime dependencies', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../packages/desktop/package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.dependencies, undefined);
+  for (const required of ['main.mjs', 'browser-pool.mjs', 'cdp-bridge.mjs', 'cdp-policy.mjs', 'smoke-browser.mjs']) {
+    assert.ok(pkg.build.files.includes(required), `packages/desktop/package.json build.files missing ${required}`);
+  }
+});
+
+test('browser socket path handles POSIX 104B limit (including multibyte UTF-8) and Windows named pipes', () => {
+  assert.equal(
+    resolveBrowserSocketPath('/tmp/hl-short', { platform: 'darwin', tmp: '/tmp' }),
+    '/tmp/hl-short/run/browser.sock',
+  );
+  // Long ASCII path triggers short 0700 fallback under tmpdir.
+  const longAscii = `/Users/lang/Library/Application Support/${'very-long-folder-name-'.repeat(4)}hostlet`;
+  const asciiFallback = resolveBrowserSocketPath(longAscii, { platform: 'darwin', tmp: '/tmp' });
+  assert.match(asciiFallback, /^\/tmp\/hl-[0-9a-f]{8}\/b\.sock$/);
+  assert.ok(Buffer.byteLength(asciiFallback, 'utf8') < MAX_UNIX_SOCKET_BYTES);
+
+  // Multibyte CJK path whose JS .length < 100 but UTF-8 byteLength >= 100 also triggers fallback!
+  const cjkPath = `/Users/lang/${'桌面数据目录'.repeat(5)}`;
+  assert.ok(cjkPath.length < 60);
+  assert.ok(Buffer.byteLength(`${cjkPath}/run/browser.sock`, 'utf8') >= MAX_UNIX_SOCKET_BYTES);
+  const cjkFallback = resolveBrowserSocketPath(cjkPath, { platform: 'darwin', tmp: '/tmp' });
+  assert.match(cjkFallback, /^\/tmp\/hl-[0-9a-f]{8}\/b\.sock$/);
+
+  // Windows named pipe with 32 hex chars.
+  const pipe = resolveBrowserSocketPath('C:\\Users\\demo\\AppData\\Roaming\\Hostlet', {
+    platform: 'win32',
+    randomHex: '0123456789abcdef0123456789abcdef',
+  });
+  assert.equal(pipe, '\\\\.\\pipe\\hostlet-browser-0123456789abcdef0123456789abcdef');
+  assert.throws(() => resolveBrowserSocketPath('C:\\x', { platform: 'win32', randomHex: 'too-short' }));
+});
+
+test('all CDP command and event allowlists are exact names with zero wildcards and deny unsafe methods', () => {
+  for (const list of [ROOT_COMMAND_ALLOWLIST, TAB_COMMAND_ALLOWLIST, ROOT_EVENT_ALLOWLIST, TAB_EVENT_ALLOWLIST, CONTROL_OP_ALLOWLIST]) {
+    assert.ok(list.size > 0);
+    for (const entry of list) {
+      assert.equal(typeof entry, 'string');
+      assert.ok(!entry.includes('*'), `Wildcard entry forbidden in allowlist: ${entry}`);
+    }
+  }
+
+  for (const dangerousRoot of [
+    'Target.getTargets', 'Target.attachToTarget', 'Target.attachToBrowserTarget', 'Target.exposeDevToolsProtocol',
+    'Browser.grantPermissions', 'Browser.resetPermissions', 'Browser.setWindowBounds', 'Security.setIgnoreCertificateErrors',
+    'SystemInfo.getInfo', 'FileSystem.getDirectory', 'Page.navigate',
+  ]) {
+    assert.equal(validateRootCommand(dangerousRoot, {}).ok, false, `root should reject ${dangerousRoot}`);
+  }
+
+  for (const dangerousTab of [
+    'Target.getTargets', 'Target.attachToTarget', 'Target.attachToBrowserTarget', 'Target.createTarget',
+    'Target.setDiscoverTargets', 'Target.exposeDevToolsProtocol', 'Browser.getVersion', 'Browser.grantPermissions',
+    'SystemInfo.getInfo', 'FileSystem.getDirectory', 'Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies',
+    'Network.getCookies', 'Network.setCookie', 'Security.setIgnoreCertificateErrors', 'Page.futureUnknownMethod',
+  ]) {
+    assert.equal(validateTabCommand(dangerousTab, {}).ok, false, `tab should reject ${dangerousTab}`);
+  }
+
+  // URL, child target and cookie scheme boundaries.
+  assert.equal(isAllowedPageUrl('https://example.com/a'), true);
+  assert.equal(isAllowedPageUrl('http://localhost:3000/'), true);
+  assert.equal(isAllowedPageUrl('about:blank'), true);
+  for (const badUrl of ['hostlet://app/', 'file:///etc/passwd', 'chrome://settings', 'devtools://devtools', 'javascript:alert(1)', 'data:text/html,hi']) {
+    assert.equal(isAllowedPageUrl(badUrl), false, `page url should reject ${badUrl}`);
+    assert.equal(validateTabCommand('Page.navigate', { url: badUrl }).ok, false);
+    assert.equal(validateRootCommand('Target.createTarget', { url: badUrl }).ok, false);
+  }
+  assert.equal(isAllowedSubresourceUrl('data:image/png;base64,AA=='), true);
+  assert.equal(isAllowedSubresourceUrl('hostlet://app/api/topics'), false);
+  assert.equal(isAllowedSubresourceUrl('file:///etc/passwd'), false);
+  assert.equal(validateTabCommand('Fetch.continueRequest', { requestId: '1', url: 'hostlet://app/' }).ok, false);
+  assert.equal(validateTabCommand('Target.setAutoAttach', { autoAttach: true, flatten: false }).ok, false);
+  assert.equal(validateTabCommand('Target.setAutoAttach', { autoAttach: true, flatten: true }).ok, true);
+
+  assert.equal(isAllowedChildTarget({ type: 'iframe', url: 'https://sub.example.com/' }), true);
+  assert.equal(isAllowedChildTarget({ type: 'iframe', url: 'about:srcdoc' }), true);
+  assert.equal(isAllowedChildTarget({ type: 'page', url: 'https://example.com/' }), false);
+  assert.equal(isAllowedChildTarget({ type: 'iframe', url: 'hostlet://app/' }), false);
+  assert.equal(isAllowedChildTarget({ type: 'worker', url: 'file:///tmp/x.js' }), false);
+
+  assert.throws(() => cdpCookieToElectron({ name: 'a', value: 'b', url: 'hostlet://app/' }));
+  assert.throws(() => cdpCookieToElectron({ name: 'a', value: 'b', url: 'file:///etc/passwd' }));
+  const converted = cdpCookieToElectron({ name: 'sid', value: 'v1', domain: 'example.com', secure: true, sameSite: 'Lax' });
+  assert.equal(converted.url, 'https://example.com/');
+  assert.equal(electronCookieToCdp({ name: 'sid', value: 'v1', domain: 'example.com', path: '/', secure: true, httpOnly: true, session: true, sameSite: 'lax' }).sameSite, 'Lax');
+});
+
+test('file root containment blocks traversal, symlink escapes and respects mounted volume case sensitivity', (suite) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hl-browser-roots-'));
+  suite.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  const topicDir = join(scratch, 'topic');
+  const outsideDir = join(scratch, 'outside');
+  mkdirSync(topicDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const insideFile = join(topicDir, 'ok.txt');
+  const dotdotName = join(topicDir, '..literal');
+  const outsideFile = join(outsideDir, 'secret.txt');
+  writeFileSync(insideFile, 'ok');
+  writeFileSync(dotdotName, 'literal-ok');
+  writeFileSync(outsideFile, 'secret');
+
+  assert.equal(validatePathsInRoots([insideFile], null).ok, false);
+  assert.equal(validatePathsInRoots([insideFile], []).ok, false);
+  assert.equal(validatePathsInRoots([insideFile], [topicDir]).ok, true);
+  assert.equal(validatePathsInRoots([dotdotName], [topicDir]).ok, true);
+  assert.equal(insideFileRoot(dotdotName, topicDir), true);
+  assert.equal(validatePathsInRoots([outsideFile], [topicDir]).ok, false);
+  assert.equal(validatePathsInRoots([join(topicDir, '..', 'outside', 'secret.txt')], [topicDir]).ok, false);
+  assert.equal(validatePathsInRoots([`${insideFile}\0.png`], [topicDir]).ok, false);
+
+  // Exact separator-based canonical comparison NEVER folds case (works identically on Windows, macOS & Linux).
+  assert.equal(insideCanonicalRoot('C:\\casetopic\\secret.txt', 'C:\\CaseTopic', '\\'), false);
+  assert.equal(insideCanonicalRoot('C:\\CaseTopic\\ok.txt', 'C:\\CaseTopic', '\\'), true);
+  assert.equal(insideCanonicalRoot('C:\\CaseTopicEvil\\ok.txt', 'C:\\CaseTopic', '\\'), false);
+  assert.equal(insideCanonicalRoot('D:\\CaseTopic\\ok.txt', 'C:\\CaseTopic', '\\'), false);
+  assert.equal(insideCanonicalRoot('/vol/casetopic/secret.txt', '/vol/CaseTopic', '/'), false);
+  assert.equal(insideCanonicalRoot('/vol/CaseTopic/ok.txt', '/vol/CaseTopic', '/'), true);
+
+  // Real created directories match the actual mounted volume's case-sensitivity semantics.
+  const realUpperDir = join(scratch, 'RealCaseDir');
+  const realLowerDir = join(scratch, 'realcasedir');
+  mkdirSync(realUpperDir, { recursive: true });
+  const upperFile = join(realUpperDir, 'ok.txt');
+  writeFileSync(upperFile, 'upper');
+  if (existsSync(realLowerDir)) {
+    // Case-insensitive volume (e.g. default APFS / NTFS): realpathSync.native resolves both to the same dir.
+    assert.equal(insideFileRoot(join(realLowerDir, 'ok.txt'), realUpperDir), true);
+    assert.equal(canonicalPath(join(realLowerDir, 'ok.txt')), canonicalPath(upperFile));
+  } else {
+    // Case-sensitive volume (e.g. Linux ext4 / case-sensitive APFS or NTFS): two distinct directories stay isolated!
+    mkdirSync(realLowerDir, { recursive: true });
+    const lowerSecret = join(realLowerDir, 'secret.txt');
+    writeFileSync(lowerSecret, 'lower');
+    assert.equal(insideFileRoot(lowerSecret, realUpperDir), false);
+    assert.equal(validatePathsInRoots([lowerSecret], [realUpperDir]).ok, false);
+  }
+
+  const canonicalInside = canonicalPath(insideFile);
+  const uploadCheck = validateTabCommand('DOM.setFileInputFiles', {
+    nodeId: 1,
+    files: [join(topicDir, '.', 'ok.txt')],
+  }, { activeRoots: [topicDir] });
+  assert.equal(uploadCheck.ok, true);
+  assert.deepEqual(uploadCheck.sanitizedParams?.files, [canonicalInside]);
+
+  // Symlink inside topicDir pointing outside MUST be rejected (skip on Windows if unprivileged symlink fails).
+  const linkPath = join(topicDir, 'escape-link.txt');
+  let symlinkCreated = false;
+  try {
+    symlinkSync(outsideFile, linkPath);
+    symlinkCreated = true;
+  } catch { /* Windows without symlink privilege */ }
+  if (symlinkCreated) {
+    assert.equal(validatePathsInRoots([linkPath], [topicDir]).ok, false);
+  }
+});
+
+test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering, call leases, fail-closed downloads and cleanup', async (suite) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hl-cdp-bridge-'));
+  suite.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const topicADir = join(scratch, 'topic-a');
+  const outsideFile = join(scratch, 'outside.txt');
+  mkdirSync(topicADir, { recursive: true });
+  const allowedFile = join(topicADir, 'upload.txt');
+  writeFileSync(allowedFile, 'hello');
+  writeFileSync(outsideFile, 'nope');
+
+  const key = randomBytes(32).toString('base64url');
+  const socketPath = resolveBrowserSocketPath(scratch);
+  const pool = makeMockPool();
+  const bridge = createCdpBridge({ pool, key, socketPath });
+  await bridge.start();
+  suite.after(() => bridge.close());
+
+  // Pre-seed a non-topic standalone human window (topicId: null) and an existing Topic A tab.
+  const nonTopicHuman = pool.addTab({ url: 'https://private.example/', topicId: null, origin: 'human', mode: 'window' });
+  const tabA = pool.addTab({ url: 'https://a.example/', topicId: 'top_a', origin: 'agent', mode: 'parked' });
+  const tabB = pool.addTab({ url: 'https://b.example/', topicId: 'top_b', origin: 'agent', mode: 'parked' });
+
+  // 1. Auth failures: bad key, missing topicId, bad role.
+  const bad = await connectBridge(socketPath);
+  await assert.rejects(() => bad.auth({ key: 'wrong', role: 'cdp', topicId: 'top_a' }), /Forbidden/);
+  await bad.close();
+
+  const missingTopic = await connectBridge(socketPath);
+  await assert.rejects(() => missingTopic.auth({ key, role: 'cdp' }), /topicId/);
+  await missingTopic.close();
+
+  // 2. Concurrent Topic A and Topic B connections.
+  const clientA = await connectBridge(socketPath);
+  const clientB = await connectBridge(socketPath);
+  suite.after(async () => { await clientA.close(); await clientB.close(); });
+  await clientA.auth({ key, role: 'cdp', topicId: 'top_a' });
+  await clientB.auth({ key, role: 'cdp', topicId: 'top_b' });
+
+  await clientA.cdp('Target.setAutoAttach', { autoAttach: true, flatten: true });
+  await clientB.cdp('Target.setAutoAttach', { autoAttach: true, flatten: true });
+
+  const attachedA = await clientA.waitEvent((e) => e.method === 'Target.attachedToTarget');
+  const attachedB = await clientB.waitEvent((e) => e.method === 'Target.attachedToTarget');
+  const sidA = String((attachedA.params as { sessionId: string }).sessionId);
+  const sidB = String((attachedB.params as { sessionId: string }).sessionId);
+
+  // Zero duplicate attachedToTarget events; Topic A never sees Topic B or nonTopicHuman.
+  assert.equal(clientA.events.filter((e) => e.method === 'Target.attachedToTarget').length, 1);
+  assert.equal(clientB.events.filter((e) => e.method === 'Target.attachedToTarget').length, 1);
+  assert.equal(nonTopicHuman.sessionId, null);
+
+  const listA = await clientA.control('listTabs') as Array<{ tabId: number }>;
+  const listB = await clientB.control('listTabs') as Array<{ tabId: number }>;
+  assert.deepEqual(listA.map((t) => t.tabId), [tabA.tabId]);
+  assert.deepEqual(listB.map((t) => t.tabId), [tabB.tabId]);
+
+  // Root Target.getTargetInfo without targetId returns synthetic browser targetInfo (used by Playwright connectOverCDP),
+  // while cross-topic target/session access is denied.
+  const rootInfo = await clientA.cdp('Target.getTargetInfo') as { targetInfo: { type: string } };
+  assert.equal(rootInfo.targetInfo.type, 'browser');
+  await assert.rejects(() => clientA.cdp('Target.getTargetInfo', { targetId: tabB.targetInfo!.targetId }), /Unknown targetId/);
+  await assert.rejects(() => clientA.cdp('Runtime.evaluate', { expression: '1+1' }, sidB), /Unknown sessionId/);
+  const crossClose = await clientA.cdp('Target.closeTarget', { targetId: tabB.targetInfo!.targetId });
+  assert.equal(crossClose.success, false);
+  assert.ok(pool.tabs.has(tabB.tabId));
+
+  // 3. Exact event allowlist & child target filtering.
+  const beforeA = clientA.events.length;
+  bridge.onTabEvent(tabA, 'Page.unregisteredFutureEvent', { secret: 1 });
+  bridge.onTabEvent(tabA, 'Target.attachedToTarget', {
+    sessionId: 'evil-child',
+    targetInfo: { targetId: 'console-tgt', type: 'page', url: 'hostlet://app/' },
+  });
+  bridge.onTabEvent(tabA, 'Target.attachedToTarget', {
+    sessionId: 'evil-iframe',
+    targetInfo: { targetId: 'file-tgt', type: 'iframe', url: 'file:///etc/passwd' },
+  });
+  bridge.onTabEvent(tabA, 'Target.attachedToTarget', {
+    sessionId: 'good-iframe',
+    targetInfo: { targetId: 'oopif-1', type: 'iframe', url: 'https://embed.example/frame' },
+  });
+  const childAttached = await clientA.waitEvent((e) => e.method === 'Target.attachedToTarget' && e.sessionId === sidA);
+  assert.equal((childAttached.params as { sessionId: string }).sessionId, 'good-iframe');
+  assert.equal(tabA.childSessions.has('evil-child'), false);
+  assert.equal(tabA.childSessions.has('evil-iframe'), false);
+  assert.equal(tabA.childSessions.has('good-iframe'), true);
+  // Topic B receives ZERO events from Topic A!
+  assert.equal(clientB.events.some((e) => e.sessionId === sidA || e.sessionId === 'good-iframe'), false);
+  // Only the single allowed child event was forwarded to Topic A.
+  assert.equal(clientA.events.slice(beforeA).length, 1);
+
+  // Allowed OOPIF child session enforces the exact same tab allowlist!
+  await clientA.cdp('Runtime.evaluate', { expression: '1+1' }, 'good-iframe');
+  await assert.rejects(() => clientA.cdp('Target.getTargets', {}, 'good-iframe'), /Disallowed tab CDP command/);
+
+  // 4. Call lease (`call.begin` / `call.end`) is strictly scoped to its owning connection & forwards canonicalized paths.
+  await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA), /active call lease/i);
+  await assert.rejects(() => clientA.cdp('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: topicADir }), /active call lease/i);
+
+  // Even if clientA passes topicId: 'top_b' in args, bridge forces its bound topicId ('top_a').
+  const leaseRes = await clientA.control('call.begin', { callId: 'c1', topicId: 'top_b', tabId: tabA.tabId, roots: [topicADir] }) as { topicId: string };
+  assert.equal(leaseRes.topicId, 'top_a');
+
+  // A second concurrent CDP connection on the SAME topic (`top_a`) must NOT borrow, overwrite or end clientA's lease!
+  const clientAOther = await connectBridge(socketPath);
+  suite.after(() => clientAOther.close());
+  await clientAOther.auth({ key, role: 'cdp', topicId: 'top_a' });
+  await assert.rejects(
+    () => clientAOther.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA),
+    /active call lease/i,
+  );
+  await assert.rejects(
+    () => clientAOther.cdp('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: topicADir }),
+    /active call lease/i,
+  );
+  // clientAOther ending the same callId ('c1') must NOT touch clientA's lease.
+  assert.deepEqual(await clientAOther.control('call.end', { callId: 'c1' }), { ok: false });
+
+  // clientAOther starting a lease with the SAME callId ('c1') creates its own isolated lease without touching clientA's.
+  await clientAOther.control('call.begin', { callId: 'c1', tabId: tabA.tabId, roots: [topicADir] });
+  await clientAOther.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA);
+  assert.deepEqual(await clientAOther.control('call.end', { callId: 'c1' }), { ok: true });
+  // After clientAOther ends its own 'c1', clientAOther loses access while clientA's 'c1' is STILL intact!
+  await assert.rejects(
+    () => clientAOther.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA),
+    /active call lease/i,
+  );
+
+  await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [outsideFile] }, sidA), /outside authorized topic roots/i);
+  const unnormalizedInside = join(topicADir, '..', 'topic-a', 'upload.txt');
+  const cmdsBefore = pool.sentTabCommands.length;
+  await clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [unnormalizedInside] }, sidA);
+  const forwardedUpload = pool.sentTabCommands.slice(cmdsBefore).find((c) => c.method === 'DOM.setFileInputFiles');
+  assert.ok(forwardedUpload);
+  assert.deepEqual(forwardedUpload.params.files, [canonicalPath(allowedFile)]);
+  await clientA.cdp('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: topicADir }, sidA);
+
+  // 5. Fail-closed download policy: ordinary page downloads NEVER auto-save into topic dir (even under an active lease);
+  // explicit `deny` cancels them, and `default` returns to user confirmation.
+  assert.deepEqual(bridge.evaluateDownloadPolicy(nonTopicHuman), { action: 'user-confirmation', reason: 'no-reliable-attribution' });
+  assert.deepEqual(bridge.evaluateDownloadPolicy(tabA), { action: 'user-confirmation', reason: 'no-reliable-attribution' });
+  await clientA.cdp('Browser.setDownloadBehavior', { behavior: 'deny' });
+  assert.deepEqual(bridge.evaluateDownloadPolicy(tabA), { action: 'deny', reason: 'download-denied' });
+  await clientA.cdp('Browser.setDownloadBehavior', { behavior: 'default' });
+  assert.deepEqual(bridge.evaluateDownloadPolicy(tabA), { action: 'user-confirmation', reason: 'no-reliable-attribution' });
+
+  await clientA.control('call.end', { callId: 'c1' });
+  // Once clientA's lease ends, file upload on clientA is rejected again.
+  await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA), /active call lease/i);
+  await clientAOther.close();
+
+  // 6. Partition-scoped cookies + ephemeral contexts scoped per topic and auto-disposed on disconnect while adopted tab survives.
+  const ephA = await clientA.cdp('Target.createBrowserContext') as { browserContextId: string };
+  assert.deepEqual((await clientB.cdp('Target.getBrowserContexts')).browserContextIds, []);
+  await assert.rejects(() => clientB.cdp('Storage.getCookies', { browserContextId: ephA.browserContextId }), /Unknown browserContextId/);
+  await assert.rejects(() => clientB.cdp('Target.disposeBrowserContext', { browserContextId: ephA.browserContextId }), /Unknown browserContextId/);
+
+  await clientA.cdp('Storage.setCookies', {
+    browserContextId: ephA.browserContextId,
+    cookies: [{ name: 'eph_tok', value: '123', url: 'https://a.example/' }],
+  });
+  const persistCookies = await clientA.cdp('Storage.getCookies') as { cookies: Array<{ name: string }> };
+  const ephCookies = await clientA.cdp('Storage.getCookies', { browserContextId: ephA.browserContextId }) as { cookies: Array<{ name: string }> };
+  assert.equal(persistCookies.cookies.some((c) => c.name === 'eph_tok'), false);
+  assert.equal(ephCookies.cookies.some((c) => c.name === 'eph_tok'), true);
+
+  // Mark tabA adopted by human, start a lease & ephemeral tab on clientA, then disconnect clientA.
+  tabA.adoptedByHuman = true;
+  await clientA.cdp('Target.createTarget', { url: 'https://a.example/eph', browserContextId: ephA.browserContextId });
+  await clientA.control('call.begin', { callId: 'c-drop', tabId: tabA.tabId, roots: [topicADir] });
+  await clientA.close();
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(pool.listEphemeralContexts('top_a').length, 0);
+  assert.ok(pool.tabs.has(tabA.tabId), 'adopted human tab must survive disconnect');
+
+  // Control connection closeAgentTabs preserves adopted tabA while closing unadopted tabB.
+  const ctrl = await connectBridge(socketPath);
+  suite.after(() => ctrl.close());
+  await ctrl.auth({ key, role: 'control' });
+  const reapA = await ctrl.control('closeAgentTabs', { topicId: 'top_a' }, true) as { closed: number; kept: number };
+  const reapB = await ctrl.control('closeAgentTabs', { topicId: 'top_b' }, true) as { closed: number; kept: number };
+  assert.deepEqual({ closed: reapA.closed, kept: reapA.kept }, { closed: 0, kept: 1 });
+  assert.deepEqual({ closed: reapB.closed, kept: reapB.kept }, { closed: 1, kept: 0 });
+  assert.ok(pool.tabs.has(tabA.tabId));
+  assert.equal(pool.tabs.has(tabB.tabId), false);
+});
+
+test('cdp-bridge never unlinks an endpoint it failed to acquire (existing file or live socket)', { skip: process.platform === 'win32' }, async (suite) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hl-cdp-own-'));
+  suite.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const key = randomBytes(32).toString('base64url');
+
+  // 1. Existing regular file at socketPath: start() must fail and close() must NOT delete the file!
+  const filePath = join(scratch, 'run', 'browser.sock');
+  mkdirSync(join(scratch, 'run'), { recursive: true });
+  writeFileSync(filePath, 'do-not-delete');
+  const bridgeOnFile = createCdpBridge({ pool: makeMockPool(), key, socketPath: filePath });
+  await assert.rejects(() => bridgeOnFile.start(), /not a socket/i);
+  await bridgeOnFile.close();
+  assert.equal(existsSync(filePath), true);
+  assert.equal(readFileSync(filePath, 'utf8'), 'do-not-delete');
+
+  // 2. Existing live socket owned by bridge1: bridge2.start() must fail and bridge2.close() must leave bridge1 intact!
+  const livePath = join(scratch, 'live', 'browser.sock');
+  const bridge1 = createCdpBridge({ pool: makeMockPool(), key, socketPath: livePath });
+  await bridge1.start();
+  suite.after(() => bridge1.close());
+
+  const bridge2 = createCdpBridge({ pool: makeMockPool(), key, socketPath: livePath });
+  await assert.rejects(() => bridge2.start(), /still listening/i);
+  await bridge2.close();
+  assert.equal(existsSync(livePath), true);
+
+  // bridge1 still accepts authenticated connections!
+  const client = await connectBridge(livePath);
+  suite.after(() => client.close());
+  const ok = await client.auth({ key, role: 'control' });
+  assert.equal(ok.type, 'auth_ok');
+});
+
+test('browser-pool tracks real before-mouse-event adoption, protects adopted tabs on reap, and never auto-writes page downloads into topic dir', async (suite) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hl-pool-mouse-'));
+  suite.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const topicDir = join(scratch, 'topic');
+  mkdirSync(topicDir, { recursive: true });
+
+  // Minimal Electron doubles verifying browser-pool.mjs real event wiring without a GUI.
+  class FakeBaseWindow extends EventEmitter {
+    destroyed = false;
+    children = new Set<unknown>();
+    contentView = {
+      addChildView: (v: unknown) => { this.children.add(v); },
+      removeChildView: (v: unknown) => { this.children.delete(v); },
+    };
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    close() { this.destroy(); }
+    getContentBounds() { return { x: 0, y: 0, width: 800, height: 600 }; }
+  }
+
+  class FakeWebContents extends EventEmitter {
+    destroyed = false;
+    url = 'about:blank';
+    attached = false;
+    debugger = Object.assign(new EventEmitter(), {
+      isAttached: () => this.attached,
+      attach: () => { this.attached = true; },
+      detach: () => { this.attached = false; },
+      sendCommand: async (method: string, params: Record<string, unknown> = {}) => {
+        if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: `t-${Math.random().toString(36).slice(2)}`, url: this.url, title: 'T' } };
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+          // Simulate Chromium emitting before-mouse-event synchronously at the CDP coordinates.
+          this.emit('before-mouse-event', {}, { type: 'mouseDown', x: params.x, y: params.y });
+          if (params.x === 77) {
+            // Simulate an OVERLAPPING real human mouseDown at different coordinates while CDP dispatch is still in flight!
+            this.emit('before-mouse-event', {}, { type: 'mouseDown', x: 250, y: 180 });
+          }
+        }
+        return {};
+      },
+    });
+    isDestroyed() { return this.destroyed; }
+    getURL() { return this.url; }
+    getTitle() { return 'T'; }
+    setWindowOpenHandler() {}
+    async loadURL(u: string) { this.url = u; }
+    close() { this.destroyed = true; this.emit('destroyed'); }
+  }
+
+  class FakeWebContentsView {
+    webContents = new FakeWebContents();
+    setBounds() {}
+  }
+
+  const sessions = new Map<string, EventEmitter>();
+  const fakeSession = {
+    fromPartition(partition: string) {
+      let s = sessions.get(partition);
+      if (!s) {
+        const created = Object.assign(new EventEmitter(), {
+          setPermissionRequestHandler() {},
+          setPermissionCheckHandler() {},
+          setDevicePermissionHandler() {},
+          webRequest: { onBeforeRequest() {} },
+          getUserAgent: () => 'FakeElectron',
+          cookies: { get: async () => [], set: async () => {} },
+          clearStorageData: async () => {},
+          clearCache: async () => {},
+        });
+        sessions.set(partition, created);
+        s = created;
+      }
+      return s;
+    },
+  };
+
+  const telemetry: Array<Record<string, unknown>> = [];
+  const pool = createBrowserPool({
+    BaseWindow: FakeBaseWindow,
+    WebContentsView: FakeWebContentsView,
+    session: fakeSession,
+    shell: { openExternal() {} },
+    here: scratch,
+    smoke: false,
+    onDownloadTelemetry: (t: Record<string, unknown>) => telemetry.push(t),
+  });
+  const key = randomBytes(32).toString('base64url');
+  const socketPath = resolveBrowserSocketPath(scratch);
+  const bridge = createCdpBridge({ pool, key, socketPath });
+  await bridge.start();
+  suite.after(async () => { await bridge.close(); pool.dispose(); });
+
+  const client = await connectBridge(socketPath);
+  suite.after(() => client.close());
+  await client.auth({ key, role: 'cdp', topicId: 'top_m' });
+  await client.cdp('Target.setAutoAttach', { autoAttach: true, flatten: true });
+
+  const hostWin = new FakeBaseWindow();
+  const created1 = await client.cdp('Target.createTarget', { url: 'https://a.example/' });
+  const created2 = await client.cdp('Target.createTarget', { url: 'https://b.example/' });
+  const listed = await client.control('listTabs') as Array<{ tabId: number; targetId: string; sessionId: string; adoptedByHuman: boolean }>;
+  const meta1 = listed.find((t) => t.targetId === created1.targetId)!;
+  const meta2 = listed.find((t) => t.targetId === created2.targetId)!;
+  const entry1 = pool.getEntry(meta1.tabId);
+  pool.attachViewToHostWindow(meta1.tabId, hostWin);
+
+  // 1. Single CDP mouse click on visible tab matches its exact token and must NOT adopt it.
+  await client.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left' }, meta1.sessionId);
+  assert.equal(entry1.adoptedByHuman, false);
+  assert.equal(entry1.lastHumanInputAt, 0);
+
+  // 2. Active lease + timer OR user-gesture download: NEVER calls setSavePath (stays on OS confirmation, never writes to topicDir)!
+  await client.control('call.begin', { callId: 'dl-1', tabId: meta1.tabId, roots: [topicDir] });
+  const persistSess = sessions.get(PERSIST_BROWSER_PARTITION)!;
+  const makeDownloadItem = (name: string, hasUserGesture: boolean) => {
+    const state = { savedTo: null as string | null, canceled: false };
+    const item = Object.assign(new EventEmitter(), {
+      getFilename: () => name,
+      getURL: () => `https://a.example/${name}`,
+      getURLChain: () => [`https://a.example/${name}`],
+      hasUserGesture: () => hasUserGesture,
+      getTotalBytes: () => 5,
+      getReceivedBytes: () => 5,
+      setSavePath: (p: string) => { state.savedTo = p; },
+      cancel: () => { state.canceled = true; },
+    });
+    return { item, state };
+  };
+
+  const dTimer = makeDownloadItem('timer.txt', false);
+  persistSess.emit('will-download', {}, dTimer.item, entry1.wc);
+  assert.equal(dTimer.state.savedTo, null);
+  assert.equal(dTimer.state.canceled, false);
+  assert.equal(telemetry.at(-1)?.action, 'user-confirmation');
+  assert.equal(telemetry.at(-1)?.reason, 'no-reliable-attribution');
+
+  await client.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left' }, meta1.sessionId);
+  const dGesture = makeDownloadItem('clicked.txt', true);
+  persistSess.emit('will-download', {}, dGesture.item, entry1.wc);
+  assert.equal(dGesture.state.savedTo, null);
+  assert.equal(dGesture.state.canceled, false);
+  assert.equal(telemetry.at(-1)?.action, 'user-confirmation');
+  assert.equal(telemetry.at(-1)?.reason, 'no-reliable-attribution');
+  assert.equal(existsSync(join(topicDir, 'tmp', 'browser')), false);
+
+  // Explicit Browser.setDownloadBehavior(deny) cancels downloads on that topic.
+  await client.cdp('Browser.setDownloadBehavior', { behavior: 'deny' });
+  const dDenied = makeDownloadItem('blocked.txt', true);
+  persistSess.emit('will-download', {}, dDenied.item, entry1.wc);
+  assert.equal(dDenied.state.savedTo, null);
+  assert.equal(dDenied.state.canceled, true);
+  assert.equal(telemetry.at(-1)?.action, 'denied');
+  await client.cdp('Browser.setDownloadBehavior', { behavior: 'default' });
+  await client.control('call.end', { callId: 'dl-1' });
+
+  // 3. Overlapping real human mouseDown DURING an in-flight CDP mousePressed (x=77 triggers second mouseDown at 250,180)
+  //    MUST NOT be swallowed: it adopts the tab immediately!
+  await client.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 77, y: 10, button: 'left' }, meta1.sessionId);
+  assert.equal(entry1.adoptedByHuman, true);
+  assert.ok(entry1.lastHumanInputAt > 0);
+
+  // 4. Real mouseDown on an ephemeral tab must NOT adopt it.
+  const eph = await client.cdp('Target.createBrowserContext') as { browserContextId: string };
+  const ephCreated = await client.cdp('Target.createTarget', { url: 'about:blank', browserContextId: eph.browserContextId });
+  const ephMeta = (await client.control('listTabs') as Array<{ tabId: number; targetId: string }>).find((t) => t.targetId === ephCreated.targetId)!;
+  const ephEntry = pool.getEntry(ephMeta.tabId);
+  pool.attachViewToHostWindow(ephMeta.tabId, hostWin);
+  ephEntry.wc.emit('before-mouse-event', {}, { type: 'mouseDown' });
+  assert.equal(ephEntry.adoptedByHuman, false);
+
+  // 5. Auto-reap (closeAgentTabs) keeps mouse-adopted meta1, closes unadopted meta2 and ephemeral tab.
+  const reaped = await client.control('closeAgentTabs') as { closed: number; kept: number; disposedEphemerals: number };
+  assert.equal(reaped.kept, 1);
+  assert.equal(reaped.closed, 2);
+  assert.equal(reaped.disposedEphemerals, 1);
+  assert.ok(pool.getEntry(meta1.tabId));
+  assert.equal(pool.getEntry(meta2.tabId), null);
+  assert.equal(pool.getEntry(ephMeta.tabId), null);
+});
