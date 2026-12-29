@@ -406,6 +406,10 @@ export function createCdpBridge({
       await state.frameTreePending.get(sessionId);
     }
 
+    if (method === 'Page.navigate' || method === 'Page.reload' || method.startsWith('Input.') || method === 'Runtime.evaluate' || method === 'Page.captureScreenshot') {
+      pool.recordAgentActivity?.(entry, { activate: method === 'Page.navigate' });
+    }
+
     return await pool.sendTabCommand(entry, method, forwardedParams, childSessionId);
   }
 

@@ -12,7 +12,8 @@
   button:disabled { opacity: .35; cursor: default; }
   input { flex: 1; height: 28px; border-radius: 6px; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
           padding: 0 10px; background: color-mix(in srgb, CanvasText 4%, Canvas); color: inherit; font: inherit; }
-  #external { width: auto; font-size: 12px; padding: 0 10px; }
+  #dock, #devtools, #external { width: auto; font-size: 12px; padding: 0 10px; white-space: nowrap; }
+  #dock[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -20,17 +21,31 @@
 <button id="forward" title="Forward" disabled>›</button>
 <button id="reload" title="Reload">↻</button>
 <input id="address" spellcheck="false" autocomplete="off">
+<button id="dock" title="Move into topic workbench" hidden>↙ Workbench</button>
+<button id="devtools" title="DevTools">DevTools</button>
 <button id="external" title="Open in system browser">↗ System browser</button>
 <script>
   const $ = (id) => document.getElementById(id);
-  for (const name of ['back', 'forward', 'reload', 'external']) $(name).onclick = () => browserBar.command(name);
+  for (const name of ['back', 'forward', 'reload', 'dock', 'devtools', 'external']) $(name).onclick = () => browserBar.command(name);
   $('address').onkeydown = (event) => { if (event.key === 'Enter') browserBar.command('go', $('address').value); };
   browserBar.onState((state) => {
-    if (document.activeElement !== $('address')) $('address').value = state.url;
+    if (document.activeElement !== $('address')) $('address').value = state.url || '';
     $('back').disabled = !state.back;
     $('forward').disabled = !state.forward;
     $('reload').textContent = state.loading ? '×' : '↻';
-    document.title = state.title || state.url;
+    const zh = !!state.zh;
+    $('back').title = zh ? '后退' : 'Back';
+    $('forward').title = zh ? '前进' : 'Forward';
+    $('reload').title = state.loading ? (zh ? '停止' : 'Stop') : (zh ? '刷新' : 'Reload');
+    $('external').textContent = zh ? '↗ 系统浏览器' : '↗ System browser';
+    $('external').title = zh ? '在系统浏览器打开' : 'Open in system browser';
+    $('devtools').textContent = state.devToolsOpen ? (zh ? '关闭开发者工具' : 'Close DevTools') : (zh ? '开发者工具' : 'DevTools');
+    $('dock').hidden = !state.canDock;
+    $('dock').textContent = state.hasTopic
+      ? (zh ? '↙ 移回工作台' : '↙ Dock to workbench')
+      : (zh ? '↙ 移入主题工作台' : '↙ Move to topic');
+    $('dock').title = $('dock').textContent;
+    document.title = state.title || state.url || 'Hostlet';
   });
 </script>
 </body>

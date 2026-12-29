@@ -21,7 +21,37 @@ for (const type of ['copy', 'cut', 'blur']) window.addEventListener(type, cancel
 navigator.clipboard?.addEventListener?.('clipboardchange', cancelPaste);
 
 contextBridge.exposeInMainWorld('hostletDesktop', {
-  openView: (url) => ipcRenderer.invoke('desktop:open-view', String(url)),
+  browser: {
+    getState: () => ipcRenderer.invoke('desktop:browser:get-state'),
+    onState: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event, state) => listener(state);
+      ipcRenderer.on('desktop:browser:state', handler);
+      return () => ipcRenderer.removeListener('desktop:browser:state', handler);
+    },
+    onFocusRequest: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event, payload) => listener(payload);
+      ipcRenderer.on('desktop:browser:focus', handler);
+      return () => ipcRenderer.removeListener('desktop:browser:focus', handler);
+    },
+    open: (opts) => ipcRenderer.invoke('desktop:browser:open', opts),
+    navigate: (opts) => ipcRenderer.invoke('desktop:browser:navigate', opts),
+    back: (opts) => ipcRenderer.invoke('desktop:browser:back', opts),
+    forward: (opts) => ipcRenderer.invoke('desktop:browser:forward', opts),
+    reload: (opts) => ipcRenderer.invoke('desktop:browser:reload', opts),
+    close: (opts) => ipcRenderer.invoke('desktop:browser:close', opts),
+    dock: (opts) => ipcRenderer.invoke('desktop:browser:dock', opts),
+    setBounds: (opts) => ipcRenderer.invoke('desktop:browser:set-bounds', opts),
+    park: (opts) => ipcRenderer.invoke('desktop:browser:park', opts),
+    freeze: (opts) => ipcRenderer.invoke('desktop:browser:freeze', opts),
+    popOut: (opts) => ipcRenderer.invoke('desktop:browser:pop-out', opts),
+    dockBack: (opts) => ipcRenderer.invoke('desktop:browser:dock-back', opts),
+    openInNormalTab: (opts) => ipcRenderer.invoke('desktop:browser:open-normal', opts),
+    toggleDevTools: (opts) => ipcRenderer.invoke('desktop:browser:devtools', opts),
+    openExternal: (opts) => ipcRenderer.invoke('desktop:browser:external', opts),
+    setActiveTopic: (opts) => ipcRenderer.invoke('desktop:browser:active-topic', opts),
+  },
   pasteImage: time => {
     if (time == null || time !== pasteTime || performance.now() - time > 1000 || !document.hasFocus()) return null;
     cancelPaste();

@@ -694,11 +694,22 @@ function hlPluginBind(pk, registration, module) {
     openWebLink: function (url) { if (!controller.signal.aborted && typeof hlOpenWebLink === 'function') return hlOpenWebLink(url); },
     parseFileMount: webFileMount,
     parsePreviewAddress: webPreviewAddress,
+    desktopBrowser: function () { return typeof webDesktop === 'function' ? (webDesktop()?.browser || null) : null; },
     openUrl: function (url) { if (!controller.signal.aborted && typeof A.openUrl === 'function') return A.openUrl({ url: url }); },
     openFile: function (path, opts) { if (!controller.signal.aborted) return hlResourceProvider()?.openFile?.(Object.assign({ p: path }, opts)); },
     fileModel: function (path, topicId) { return hlResourceProvider()?.fileModel?.(path, topicId) || null; },
     readFile: function (path, force) { if (!controller.signal.aborted) return hlResourceProvider()?.readFile?.(path, force); },
     registerTempView: function (spec) { if (controller.signal.aborted) return null; return registerView(Object.assign({}, spec, { plugin: pk, temporary: true })); },
+    setViewBadge: function (id, fn) {
+      if (controller.signal.aborted) return;
+      const v = VIEW_ENTRIES.get(id);
+      if (!v || v.plugin !== pk) return;
+      v.badge = typeof fn === 'function' ? fn : undefined;
+      if (typeof VIEW_ENTRIES_VER !== 'undefined') VIEW_ENTRIES_VER.touch(id);
+      unbind.push(function () {
+        if (VIEW_ENTRIES.get(id) === v && v.badge === fn) v.badge = undefined;
+      });
+    },
     hasView: function (id) { return VIEW_ENTRIES.has(id); },
     getView: function (id) { return VIEW_ENTRIES.get(id) || null; },
     deleteView: function (id) { const v = VIEW_ENTRIES.get(id); if (v && v.plugin === pk) VIEW_ENTRIES.delete(id); },

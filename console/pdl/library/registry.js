@@ -178,7 +178,7 @@ const LIB_PARTS = {
   terminal: { means: '终端（工作台）：屏幕里的仿真（颜色、光标、全屏程序）由平台的终端口做，颜色取终端 token', v: { mode: [['ro', '.ro', '只读（成员的终端）'], ['off', '.off', '断开'], ['live', '*', '我的终端']] }, of: '.tm, .tm-screen' },
   webpreview: { means: '网页预览（工作台）：标签、地址、页面、日志（一条日志的色调来自数据）', v: { tone: [['alert', '[data-tone="warn"], [data-tone="danger"]', '留意 / 出错的一条（浅色调底）'], ['info', '[data-tone]', '提示的一条'], ['cur', '.on', '当前'], ['plain', '*', '平常']] }, of: '.wpv, .wpv-page, .wpv-tabs, .wpv-tabs-strip, .wpv-app-rail, .wpv-app-nav, .wpv-app-main, .wpv-app-tabs, .wpv-app-nav i, .wpv-app-main > i, .wpv-app-tabs span, .wpv-log, .wpv-ce' },
   replay: { means: '回放（工作台）：时间线、当前一步、播放条', of: '.rp, .rp-dock, .rp-ctl, .rp-time' },
-  htmlframe: { means: '独立 HTML 内容的沙箱视口', of: 'iframe.vw-widget' },
+  htmlframe: { means: '独立 HTML 内容的沙箱视口', of: 'iframe.vw-widget, .vw-native-slot, .vw-native-freeze' },
   pluginframe: { means: '插件的整页 / 面板（frame）', of: '.frame' },
   code: { means: '代码：等宽（命令、路径、标识）、行内代码、代码块；字号和墨色跟着所在的文字角色（等宽只是值的种类）', inherit: true, of: 'code, pre, .mono, kbd, .vw-code', v: { kind: [['block', 'pre, pre *, .vw-code', '代码块'], ['inline', 'code', '行内代码'], ['mono', '*', '等宽的值']] } },
   roll: { means: '执行记录那一行的轮换（当前动作停一会儿再换）', of: '.roll, .roll-in, .roll-in > span' },

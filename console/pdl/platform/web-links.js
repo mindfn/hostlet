@@ -41,6 +41,9 @@ async function webOpenExternal(url) {
   });
   const data = await response.json();
   if (!response.ok) throw Object.assign(new Error(data.error), { i18n: data.i18n });
-  /* The owner chose the built-in browser: the host leaves the opening to the shell. */
-  if (data && data.open === 'builtin' && webDesktop()) await webDesktop().openView(url.href);
+  /* The owner chose the built-in browser: open inside the current topic's workbench when viewing a topic, else standalone window. */
+  if (data && data.open === 'builtin' && webDesktop()?.browser) {
+    const handled = typeof webOpenBuiltin === 'function' ? await webOpenBuiltin(url.href) : false;
+    if (!handled) await webDesktop().browser.open({ url: url.href, topicId: null });
+  }
 }

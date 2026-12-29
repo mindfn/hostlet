@@ -249,6 +249,54 @@ async function forward(req) {
   });
 }
 
+/** Strict top-frame check for desktop built-in browser control IPC (RFC v3 §2.1 #4). */
+function isMainConsoleFrame(senderFrame) {
+  if (!mainWindow || mainWindow.isDestroyed() || !senderFrame) return false;
+  if (senderFrame !== mainWindow.webContents.mainFrame) return false;
+  if (!isHostPage(senderFrame.url)) return false;
+  try { return new URL(senderFrame.url).pathname === '/'; }
+  catch { return false; }
+}
+
+/** Register desktop built-in browser control IPC exclusively on mainWindow's top console frame. */
+function wireMainBrowserIpc(win) {
+  const handle = (channel, fn) => {
+    win.webContents.ipc.handle(channel, async (event, payload) => {
+      if (!isMainConsoleFrame(event.senderFrame)) return { ok: false, error: 'Unauthorized frame' };
+      return await fn(payload ?? {});
+    });
+  };
+  const isWindowVisible = () => SMOKE || (!!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized());
+  handle('desktop:browser:get-state', () => ({ ...(browserPool?.getStateSnapshot() ?? { revision: 0, dockedTabId: null, activeAgentTabs: {}, tabs: [] }), windowVisible: isWindowVisible() }));
+  handle('desktop:browser:open', (opts) => browserPool?.openTab(opts) ?? { ok: false });
+  handle('desktop:browser:navigate', ({ tabId, url }) => browserPool?.navigateTab(tabId, url) ?? { ok: false });
+  handle('desktop:browser:back', ({ tabId }) => browserPool?.goBackTab(tabId) ?? { ok: false });
+  handle('desktop:browser:forward', ({ tabId }) => browserPool?.goForwardTab(tabId) ?? { ok: false });
+  handle('desktop:browser:reload', ({ tabId }) => browserPool?.reloadTab(tabId) ?? { ok: false });
+  handle('desktop:browser:close', ({ tabId }) => {
+    const entry = browserPool?.getEntry(tabId);
+    if (!entry) return { ok: false };
+    browserPool.closeTab(entry);
+    return { ok: true };
+  });
+  handle('desktop:browser:dock', ({ tabId, bounds }) => {
+    if (!isWindowVisible()) return { ok: false, hidden: true };
+    return browserPool?.dockTab(tabId, win, bounds) ?? { ok: false };
+  });
+  handle('desktop:browser:set-bounds', ({ tabId, bounds }) => {
+    if (!isWindowVisible()) return { ok: false, hidden: true };
+    return browserPool?.setDockedBounds(tabId, win, bounds) ?? { ok: false };
+  });
+  handle('desktop:browser:park', ({ tabId }) => browserPool?.parkDockedTab(tabId ?? null) ?? { ok: true });
+  handle('desktop:browser:freeze', ({ tabId }) => browserPool?.freezeDockedTab(tabId ?? null) ?? { ok: true, image: null });
+  handle('desktop:browser:pop-out', ({ tabId }) => browserPool?.popOutTab(tabId) ?? { ok: false });
+  handle('desktop:browser:dock-back', ({ tabId, topicId }) => browserPool?.dockBackTab(tabId, topicId) ?? { ok: false });
+  handle('desktop:browser:open-normal', ({ tabId }) => browserPool?.openInNormalTab(tabId) ?? { ok: false });
+  handle('desktop:browser:devtools', ({ tabId }) => browserPool?.toggleDevTools(tabId) ?? { ok: false });
+  handle('desktop:browser:external', ({ tabId }) => browserPool?.openTabExternal(tabId) ?? { ok: false });
+  handle('desktop:browser:active-topic', ({ topicId }) => browserPool?.setActiveConsoleTopic(topicId) ?? { ok: true });
+}
+
 /** Pages of the host stay in its windows; anything else leaves through the system browser. */
 function guard(contents) {
   // Registered only on console windows. A preview, a subframe or a background window cannot read a paste
@@ -258,11 +306,6 @@ function guard(contents) {
         || new URL(senderFrame.url).pathname !== '/' || !contents.isFocused()) return null;
     try { return await readPasteImage(clipboard); }
     catch { return null; }
-  });
-  contents.ipc.handle('desktop:open-view', ({ senderFrame }, address) => {
-    if (!senderFrame || senderFrame !== contents.mainFrame || !isHostPage(senderFrame.url)
-        || new URL(senderFrame.url).pathname !== '/') return;
-    browserPool?.openStandaloneView(String(address));
   });
   contents.on('will-navigate', (event, address) => {
     if (isHostPage(address)) return;
@@ -290,14 +333,34 @@ function openConsole() {
   if (mainWindow) { mainWindow.show(); mainWindow.focus(); return; }
   mainWindow = new BrowserWindow({ width: 1440, height: 920, show: !SMOKE, title: 'Hostlet', webPreferences: consolePreferences() });
   guard(mainWindow.webContents);
+  wireMainBrowserIpc(mainWindow);
   mainWindow.webContents.on('did-create-window', (child) => guard(child.webContents));
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) browserPool?.parkDockedTab();
+  });
+  // Keep docked views parked in hidden parkWindow whenever mainWindow hides/minimizes so background Agents
+  // retain active Viz rendering (35ms click/screenshot) without stealing OS focus.
+  mainWindow.on('hide', () => { browserPool?.parkDockedTab(); });
+  mainWindow.on('minimize', () => { browserPool?.parkDockedTab(); });
+  const pushSnapshotToMain = () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && browserPool) {
+      const windowVisible = SMOKE || (mainWindow.isVisible() && !mainWindow.isMinimized());
+      mainWindow.webContents.send('desktop:browser:state', { ...browserPool.getStateSnapshot(), windowVisible });
+    }
+  };
+  mainWindow.on('show', pushSnapshotToMain);
+  mainWindow.on('restore', pushSnapshotToMain);
   // Closing the window keeps the host running; quitting from the tray or the menu stops it.
   mainWindow.on('close', (event) => {
     if (quitting) return;
     event.preventDefault();
+    browserPool?.parkDockedTab();
     mainWindow.hide();
   });
-  mainWindow.on('closed', () => { mainWindow = undefined; });
+  mainWindow.on('closed', () => {
+    browserPool?.parkDockedTab();
+    mainWindow = undefined;
+  });
   void mainWindow.loadURL(`${ORIGIN}/`);
 }
 
@@ -457,8 +520,9 @@ async function smoke() {
     // Which members' clients the host finds (the version line it read, or false), as the console's member setup shows.
     const adapters = await fetch('/api/adapters').then((r) => r.json());
     const clients = Object.fromEntries(adapters.map((one) => [one.name, one.detected?.installed ? one.detected.version ?? true : false]));
-    await window.hostletDesktop.openView(${JSON.stringify(otherUrl)});
-    return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events, clients,
+    const hasLegacyOpenView = typeof window.hostletDesktop.openView !== 'undefined';
+    await window.hostletDesktop.browser.open({ url: ${JSON.stringify(otherUrl)}, topicId: null });
+    return { title: document.title, bridge: typeof window.hostletDesktop, hasLegacyOpenView, local: webLocalConsole(), about, change, open, events, clients,
     };
   })()`);
   // Keep bridge credentials strictly in the main process: fetch parsed host responses from the renderer
@@ -513,6 +577,36 @@ async function smoke() {
   browserWindow?.close();
   await new Promise((resolve) => setTimeout(resolve, 300));
   result.browserPagesDestroyed = pages.every((one) => one?.isDestroyed());
+  // Step 3 real Electron workbench lifecycle: open topic tab -> dock -> freeze (real PNG capture) -> popOut -> dockBack (same WebContentsView) -> DevTools -> close.
+  const step3Open = await mainWindow.webContents.executeJavaScript(`window.hostletDesktop.browser.open({ url: ${JSON.stringify(otherUrl)}, topicId: 'top_smoke' })`);
+  const step3Entry = step3Open?.tabId != null ? browserPool.getEntry(step3Open.tabId) : null;
+  const step3OrigView = step3Entry?.view ?? null;
+  const step3Dock = step3Open?.tabId != null
+    ? await mainWindow.webContents.executeJavaScript(`window.hostletDesktop.browser.dock({ tabId: ${Number(step3Open.tabId)}, bounds: { x: 100, y: 80, width: 640, height: 480 } })`)
+    : null;
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const step3Freeze = step3Open?.tabId != null
+    ? await mainWindow.webContents.executeJavaScript(`window.hostletDesktop.browser.freeze({ tabId: ${Number(step3Open.tabId)} })`)
+    : null;
+  const step3PopOut = step3Open?.tabId != null
+    ? await mainWindow.webContents.executeJavaScript(`window.hostletDesktop.browser.popOut({ tabId: ${Number(step3Open.tabId)} })`)
+    : null;
+  const step3DockBack = step3Open?.tabId != null
+    ? await mainWindow.webContents.executeJavaScript(`window.hostletDesktop.browser.dockBack({ tabId: ${Number(step3Open.tabId)}, topicId: 'top_smoke' })`)
+    : null;
+  const step3AliveSameView = !!step3Entry && step3Entry.view === step3OrigView && !step3Entry.wc.isDestroyed();
+  if (step3Open?.tabId != null) {
+    await mainWindow.webContents.executeJavaScript(`window.hostletDesktop.browser.close({ tabId: ${Number(step3Open.tabId)} })`);
+  }
+  result.desktopEmbed = {
+    opened: !!step3Open?.ok,
+    docked: !!step3Dock?.ok,
+    frozenParked: !!step3Freeze?.ok && step3Entry?.mode !== 'docked',
+    freezeImageCaptured: typeof step3Freeze?.image === 'string' && step3Freeze.image.startsWith('data:image/png;base64,'),
+    poppedOut: !!step3PopOut?.ok,
+    dockedBackSameView: !!step3DockBack?.ok && step3AliveSameView,
+    closedCleanly: !!step3Entry?.wc?.isDestroyed(),
+  };
   // The post from the other origin reached the host with that origin, and the host refused it.
   result.crossOrigin = forwarded.filter((one) => one.path === '/api/topics' && one.method === 'POST');
   // The host (bin/hostlet.js and the host it keeps) listens on no TCP port.
@@ -553,9 +647,12 @@ async function smoke() {
   result.eventsAfterRestart = await reconnected;
   console.log(`[desktop] smoke ${JSON.stringify(result)}`);
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
-    && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
+    && result.bridge === 'object' && result.hasLegacyOpenView === false && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
-    && result.otherHost === 404 && result.browserBridge?.ok === true && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
+    && result.otherHost === 404 && result.browserBridge?.ok === true && result.browserPagesDestroyed === true
+    && result.desktopEmbed?.opened === true && result.desktopEmbed?.docked === true && result.desktopEmbed?.frozenParked === true
+    && result.desktopEmbed?.poppedOut === true && result.desktopEmbed?.dockedBackSameView === true && result.desktopEmbed?.closedCleanly === true
+    && result.hostProcesses === 2 && result.withoutKey === 403
     && result.browserKeyLeaked === false && result.browserSocketLeaked === false
     && result.eventsAfterRestart === 'open'
     && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
@@ -587,7 +684,20 @@ app.whenReady().then(async () => {
     shell,
     here: HERE,
     smoke: SMOKE,
+    zh: app.getLocale().startsWith('zh'),
     onDownloadTelemetry: (entry) => { if (SMOKE) downloadTelemetry.push(entry); },
+    onStateChange: (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        const windowVisible = SMOKE || (mainWindow.isVisible() && !mainWindow.isMinimized());
+        mainWindow.webContents.send('desktop:browser:state', { ...snapshot, windowVisible });
+      }
+    },
+    onFocusTopicTab: (payload) => {
+      if (!SMOKE) openConsole();
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('desktop:browser:focus', payload);
+      }
+    },
   });
   try {
     browserBridge = createCdpBridge({
