@@ -60,6 +60,15 @@
   :is(.page, .panel-body, .dialog-body, .vw-pane-scroll, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)) .vw-scroll.g-fill { flex: 1 1 0; min-height: calc(6 * var(--row-h-1)); }
   .page:not(:has(.vw-split)):has(.vw-scroll) { height: 100%; padding-bottom: var(--page-gap); }
   :is(.main, .main-col, .cover-in):not(:has(> .page .vw-split, > .layer:not(.layer-covered) .vw-split)):has(> .page .vw-scroll, > .layer:not(.layer-covered) > .page .vw-scroll) { overflow: hidden; }
+  /* 多小节页含独立滚动列表（例如例外列表 + 下方配置节）：0–4 条或空态自然展开（外层承接滚动，不截断换行提示也不出现多余细滚条）；5 条及以上在正常视口下整页铺满、仅列表内滚，矮屏或窄屏放不下时保底 4 行高度并退回外层滚动。 */
+  .page:not(:has(.vw-split)):has(> .section + .section):has(> .section > .vw-scroll) { height: 100%; overflow: visible; padding-bottom: 0; }
+  .page:not(:has(.vw-split)):has(> .section + .section):has(> .section > .vw-scroll)::after { content: ""; flex: 0 0 var(--page-gap); margin-top: calc(-1 * var(--page-gap)); }
+  :is(.main, .main-col, .cover-in):not(:has(> .page .vw-split, > .layer:not(.layer-covered) .vw-split)):has(> .page > .section + .section, > .layer:not(.layer-covered) > .page > .section + .section):has(> .page > .section > .vw-scroll, > .layer:not(.layer-covered) > .page > .section > .vw-scroll) { overflow-y: auto; }
+  .page:not(:has(.vw-split)):has(> .section + .section) > .section:has(> .lr-list.vw-scroll):not(:has(> .lr-list.vw-scroll > .lr:nth-child(5))) { flex: none; min-height: 0; }
+  .page:not(:has(.vw-split)):has(> .section + .section) > .section > .lr-list.vw-scroll:not(:has(> .lr:nth-child(5))) { overflow: visible; overscroll-behavior: auto; }
+  .page:not(:has(.vw-split)):has(> .section + .section) > .section:has(> .lr-list.vw-scroll > .lr:nth-child(5)) { --lmin-q: 0px; --lmin-p: 0px; min-height: calc(4 * var(--row-h) + 2 * var(--sp-xs) + var(--ctl-s) + var(--sp-s) + var(--lmin-q) + var(--lmin-p)); }
+  .page:not(:has(.vw-split)):has(> .section + .section) > .section:has(> .lr-list.vw-scroll > .lr:nth-child(5)):has(> .lr-section-label) { --lmin-q: calc(var(--ctl-m) + var(--sp-m) + var(--sp-xs) + var(--sp-s)); }
+  .page:not(:has(.vw-split)):has(> .section + .section) > .section:has(> .lr-list.vw-scroll > .lr:nth-child(5)):has(> .list-pagination) { --lmin-p: calc(var(--ctl-s) + var(--sp-s)); }
   :is(.panel-body, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)):has(.vw-scroll) { padding-bottom: var(--sp-m); }
   /* 多区块工作台分层滚动：外层未锁整页滚动时保持可滚，顶层长列表自身限高并独立滚动（短列表无滚动条，长列表触顶/底后顺滑交接外层滚动；树与展开行内嵌套列表不限高）。 */
   :is(.panel-body, .vw-pane-scroll):not(:has(.vw-scroll, .vw-split, .vw-panes, .stream-list)) .group.lr-list:not(.vw-scroll, [data-rows], .lr-tree) { max-height: min(52dvh, 460px); overflow-y: auto; overscroll-behavior: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }

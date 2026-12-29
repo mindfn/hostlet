@@ -7834,7 +7834,7 @@
         "type": "list",
         "id": "hl-approval-rules",
         "from": "$.rows",
-        "rows": 8,
+        "scroll": true,
         "searchable": true,
         "pagination": {
          "mode": "pages"
