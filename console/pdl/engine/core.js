@@ -1059,10 +1059,17 @@ function toast(msg, act, tone) { TOAST_LOG.push(String(msg)); S.toast = msg; S.t
    谁能被拖由登记的提供者决定（EDGE_DRAG）：find(目标) → 可拖的元素（或 { el, whole } 整块都算边缘）；start(元素, 事件) → 会话 { move(e), end(e, moved) }。
    弹窗框架（下面）和编辑布局里可编辑的节点（pdl.js）都登记在这里，用户只学一个手势。拖过之后紧跟的那次点击会被吃掉，免得拖完误触发 */
 const EDGE_DRAG = [];
-/* 一次手势（拖动、框选）在松手时结束：紧跟着的那一下 click 不是点击，吃掉（在点外面关弹窗之前），下一个任务就不再吃。拖动和组件自己的指针手势共用这一处 */
+/* 一次手势（拖动、框选、长按）在松手时结束：紧跟着的那一下 click 不是点击，吃掉（在点外面关弹窗之前；rows.js 的 TAP_HOST 先检查 CLICK_EAT 以免抢先落 tap-on，同时保持 web.js 的 window 捕获隔离不受影响），下一个任务就不再吃。拖动和组件自己的指针手势共用这一处 */
 let CLICK_EAT = false;
 function clickEat() { CLICK_EAT = true; setTimeout(function () { CLICK_EAT = false; }, 0); }
 document.addEventListener('click', function (e) { if (CLICK_EAT) { e.stopImmediatePropagation(); e.preventDefault(); CLICK_EAT = false; } }, true);
+let MENU_EAT = false, MENU_EAT_TIMER = 0;
+function menuEat() {
+  MENU_EAT = true;
+  clearTimeout(MENU_EAT_TIMER);
+  MENU_EAT_TIMER = setTimeout(function () { MENU_EAT = false; MENU_EAT_TIMER = 0; }, 450);
+}
+window.addEventListener('contextmenu', function (e) { if (MENU_EAT) { e.stopImmediatePropagation(); e.preventDefault(); MENU_EAT = false; clearTimeout(MENU_EAT_TIMER); MENU_EAT_TIMER = 0; } }, true);
 (function () {
   const EDGE = 6; let sess = null, cur = null;
   const onEdge = function (el, e) { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (e.clientX - r.left < EDGE || r.right - e.clientX < EDGE || e.clientY - r.top < EDGE || r.bottom - e.clientY < EDGE); };
@@ -1072,37 +1079,80 @@ document.addEventListener('click', function (e) { if (CLICK_EAT) { e.stopImmedia
     for (const pr of EDGE_DRAG) {
       const x = pr.find(t); if (!x) continue;
       const el = x.el || x; if (!x.whole && !onEdge(el, e)) continue;
-      if (!found || found.el !== el && found.el.contains(el)) found = { pr: pr, el: el, distance: x.distance || 0 };
+      if (!found || found.el !== el && found.el.contains(el)) {
+        found = {
+          pr: pr, el: el, distance: x.distance || 0, hold: x.hold || 0, holdTouch: x.holdTouch || 0,
+          touchSlop: x.touchSlop || 8, cursor: x.cursor !== false,
+        };
+      }
     }
     return found;
   };
   function start(s) {
     s.drag = s.hit.pr.start(s.hit.el, s.down);
     if (!s.drag) { sess = null; return false; }
+    s.activated = true;
     document.body.classList.add('edge-drag-active');
     return true;
+  }
+  function clearHold(s) {
+    if (s && s.timer) { clearTimeout(s.timer); s.timer = 0; }
   }
   document.addEventListener('pointerdown', function (e) {
     if (e.button !== 0 || e.isPrimary === false || sess) return;
     const x = hit(e.target, e); if (!x) return;
-    sess = { id: e.pointerId, down: e, hit: x, moved: false };
-    if (!x.distance && start(sess)) e.preventDefault();
+    const isTouch = e.pointerType === 'touch';
+    const s = sess = { id: e.pointerId, down: e, hit: x, moved: false, activated: false, touch: isTouch, timer: 0 };
+    if (isTouch && x.holdTouch) {
+      s.timer = setTimeout(function () {
+        if (sess !== s || s.drag || s.canceled) return;
+        s.timer = 0;
+        if (!s.hit.el.isConnected) { sess = null; return; }
+        if (!start(s)) return;
+        menuEat();
+        try { document.documentElement.setPointerCapture(s.id); } catch (_) {}
+      }, x.holdTouch);
+      return;
+    }
+    if (!x.distance && !x.hold) {
+      if (start(s)) e.preventDefault();
+      return;
+    }
+    if (!isTouch && x.hold) {
+      s.timer = setTimeout(function () {
+        if (sess !== s || s.drag || s.canceled) return;
+        s.timer = 0;
+        if (!s.hit.el.isConnected) { sess = null; return; }
+        if (!start(s)) return;
+        try { document.documentElement.setPointerCapture(s.id); } catch (_) {}
+      }, x.hold);
+    }
   }, true);
+  document.addEventListener('touchmove', function (e) {
+    if (sess && sess.drag && sess.touch && e.cancelable) e.preventDefault();
+  }, { capture: true, passive: false });
   document.addEventListener('pointermove', function (e) {
     if (sess) {
       const s = sess;
       if (e.pointerId !== s.id || s.canceled) return;
       if (!s.drag) {
-        if (Math.hypot(e.clientX - s.down.clientX, e.clientY - s.down.clientY) < s.hit.distance) return;
+        const dist = Math.hypot(e.clientX - s.down.clientX, e.clientY - s.down.clientY);
+        if (s.touch && s.hit.holdTouch) {
+          if (dist >= s.hit.touchSlop) { clearHold(s); sess = null; }
+          return;
+        }
+        if (dist < (s.hit.distance || 6)) return;
+        clearHold(s);
         if (!s.hit.el.isConnected) { sess = null; return; }
         if (!start(s)) return;
         // 排序时原抓手可能换位，用固定节点续收同一根指针。
-        document.documentElement.setPointerCapture(e.pointerId);
+        try { document.documentElement.setPointerCapture(e.pointerId); } catch (_) {}
       }
+      if (s.touch && e.cancelable) e.preventDefault();
       s.moved = true; s.drag.move(e); return;
     }
     if (e.pointerType === 'touch') return;
-    const x = hit(e.target, e), el = x && x.el;
+    const x = hit(e.target, e), el = x && x.cursor ? x.el : null;
     if (cur && cur !== el) cur.style.cursor = '';
     if (el) el.style.cursor = 'move';
     cur = el;
@@ -1110,16 +1160,27 @@ document.addEventListener('click', function (e) { if (CLICK_EAT) { e.stopImmedia
   function finish(e, cancel) {
     const s = sess; if (!s || (e.pointerId != null && e.pointerId !== s.id)) return;
     sess = null;
+    clearHold(s);
+    try { if (document.documentElement.hasPointerCapture?.(s.id)) document.documentElement.releasePointerCapture(s.id); } catch (_) {}
     document.body.classList.remove('edge-drag-active');
-    if (s.moved) clickEat();
+    if (s.moved || (s.activated && (s.hit.hold || s.hit.holdTouch))) {
+      clickEat();
+      if (s.touch) menuEat();
+    }
     if (s.drag && !s.canceled) s.drag.end(e, s.moved && !cancel);
   }
   document.addEventListener('pointerup', function (e) { finish(e, false); });
   document.addEventListener('pointercancel', function (e) { finish(e, true); });
   window.addEventListener('blur', function () { if (sess) finish(sess.down, true); });
   document.addEventListener('keydown', function (e) {
-    if (e.key !== 'Escape' || !sess?.drag || !sess.hit.distance || sess.canceled) return;
+    if (e.key !== 'Escape' || !sess || sess.canceled) return;
+    if (!sess.drag) {
+      if (sess.timer) { clearHold(sess); sess = null; }
+      return;
+    }
+    if (!(sess.hit.distance || sess.hit.hold || sess.hit.holdTouch)) return;
     e.preventDefault(); e.stopImmediatePropagation();
+    clearHold(sess);
     sess.canceled = true;
     sess.drag.end(sess.down, false);
     document.body.classList.remove('edge-drag-active');

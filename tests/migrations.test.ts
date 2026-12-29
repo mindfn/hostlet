@@ -779,3 +779,53 @@ test('v0 legacy layout upgrades straight through v1..v5 to v6, normalizing strin
   assert.equal(migrated.get('n_v0_unknown')!.group, undefined);
   assert.deepEqual(pendingMigrations(roots(home)), []);
 });
+
+test('v8 strips legacy topic pinned from topic.json and tree-log.jsonl while keeping mixed log fields and summary logs', async () => {
+  const t = await testHost();
+  const a = t.topics.create({ title: 'Alpha' });
+  const b = t.topics.create({ title: 'Beta' });
+  await t.close(true);
+  const home = t.home;
+  // Downgrade DB version to 7 and seed legacy pinned fields in topic.json and tree-log.jsonl.
+  const db = new DatabaseSync(join(home, 'hostlet.db'));
+  db.exec('PRAGMA user_version = 7');
+  db.close();
+  const fileA = join(home, 'topics', a.id, 'topic.json');
+  const fileB = join(home, 'topics', b.id, 'topic.json');
+  save(fileA, { ...(read(fileA) as Json), pinned: true });
+  save(fileB, { ...(read(fileB) as Json), pinned: false });
+  const logFile = join(home, 'topics', 'tree-log.jsonl');
+  const existingLog = readFileSync(logFile, 'utf8');
+  const pinOnly = JSON.stringify({ id: 'chg_pinonly', at: 100, by: 'owner', topicId: a.id, before: { pinned: false }, after: { pinned: true } });
+  const mixed = JSON.stringify({ id: 'chg_mixed', at: 101, by: 'owner', topicId: a.id, before: { title: 'OldAlpha', pinned: false }, after: { title: 'Alpha', pinned: true } });
+  const summaryEdit = JSON.stringify({ id: 'chg_summary', at: 102, by: 'owner', topicId: a.id, before: {}, after: {} });
+  writeFileSync(logFile, `${existingLog}${pinOnly}\n${mixed}\n${summaryEdit}\n`);
+
+  const pending = pendingMigrations(roots(home));
+  assert.equal(pending.length, 1);
+  assert.match(pending[0]!, /移除 2 个主题的旧 pinned 字段/);
+  assert.match(pending[0]!, /保留混合 1 条、丢弃纯置顶 1 条/);
+
+  migrate(roots(home));
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.equal(Object.hasOwn(read(fileA) as Json, 'pinned'), false);
+  assert.equal(Object.hasOwn(read(fileB) as Json, 'pinned'), false);
+  assert.equal(Object.hasOwn(read(fileA) as Json, 'order'), false, 'legacy pinned is discarded without creating order');
+  const logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Json);
+  assert.equal(logLines.some((l) => l.id === 'chg_pinonly'), false, 'pure pin-only log entry is dropped');
+  assert.equal(logLines.some((l) => l.id === 'chg_summary'), true, 'empty summary log entry is preserved');
+  const cleanedMixed = logLines.find((l) => l.id === 'chg_mixed')!;
+  assert.deepEqual(cleanedMixed.before, { title: 'OldAlpha' });
+  assert.deepEqual(cleanedMixed.after, { title: 'Alpha' });
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+
+  // Reopen host and undo the cleaned mixed entry: restores title without writing pinned back!
+  const reopened = await testHost(home);
+  try {
+    reopened.topics.undo('chg_mixed');
+    assert.equal(reopened.topics.get(a.id)!.title, 'OldAlpha');
+    assert.equal(Object.hasOwn(read(fileA) as Json, 'pinned'), false);
+  } finally {
+    await reopened.close();
+  }
+});

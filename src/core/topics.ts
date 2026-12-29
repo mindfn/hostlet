@@ -67,8 +67,18 @@ export const draftSchema = object({
   refs: array(draftRefSchema),
 }, ['revision', 'text', 'replyTo', 'quote', 'refs']);
 
-type Editable = Pick<Topic, 'title' | 'parentId' | 'tags' | 'refs' | 'pinned' | 'caps' | 'view' | 'members' | 'routing' | 'visibility' | 'deletedAt' | 'archivedAt'>;
-type TopicPatch = Partial<Omit<Editable, 'deletedAt' | 'archivedAt' | 'refs'>> & { refs?: TopicRefInput[] };
+type Editable = Pick<Topic, 'title' | 'parentId' | 'tags' | 'refs' | 'order' | 'caps' | 'view' | 'members' | 'routing' | 'visibility' | 'deletedAt' | 'archivedAt'>;
+export interface OrderAnchor {
+  parentId: string | null;
+  beforeId: string | null;
+  afterId: string | null;
+}
+type OrderPlacement = { kind: 'before'; id: string } | { kind: 'after'; id: string } | { kind: 'end' };
+type TopicPatch = Partial<Omit<Editable, 'deletedAt' | 'archivedAt' | 'refs' | 'order'>> & {
+  refs?: TopicRefInput[];
+  beforeId?: string;
+  afterId?: string;
+};
 type TopicCreateInput = Partial<Pick<Topic, 'id' | 'title' | 'parentId' | 'tags' | 'members' | 'routing' | 'visibility'>> & {
   refs?: TopicRefInput[];
   summary?: string;
@@ -142,6 +152,7 @@ export interface TreeChange {
   before: Partial<Editable>;
   after: Partial<Editable>;
   affected?: string[];
+  beforeAnchor?: OrderAnchor;
 }
 
 export interface TrashTopic extends Pick<Topic, 'id' | 'title' | 'parentId' | 'archivedAt' | 'tags'> {
@@ -249,8 +260,8 @@ export interface TopicOwnership {
   declareOptions: ReturnType<typeof makeTopicOptions>['declare'];
   optionForm: ReturnType<typeof makeTopicOptions>['form'];
   edit(id: string, patch: TopicPatch, by?: string, settings?: OptionEdit): { topic: Topic; change?: TreeChange };
-  /** Create a topic owned by a plugin (top-level unless `parentId` is given), with the declared pin and view. */
-  create(input: { title: string; summary: string; parentId?: string | null; pinned?: boolean; view?: TopicView | null }, plugin: string): Topic;
+  /** Create a topic owned by a plugin (top-level unless `parentId` is given), with the declared view. */
+  create(input: { title: string; summary: string; parentId?: string | null; view?: TopicView | null }, plugin: string): Topic;
   /** Return the live host-maintained system container topic, creating it at top-level on demand. */
   ensureSystem(): Topic;
   bind(id: string, plugin: string | null): Topic;
@@ -358,7 +369,7 @@ declare module '../runtime/runtime.ts' {
       trashChanged?: string[];
       tree?: {
         version: number; hasChildren: boolean; parents: { id: string; hasChildren: boolean }[];
-        oldParent: string | null; totalDelta: number; archiveDelta: number;
+        oldParent: string | null; totalDelta: number; archiveDelta: number; reorderedParent?: string;
       };
     };
     'topic.purged': { topicIds: string[] };
@@ -401,7 +412,8 @@ export const topicCreateIdSchema = {
   type: 'string', pattern: TOPIC_ID_PATTERN.source, maxLength: 128,
   description: '自定义主题编号，必须以 top_ 开头，后接小写英文字母或数字，最长 128 字符。省略时自动生成。',
 } as const;
-const TOPIC_PATCH_KEYS = ['title', 'parentId', 'tags', 'refs', 'pinned', 'caps', 'view', 'members', 'routing', 'visibility'] as const;
+const TOPIC_PATCH_KEYS = ['title', 'parentId', 'tags', 'refs', 'beforeId', 'afterId', 'caps', 'view', 'members', 'routing', 'visibility'] as const;
+const ORDER_STEP = 1024;
 const KEEP_DAYS = 'topics.trashKeepDays';
 export const SUMMARY_MAX_CHARS = 'topics.summaryMaxChars';
 const DAY = 86_400_000;
@@ -505,7 +517,7 @@ export function topicsPlugin(home: Home): Plugin {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
         const file = join(root, entry.name, 'topic.json');
         if (entry.isDirectory() && existsSync(file)) {
-          const { trashChangeId, summaryAuthor, plugin, system, autoTitle, options, optionVersions, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & Partial<StoredOptions> & { trashChangeId?: string; summaryAuthor?: unknown };
+          const { trashChangeId, summaryAuthor, plugin, system, autoTitle, options, optionVersions, pinned: _legacyPinned, order: rawOrder, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & Partial<StoredOptions> & { trashChangeId?: string; summaryAuthor?: unknown; pinned?: unknown };
           const id = elsewhere(stored.id) ? stored.id : entry.name;
           if (options || optionVersions) settings.stored.set(id, { options: options ?? {}, optionVersions: optionVersions ?? {} });
           if (trashChangeId) trashChanges.set(id, trashChangeId);
@@ -513,6 +525,7 @@ export function topicsPlugin(home: Home): Plugin {
           if (parsedAuthor) summaryAuthors.set(id, parsedAuthor);
           all.set(id, ownedTopic({
             ...stored, ...(autoTitle === true ? { autoTitle: true as const } : {}),
+            ...(typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? { order: rawOrder } : {}),
             caps: stored.caps ?? {}, view: stored.view ?? null, archivedAt: stored.archivedAt ?? null,
             deletedAt: stored.deletedAt ?? null, id, dir: dirOf(id),
           }, { plugin, system: system === true }));
@@ -596,8 +609,8 @@ export function topicsPlugin(home: Home): Plugin {
       });
       let treeVersion = 0;
       type Placement = Pick<Topic, 'parentId' | 'archivedAt' | 'deletedAt'>;
-      const announce = (topic: Topic, { before, trashChanged, prior }: {
-        before?: Partial<Editable>; trashChanged?: string[]; prior?: Placement | null;
+      const announce = (topic: Topic, { before, trashChanged, prior, reorderedParent }: {
+        before?: Partial<Editable>; trashChanged?: string[]; prior?: Placement | null; reorderedParent?: string;
       } = {}) => {
         const caps = before?.caps;
         const capsChanged = caps && [...new Set([...Object.keys(caps), ...Object.keys(topic.caps)])]
@@ -609,6 +622,7 @@ export function topicsPlugin(home: Home): Plugin {
           archiveDelta: Number(live(topic) && topic.archivedAt !== null) - Number(prior?.deletedAt === null && prior.archivedAt !== null),
           hasChildren: live(topic) && topic.archivedAt === null && index.hasChildren(topic.id),
           parents: [...new Set([prior?.parentId, topic.parentId])].flatMap((id) => id ? [{ id, hasChildren: index.hasChildren(id) }] : []),
+          ...(reorderedParent !== undefined ? { reorderedParent } : {}),
         };
         ctx.runtime.emit('topic.updated', {
           topic, ...(capsChanged?.length ? { capsChanged } : {}), ...(refsBefore ? { refsBefore } : {}), ...(trashChanged ? { trashChanged } : {}),
@@ -620,10 +634,74 @@ export function topicsPlugin(home: Home): Plugin {
         if (tree) push.send('topics.tree', { topicId: topic.id, ...tree });
         return topic;
       };
-      const record = (topicId: string, before: Partial<Editable>, after: Partial<Editable>, by: string, affected?: string[], id = newId('chg')): TreeChange => {
-        const entry = { id, at: Date.now(), by, topicId, before, after, affected };
+      const record = (topicId: string, before: Partial<Editable>, after: Partial<Editable>, by: string, affected?: string[], id = newId('chg'), beforeAnchor?: OrderAnchor): TreeChange => {
+        const entry: TreeChange = { id, at: Date.now(), by, topicId, before, after, ...(affected ? { affected } : {}), ...(beforeAnchor ? { beforeAnchor } : {}) };
         appendFileSync(logFile, `${JSON.stringify(entry)}\n`);
         return entry;
+      };
+      const posOf = (topic: Topic) => topic.order ?? topic.createdAt;
+      const compareTree = (a: Topic, b: Topic) => (posOf(a) - posOf(b)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      const activeSiblings = (parentId: string | null, excludeId?: string) =>
+        index.children(parentId).map((id) => all.get(id)!).filter((t) => live(t) && t.archivedAt === null && t.id !== excludeId).sort(compareTree);
+      const anchorOf = (topic: Topic): OrderAnchor => {
+        const sibs = activeSiblings(topic.parentId);
+        const idx = sibs.findIndex((t) => t.id === topic.id);
+        return {
+          parentId: topic.parentId,
+          afterId: idx > 0 ? sibs[idx - 1]!.id : null,
+          beforeId: idx >= 0 && idx + 1 < sibs.length ? sibs[idx + 1]!.id : null,
+        };
+      };
+      const endOrderFor = (parentId: string | null, excludeId?: string, now = Date.now()) => {
+        const sibs = activeSiblings(parentId, excludeId);
+        const maxPos = sibs.length ? Math.max(...sibs.map(posOf)) : undefined;
+        return { maxPos, order: maxPos !== undefined ? Math.max(now, maxPos + ORDER_STEP) : now };
+      };
+      const planPlacement = (topic: Topic, targetParent: string | null, placement: OrderPlacement):
+        { noop: true } | { noop: false; order: number; rebalanced: { topic: Topic; nextOrder: number }[] } => {
+        if (placement.kind === 'end') {
+          return { noop: false, order: endOrderFor(targetParent, topic.id).order, rebalanced: [] };
+        }
+        const anchor = all.get(placement.id);
+        if (!live(anchor)) throw new HttpError(400, `没有这个参照主题：${placement.id}`);
+        if (anchor.archivedAt !== null) throw new HttpError(409, `参照主题「${anchor.title}」已归档`);
+        if (anchor.id === topic.id) throw new HttpError(400, '不能以主题自身作为排序参照');
+        if ((anchor.parentId ?? null) !== (targetParent ?? null)) throw new HttpError(400, '同级排序的参照主题必须与目标主题处于同一父级');
+        if ((topic.parentId ?? null) === (targetParent ?? null)) {
+          const cur = activeSiblings(targetParent);
+          const curIdx = cur.findIndex((t) => t.id === topic.id);
+          const ancIdx = cur.findIndex((t) => t.id === anchor.id);
+          if ((placement.kind === 'before' && curIdx + 1 === ancIdx) || (placement.kind === 'after' && curIdx - 1 === ancIdx)) {
+            return { noop: true };
+          }
+        }
+        const sibs = activeSiblings(targetParent, topic.id);
+        const targetIdx = sibs.findIndex((t) => t.id === anchor.id);
+        const insertAt = placement.kind === 'before' ? targetIdx : targetIdx + 1;
+        const prev = sibs[insertAt - 1];
+        const next = sibs[insertAt];
+        const p = prev ? posOf(prev) : null;
+        const n = next ? posOf(next) : null;
+        if (p === null && n !== null) {
+          const cand = n - ORDER_STEP;
+          if (Number.isFinite(cand) && cand < n) return { noop: false, order: cand, rebalanced: [] };
+        } else if (p !== null && n === null) {
+          const cand = p + ORDER_STEP;
+          if (Number.isFinite(cand) && cand > p) return { noop: false, order: cand, rebalanced: [] };
+        } else if (p !== null && n !== null) {
+          const mid = p + (n - p) / 2;
+          if (Number.isFinite(mid) && mid > p && mid < n) return { noop: false, order: mid, rebalanced: [] };
+        }
+        const ordered = [...sibs.slice(0, insertAt), topic, ...sibs.slice(insertAt)];
+        const rebalanced: { topic: Topic; nextOrder: number }[] = [];
+        let ownOrder = (insertAt + 1) * ORDER_STEP;
+        for (let i = 0; i < ordered.length; i++) {
+          const one = ordered[i]!;
+          const nextOrder = (i + 1) * ORDER_STEP;
+          if (one.id === topic.id) ownOrder = nextOrder;
+          else if (one.order !== nextOrder) rebalanced.push({ topic: one, nextOrder });
+        }
+        return { noop: false, order: ownOrder, rebalanced };
       };
       const maxDepth = () => config.get<number>('settings', 'topics.maxDepth');
       /** How many levels a topic takes with everything under it. */
@@ -647,44 +725,84 @@ export function topicsPlugin(home: Home): Plugin {
         }
       };
       /** Apply a change to one topic and return the resulting log entry. */
-      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string, opts?: { keepAutoTitle?: boolean; unlogged?: true; settings?: OptionEdit; member?: boolean }) => {
-        const patch: Partial<Editable> = rawPatch.view !== undefined ? { ...rawPatch, view: normalizeView(rawPatch.view) } : rawPatch;
+      const change = (topic: Topic, rawPatch: Partial<Editable> & { beforeId?: string; afterId?: string }, by: string, opts?: { keepAutoTitle?: boolean; unlogged?: true; settings?: OptionEdit; member?: boolean; placement?: OrderPlacement }) => {
+        const { beforeId, afterId, order: _ignoreRawOrder, ...cleanPatch } = rawPatch;
+        if (beforeId !== undefined && afterId !== undefined) throw new HttpError(400, 'beforeId 和 afterId 不能同时指定');
+        if (cleanPatch.parentId !== undefined && (beforeId !== undefined || afterId !== undefined)) {
+          throw new HttpError(400, '跨层移动默认放到目标父级末尾，不能同时指定同级位置');
+        }
+        const patch: Partial<Editable> = cleanPatch.view !== undefined ? { ...cleanPatch, view: normalizeView(cleanPatch.view) } : { ...cleanPatch };
         if (patch.parentId !== undefined && patch.parentId !== null) {
           checkParent(patch.parentId);
           if (pathOf(patch.parentId).some((x) => x.id === topic.id)) throw new Error('不能把一个主题放到它自己的下面');
           fits(patch.parentId, heightOf(topic.id));
         }
+        const targetParent = patch.parentId !== undefined ? patch.parentId : topic.parentId;
+        const parentChanged = patch.parentId !== undefined && patch.parentId !== topic.parentId;
+        const placement: OrderPlacement | undefined = opts?.placement
+          ?? (beforeId !== undefined ? { kind: 'before', id: beforeId }
+            : afterId !== undefined ? { kind: 'after', id: afterId }
+              : parentChanged ? { kind: 'end' } : undefined);
+        let beforeAnchor: OrderAnchor | undefined;
+        let rebalanced: { topic: Topic; nextOrder: number }[] = [];
+        let reordered = false;
+        if (placement) {
+          const planned = planPlacement(topic, targetParent, placement);
+          if (!planned.noop) {
+            beforeAnchor = anchorOf(topic);
+            patch.order = planned.order;
+            rebalanced = planned.rebalanced;
+            reordered = true;
+          }
+        }
         const before: Partial<Editable> = {};
         const after: Partial<Editable> = {};
         for (const key of Object.keys(patch) as (keyof Editable)[]) {
-          if (patch[key] === undefined || JSON.stringify(patch[key]) === JSON.stringify(topic[key])) continue;
+          if (patch[key] === undefined) continue;
+          if (!(key === 'order' && reordered) && JSON.stringify(patch[key]) === JSON.stringify(topic[key])) continue;
           (before as Record<string, unknown>)[key] = topic[key] ?? null;
           (after as Record<string, unknown>)[key] = patch[key];
         }
         const clearAutoTitle = !opts?.keepAutoTitle && patch.title !== undefined && topic.autoTitle === true;
         const snapshot = opts?.settings && settings.prepare({ ...topic, ...after }, opts.settings, opts.member ? 'member' : 'owner');
-        if (!Object.keys(after).length && !clearAutoTitle && !snapshot) return;
-        const orderChanged = ['title', 'tags', 'parentId', 'pinned'].some((key) => key in after);
+        if (!Object.keys(after).length && !clearAutoTitle && !snapshot && !rebalanced.length) return;
+        const orderChanged = ['title', 'tags', 'parentId', 'order'].some((key) => key in after) || rebalanced.length > 0;
         const prior = orderChanged ? ownedTopic({ ...topic }) : undefined;
         const commit = () => {
           const next = clearAutoTitle
             ? (() => { const { autoTitle: _drop, ...rest } = topic; return ownedTopic({ ...rest, ...after }); })()
             : ownedTopic({ ...topic, ...after });
           const previous = settings.stored.get(topic.id);
-          save(next, undefined, snapshot);
+          const savedPrev: { topic: Topic; prev: Topic }[] = [];
+          let topicWritten = false;
           let entry: TreeChange | undefined;
           try {
-            if (!opts?.unlogged && Object.keys(after).length) entry = record(topic.id, before, after, by);
+            for (const item of rebalanced) {
+              const prevSib = ownedTopic({ ...item.topic });
+              const nextSib = ownedTopic({ ...item.topic, order: item.nextOrder });
+              save(nextSib);
+              item.topic.order = item.nextOrder;
+              savedPrev.push({ topic: item.topic, prev: prevSib });
+            }
+            save(next, undefined, snapshot);
+            topicWritten = true;
+            if (!opts?.unlogged && Object.keys(after).length) entry = record(topic.id, before, after, by, undefined, undefined, beforeAnchor);
           } catch (error) {
-            // A tree-log failure must not leave a rejected form on disk or publish its versions.
+            // Roll back topic, rebalanced siblings, and settings together so failures never leave partial order state.
             if (previous) settings.stored.set(topic.id, previous);
             else settings.stored.delete(topic.id);
-            save(topic);
+            if (topicWritten) save(topic);
+            for (const { topic: sib, prev } of savedPrev.reverse()) {
+              if (prev.order === undefined) delete sib.order;
+              else sib.order = prev.order;
+              save(prev);
+            }
             throw error;
           }
           Object.assign(topic, after);
           if (clearAutoTitle) delete topic.autoTitle;
-          announce(topic, { before, prior });
+          if (rebalanced.length) pushedTopics.upsert(rebalanced.map((item) => item.topic));
+          announce(topic, { before, prior, ...(rebalanced.length ? { reorderedParent: targetParent ?? '' } : {}) });
           if ('title' in after) ctx.runtime.emit('address.changed', { addresses: [address.topic(topic.id)] });
           return entry;
         };
@@ -932,7 +1050,7 @@ export function topicsPlugin(home: Home): Plugin {
         return { entry, topic, affected, history };
       };
 
-      const createTopic = (input: TopicCreateInput & { pinned?: boolean; view?: TopicView | null }, by: string, ownership?: Ownership, remoteId?: string) => {
+      const createTopic = (input: TopicCreateInput & { view?: TopicView | null }, by: string, ownership?: Ownership, remoteId?: string) => {
         if (input.id !== undefined && (typeof input.id !== 'string' || input.id.length > topicCreateIdSchema.maxLength || !TOPIC_ID_PATTERN.test(input.id))) {
           throw new HttpError(400, topicCreateIdSchema.description);
         }
@@ -943,18 +1061,21 @@ export function topicsPlugin(home: Home): Plugin {
         const title = input.title?.trim() ?? '';
         const refs = normalizeRefs(id, input.refs ?? [], []);
         const members = normalizeMembers(input.members).filter(Boolean);
+        let parentId: string | null = null;
+        if (input.parentId) {
+          checkParent(input.parentId);
+          fits(input.parentId, 1);
+          parentId = input.parentId;
+        }
+        const { maxPos, order: endOrder } = endOrderFor(parentId, undefined, now);
         const topic: Topic = {
-          id, title: title || UNTITLED, ...(title ? {} : { autoTitle: true as const }), parentId: null, tags: input.tags ?? [], refs,
-          pinned: input.pinned ?? false, caps: {}, view: input.view ? normalizeView(input.view) : null, dir: dirOf(id), createdAt: now, lastActiveAt: now, archivedAt: null, deletedAt: null,
+          id, title: title || UNTITLED, ...(title ? {} : { autoTitle: true as const }), parentId, tags: input.tags ?? [], refs,
+          ...(maxPos !== undefined && maxPos >= now ? { order: endOrder } : {}),
+          caps: {}, view: input.view ? normalizeView(input.view) : null, dir: dirOf(id), createdAt: now, lastActiveAt: now, archivedAt: null, deletedAt: null,
           ...(members.length ? { members } : {}),
           ...(input.routing && input.routing.mode !== 'recent' ? { routing: input.routing } : {}),
           ...(input.visibility === 'local' ? { visibility: input.visibility } : {}),
         };
-        if (input.parentId) {
-          checkParent(input.parentId);
-          fits(input.parentId, 1);
-          topic.parentId = input.parentId;
-        }
         const initialSummary = normalizeSummary(input.summary ?? '');
         try {
           mkdirSync(topic.dir);
@@ -998,7 +1119,7 @@ export function topicsPlugin(home: Home): Plugin {
         return { topic, change: edited };
       };
       const topics: Topics = {
-        list: () => [...all.values()].filter(live).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActiveAt - a.lastActiveAt),
+        list: () => [...all.values()].filter(live).sort((a, b) => b.lastActiveAt - a.lastActiveAt),
         all: () => [...all.values()],
         get: (id) => all.get(id),
         ofFolder: (name) => all.get(name) ?? [...all.values()].find(({ dir }) => dir === join(root, name)),
@@ -1024,7 +1145,7 @@ export function topicsPlugin(home: Home): Plugin {
             topic, path: path.map((t) => ({ id: t.id, title: t.title })), level: path.length, maxDepth: maxDepth(),
             summary, summaryVersion: summaryVersionOf(summary),
             above: path.slice(0, -1).map((t) => ({ id: t.id, title: t.title, dir: t.dir, summary: topics.summary(t.id), archivedAt: t.archivedAt })),
-            children: topics.children(id).sort((a, b) => a.createdAt - b.createdAt).map((t) => ({ id: t.id, title: t.title })), refs: topics.refsOf(id),
+            children: topics.children(id).sort(compareTree).map((t) => ({ id: t.id, title: t.title })), refs: topics.refsOf(id),
             topicRefs: topics.topicRefsOf(id), referencedBy: topics.referencedBy(id),
           };
         },
@@ -1193,7 +1314,42 @@ export function topicsPlugin(home: Home): Plugin {
           if (entry.after.deletedAt != null) restoreBatch(topic, affected, by);
           // Undo creation or a restoration by returning its subtree to the trash.
           else if (entry.before.deletedAt != null) applyDeletion(topic, affected, Date.now(), by);
-          else change(needActive(topic.id), entry.before, by);
+          else {
+            const activeTopic = needActive(topic.id);
+            const { order: _dropOrder, pinned: _dropPinned, ...restBefore } = entry.before as Partial<Editable> & { pinned?: unknown };
+            let placement: OrderPlacement | undefined;
+            if (entry.beforeAnchor) {
+              const targetParent = restBefore.parentId !== undefined ? restBefore.parentId : activeTopic.parentId;
+              const isReorderOnly = restBefore.parentId === undefined;
+              if (isReorderOnly && (activeTopic.parentId ?? null) !== (entry.beforeAnchor.parentId ?? null)) {
+                throw new HttpError(409, '主题已移动到其他层级，无法撤销此排序');
+              }
+              const sibs = activeSiblings(targetParent, activeTopic.id);
+              const { afterId, beforeId } = entry.beforeAnchor;
+              const pIdx = afterId ? sibs.findIndex((s) => s.id === afterId) : -1;
+              const nIdx = beforeId ? sibs.findIndex((s) => s.id === beforeId) : -1;
+              if (afterId && beforeId) {
+                if (pIdx >= 0 && nIdx >= 0) {
+                  if (pIdx > nIdx) throw new HttpError(409, '原相邻主题顺序已变化，无法可靠撤销此排序');
+                  placement = { kind: 'after', id: afterId };
+                } else if (pIdx >= 0) placement = { kind: 'after', id: afterId };
+                else if (nIdx >= 0) placement = { kind: 'before', id: beforeId };
+                else if (sibs.length === 0) placement = { kind: 'end' };
+                else throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
+              } else if (beforeId) {
+                if (nIdx >= 0) placement = { kind: 'before', id: beforeId };
+                else if (sibs.length === 0) placement = { kind: 'end' };
+                else throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
+              } else if (afterId) {
+                if (pIdx >= 0) placement = { kind: 'after', id: afterId };
+                else if (sibs.length === 0) placement = { kind: 'end' };
+                else throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
+              } else {
+                placement = { kind: 'end' };
+              }
+            }
+            if (Object.keys(restBefore).length || placement) change(activeTopic, restBefore, by, placement ? { placement } : undefined);
+          }
         },
         drafts: () => pushedDrafts.list(),
         draftsOf: (id) => (db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE topic_id = ? AND (text <> '' OR refs <> '[]')").all(id) as Row[]).map(draftRow),

@@ -2991,53 +2991,49 @@ test('sidebar search sends a normalized title query and clears on whitespace', a
   assert.equal(nav.run('HL_NAV.search'), null);
 });
 
-test('pins are sorted within their siblings while search and the archive are ordered by activity', () => {
+test('explicit sibling order governs the tree while search and the archive are ordered by activity', () => {
   const nav = topicNav();
   nav.run(`
-    const parent = addTopic('parent', { title: '项目' });
-    const first = addTopic('first', { title: '设计决策', parentId: 'parent', tags: ['设计'], lastActiveAt: 90 });
-    const oldPin = addTopic('oldPin', { title: '设计决策', parentId: 'parent', tags: ['设计'], pinned: true, lastActiveAt: 40 });
-    const newPin = addTopic('newPin', { parentId: 'parent', pinned: true });
-    const other = addTopic('other', { title: '另一项目', pinned: true });
-    const otherChild = addTopic('otherChild', { parentId: 'other', pinned: true });
+    const parent = addTopic('parent', { title: '项目', order: 20 });
+    const first = addTopic('first', { title: '设计决策', parentId: 'parent', tags: ['设计'], order: 30, lastActiveAt: 90 });
+    const early = addTopic('early', { title: '设计决策', parentId: 'parent', tags: ['设计'], order: 10, lastActiveAt: 40 });
+    const middle = addTopic('middle', { parentId: 'parent', order: 20 });
+    const other = addTopic('other', { title: '另一项目', order: 10 });
+    const otherChild = addTopic('otherChild', { parentId: 'other', order: 10 });
     const oldArchive = addTopic('oldArchive', { title: '设计决策', parentId: 'parent', tags: ['设计'],
-      pinned: true, archivedAt: 1, lastActiveAt: 10 });
+      order: 15, archivedAt: 1, lastActiveAt: 10 });
     const newArchive = addTopic('newArchive', { title: '设计决策', parentId: 'other', tags: ['设计'],
       archivedAt: 2, lastActiveAt: 110 });
     hlTopicFolds().parent = hlTopicFolds().other = hlTopicFolds().__archived__ = true;
   `);
   assert.deepEqual(nav.value('treeOrder("")'), ['other', 'parent', '__archived__']);
-  assert.deepEqual(nav.value('treeOrder("parent")'), ['oldPin', 'newPin', 'first']);
+  assert.deepEqual(nav.value('treeOrder("parent")'), ['early', 'middle', 'first']);
   assert.deepEqual(nav.value('treeOrder("other")'), ['otherChild']);
   assert.deepEqual(nav.value('treeOrder("__archived__")'), ['newArchive', 'oldArchive']);
   assert.equal(nav.run('rowIn("", "__archived__").archiveCount'), 2);
   assert.equal(nav.run('rowIn("__archived__", "oldArchive").sub'), '项目');
-  assert.equal(nav.run('rowIn("__archived__", "oldArchive").pinned'), false);
-  assert.equal(nav.run('["", "parent", "other", "__archived__"].flatMap(branchRows).filter(n => n.id === "oldPin").length'), 1);
+  assert.equal(nav.run('typeof A.hlPin'), 'undefined', 'topic pinning action is removed');
+  assert.equal(nav.run('["", "parent", "other", "__archived__"].flatMap(branchRows).filter(n => n.id === "early").length'), 1);
   assert.equal(pdl.views['nav.topics'].blocks.some((b: { id?: string }) => b.id === 'hl-topics-pinned'), false);
+  assert.equal(pdl.frags.topicIndicators.some((b: { icon?: string }) => b.icon === 'pin'), false);
+  assert.equal(pdl.frags.topicRowActions[0].items.some((b: { act?: string }) => b.act === 'hlPin'), false);
 
-  nav.run("HU.topicQ = '决策'; seedSearch(['newArchive', 'first', 'oldPin', 'oldArchive']);");
-  assert.deepEqual(nav.value('VM.hlNav().hits[0].items.map(n => [n.id, n.sub, n.pinned, n.archived])'), [
-    ['newArchive', '另一项目', false, true], ['first', '项目', false, false],
-    ['oldPin', '项目', true, false], ['oldArchive', '项目', false, true],
+  nav.run("HU.topicQ = '决策'; seedSearch(['newArchive', 'first', 'early', 'oldArchive']);");
+  assert.deepEqual(nav.value('VM.hlNav().hits[0].items.map(n => [n.id, n.sub, n.archived])'), [
+    ['newArchive', '另一项目', true], ['first', '项目', false],
+    ['early', '项目', false], ['oldArchive', '项目', true],
   ]);
   assert.equal(nav.run('VM.hlNav().showTree'), false);
 
   nav.run(`
-    const patches = [];
-    hlFetch = (method, path, body) => {
-      patches.push([method, path, body]);
-      oldPin.pinned = body.pinned; fixtureTopicPages();
-      return Promise.resolve({});
-    };
-    A.hlPin({ id: 'oldPin' });
+    early.order = 40;
+    fixtureTopicPages();
     HU.topicQ = '';
   `);
-  assert.deepEqual(nav.value('patches'), [['PATCH', '/api/topics/oldPin', { pinned: false }]]);
-  assert.deepEqual(nav.value('treeOrder("parent")'), ['newPin', 'first', 'oldPin']);
+  assert.deepEqual(nav.value('treeOrder("parent")'), ['middle', 'first', 'early']);
   assert.deepEqual(nav.value('treeOrder("other")'), ['otherChild']);
   nav.run('oldArchive.archivedAt = null; fixtureTopicPages()');
-  assert.deepEqual(nav.value('treeOrder("parent")'), ['newPin', 'oldArchive', 'first', 'oldPin']);
+  assert.deepEqual(nav.value('treeOrder("parent")'), ['oldArchive', 'middle', 'first', 'early']);
   assert.deepEqual(nav.value('treeOrder("__archived__")'), ['newArchive']);
   nav.run('HL.topics.forEach(t => { t.archivedAt = 10; }); fixtureTopicPages()');
   assert.deepEqual(nav.value('treeOrder("")'), ['__archived__']);
@@ -3336,7 +3332,7 @@ test('each ancestor gets one descendant rollup with concurrent runners and disti
   assert.equal(nav.run('rowIn("", "other").collapsedTip'), undefined);
   assert.equal(archive().collapsedTip, '归档主题正在运行 · other › 末端（甲、乙） · 归档主题有 7 条未读消息 · 4 项待确认 · 2 条 @你');
   nav.run("leaf.archivedAt = null; seedStatus('leaf', {}); fixtureTopicPages(); hlTopicFolds().other = true");
-  assert.equal(nav.run('rowIn("other", "leaf").pinned'), true);
+  assert.equal(nav.run('rowIn("other", "leaf").archived'), false);
   assert.equal(archive().collapsedTip, archivedTip);
 
   nav.run("hlTopicFolds().other = false; seedStatus('leaf', { running: [], cards: 0, mentions: 0, unread: 0 })");
@@ -3385,7 +3381,7 @@ test('rendered tree arrows use the same collapsed hint for running and unread de
   assert.match(arrow('__archived__'), /data-tip="归档主题有 4 条未读消息".*data-i="doubleRight"/);
   assert.doesNotMatch(nav.run('treeHtml()'), /data-id="top_leaf"/);
   assert.match(row('top_root'), /data-tone="run"[^>]*data-tip="本主题成员 正在运行"/);
-  assert.match(row('top_root'), /data-i="pin"/);
+  assert.doesNotMatch(row('top_root'), /data-i="pin"/);
   assert.match(row('top_root'), /class="badge count num" data-tip="7 条未读消息">7<\/span>/);
   assert.doesNotMatch(row('top_root'), /data-i="(?:pulse|bell)"/);
 
@@ -11984,7 +11980,7 @@ test('usage search scopes only from its topic condition and ignores a response f
     render = () => {};
     fixtureTopics([
       { id: 'top_a', title: 'Alpha', createdAt: 1, archivedAt: null },
-      { id: 'top_b', title: 'Beta', createdAt: 2, pinned: true, archivedAt: null },
+      { id: 'top_b', title: 'Beta', createdAt: 2, order: 0, archivedAt: null },
       { id: 'top_child', title: 'Child', createdAt: 3, parentId: 'top_a', archivedAt: null },
       { id: 'top_peer', title: 'Child', createdAt: 4, parentId: 'top_b', archivedAt: null },
       { id: 'top_archived', title: 'Archived', createdAt: 5, archivedAt: 6 },
@@ -26651,7 +26647,7 @@ test('the composer, the message actions and the topic menus are greyed out with 
   assert.equal(acts.hlMsgDelete, '这个主题没有开放这项操作');
 
   const menu = (id: string) => JSON.parse(String(nav.run(`JSON.stringify(Object.fromEntries(pvMenu(pdl.frags.topicRowActions[0].items.flatMap((item) => item.$frag ? pdl.frags[item.$frag] : [item]), hlNavTopicRow(hlTopic('${id}'), true), {}).map((x) => [x.act, x.why])))`)));
-  assert.deepEqual(menu('share:f1/topic/top_far'), { hlSubNew: '这个主题没有开放这项操作', hlRename: '这个主题没有开放这项操作', hlPin: '', hlTopicSet: '', hlArchive: '这个主题没有开放这项操作', hlDelete: '' });
+  assert.deepEqual(menu('share:f1/topic/top_far'), { hlSubNew: '这个主题没有开放这项操作', hlRename: '这个主题没有开放这项操作', hlTopicSet: '', hlArchive: '这个主题没有开放这项操作', hlDelete: '' });
   assert.equal(Object.values(menu('mine')).every((why) => why === ''), true);
 
   nav.run("globalThis.told = []; toast = (text) => told.push(text); A.hlChatSearchToggle(); hlAddComposerFiles('hl-input', [{ name: 'a.txt' }]); A.hlRename({ id: 'share:f1/topic/top_far' });");
@@ -29284,4 +29280,245 @@ test('external messages offer Reply, including a read-only visitor whose reply s
   assert.equal(nav.run("route('m0').unavailable"), 'desk:friend');
   assert.equal(nav.run("route('m1').unavailable"), 'desk:visitor');
   assert.equal(nav.run("route('m1').to.length"), 0);
+});
+
+test('reorderedParent drops delayed page-2 cursor responses, reloads 80-item batches without duplicates, and keeps selected topic', async () => {
+  const nav = topicNav();
+  await nav.run(`(async () => {
+    const parent = addTopic('p', { title: 'Big' });
+    const kids = Array.from({ length: 81 }, (_, i) => addTopic('k' + String(i).padStart(2, '0'), {
+      title: 'K' + i, parentId: 'p', order: (i + 1) * 10,
+    }));
+    hlTopicFolds().p = true;
+    HL.topic = { id: 'k80', messages: [], live: {} };
+    S.route = 'chat';
+    HL_NAV.treeVersion = 1;
+    HL_NAV.epoch = 'ep1';
+    const page = hlNavPageAt('p', 1);
+    page.ids = kids.slice(0, 80).map(k => k.id);
+    page.loaded = true;
+    page.version = 1;
+    page.next = { at: 800, id: 'k79' };
+    let resolveDelayedPage2;
+    const calls = [];
+    // Simulate rebalanced server order: k80 moved right after k00.
+    const rebalanced = [kids[0], kids[80], ...kids.slice(1, 80)].map((k, idx) => ({ ...k, order: (idx + 1) * 1024 }));
+    hlFetch = (method, path, body, signal) => {
+      calls.push({ body, aborted: () => !!signal?.aborted });
+      if (calls.length === 1) {
+        // Delayed old-cursor page 2: resolves AFTER rebalance, even carrying the new treeVersion=2!
+        return new Promise(resolve => { resolveDelayedPage2 = resolve; });
+      }
+      const cur = body.parents[0].cursor;
+      const start = cur ? rebalanced.findIndex(k => k.id === cur.id) + 1 : 0;
+      const slice = rebalanced.slice(start, start + 80);
+      const last = start + 80 < rebalanced.length ? slice.at(-1) : null;
+      return Promise.resolve({
+        epoch: 'ep1', treeVersion: 2, ancestors: [],
+        pages: [{ parent: 'p', items: slice.map(t => ({ topic: t, hasChildren: false })), next: last ? { at: last.order, id: last.id } : null }],
+      });
+    };
+    const oldRead = hlNavRead([page], true, 'tree');
+    // Rebalance push arrives while old page-2 request is still in flight.
+    for (const t of rebalanced) hlRememberTopic(t);
+    hlNavTreePatched({ topicId: 'k80', version: 2, oldParent: 'p', totalDelta: 0, archiveDelta: 0, hasChildren: false, parents: [{ id: 'p', hasChildren: true }], reorderedParent: 'p' });
+    // Now resolve the delayed old-cursor page-2 response with the NEW treeVersion=2 (simulating old cursor arriving late at server).
+    resolveDelayedPage2({
+      epoch: 'ep1', treeVersion: 2, ancestors: [],
+      pages: [{ parent: 'p', items: [{ topic: rebalanced[79], hasChildren: false }, { topic: rebalanced[80], hasChildren: false }], next: null }],
+    });
+    await oldRead;
+    await new Promise(r => setTimeout(r, 20));
+    globalThis.__reorderedResult = {
+      abortedOld: calls[0].aborted(),
+      callCount: calls.length,
+      ids: HL_NAV.pages.get('p').ids.slice(),
+      next: HL_NAV.pages.get('p').next,
+      selectedRow: rowIn('p', 'k80')?.id || null,
+    };
+  })()`);
+  const res = nav.value('__reorderedResult');
+  assert.equal(res.abortedOld, true, 'delayed old-cursor page-2 request is aborted on reorderedParent');
+  assert.equal(res.ids.length, 80, 'reloaded exact 80-item page without stale duplicates');
+  assert.equal(new Set(res.ids).size, 80);
+  assert.equal(res.ids[0], 'k00');
+  assert.equal(res.ids[1], 'k80');
+  assert.equal(res.ids[2], 'k01');
+  assert.deepEqual(res.next, { at: 80 * 1024, id: 'k78' });
+  assert.equal(res.selectedRow, 'k80', 'selected topic stays visible and intact');
+
+  // Verify responseBeforePush (old-cursor read returns new treeVersion before SSE) and newerPush (another parent bumps treeVersion mid-reload).
+  await nav.run(`(async () => {
+    const out = [];
+    for (const mode of ['responseBeforePush', 'newerPush']) {
+      const pid = 'race_' + mode;
+      const base = HL_NAV.treeVersion, v = base + 1;
+      addTopic(pid, { title: pid, parentId: null });
+      const kids = Array.from({ length: 81 }, (_, i) => addTopic(pid + '_k' + i, { title: 'K' + i, parentId: pid, order: 1800000000000 + i }));
+      kids.slice(0, 80).forEach(k => hlRememberTopic(k));
+      const page = hlNavPageAt(pid, 1);
+      Object.assign(page, { ids: kids.slice(0, 80).map(k => k.id), loaded: true, version: base, next: { at: kids[79].order, id: kids[79].id } });
+      delete page.baseVersion;
+      const seq = [kids[0], kids[80], ...kids.slice(1, 80)].map((k, i) => ({ ...k, order: (i + 1) * 1024 }));
+      let calls = 0, release;
+      hlFetch = (method, path, body) => {
+        calls++;
+        const cur = body.parents[0].cursor;
+        const items = seq.filter(x => !cur || x.order > cur.at).slice(0, 80).map(t => ({ topic: t, hasChildren: false }));
+        const last = items.at(-1)?.topic;
+        const response = {
+          epoch: 'ep1', treeVersion: Math.max(HL_NAV.treeVersion, v), ancestors: [],
+          pages: [{ parent: pid, items, next: last && last !== seq.at(-1) ? { at: last.order, id: last.id } : null }],
+        };
+        if (mode === 'newerPush' && calls === 1) return new Promise(r => { release = () => r(response); });
+        return Promise.resolve(response);
+      };
+      if (mode === 'responseBeforePush') await hlNavRead([page], true, 'tree');
+      seq.forEach(k => hlRememberTopic(k));
+      hlNavTreePatched({ topicId: kids[80].id, version: v, oldParent: pid, totalDelta: 0, archiveDelta: 0, hasChildren: false, parents: [], reorderedParent: pid });
+      if (mode === 'newerPush') {
+        hlNavTreePatched({ topicId: 'other_' + mode, version: v + 1, oldParent: '', totalDelta: 0, archiveDelta: 0, hasChildren: false, parents: [] });
+        release();
+      }
+      await new Promise(r => setTimeout(r, 40));
+      await A.hlNavMore({ parent: pid });
+      await new Promise(r => setTimeout(r, 40));
+      out.push({ mode, n: page.ids.length, stale: !!page.stale, next: page.next, second: page.ids[1] });
+    }
+    globalThis.__raceResults = out;
+  })()`);
+  const races = nav.value('__raceResults');
+  assert.deepEqual(races.map((r: any) => r.n), [81, 81], 'both responseBeforePush and newerPush preserve full 81-item pagination');
+  assert.deepEqual(races.map((r: any) => r.stale), [false, false]);
+  assert.deepEqual(races.map((r: any) => r.second), ['race_responseBeforePush_k80', 'race_newerPush_k80']);
+
+  // Same-parent single-topic reorder past page.next (e.g. item #79 moved after #80 without rebalance) reloads page 1 instead of dropping #79 off page 1.
+  await nav.run(`(async () => {
+    const pid = 'tail_swap';
+    const base = HL_NAV.treeVersion, v = base + 1;
+    addTopic(pid, { title: pid, parentId: null });
+    const kids = Array.from({ length: 82 }, (_, i) => addTopic(pid + '_k' + i, { title: 'K' + i, parentId: pid, deletedAt: null, order: 1000 + i * 2 }));
+    const page = hlNavPageAt(pid, 1);
+    Object.assign(page, { ids: kids.slice(0, 80).map(k => k.id), loaded: true, version: base, baseVersion: base, next: { at: kids[79].order, id: kids[79].id } });
+    // Swap #78 after #79 without rebalance: #78 gets midpoint order between #79 (1158) and #80 (1160) = 1159 > page.next.at (1158).
+    const moved = { ...hlTopic(kids[78].id), order: kids[79].order + 1 };
+    hlRememberTopic(moved);
+    const updatedSeq = [...kids.slice(0, 78).map(k => hlTopic(k.id)), hlTopic(kids[79].id), moved, ...kids.slice(80).map(k => hlTopic(k.id))];
+    hlFetch = (method, path, body) => {
+      const cur = body.parents[0].cursor;
+      const items = updatedSeq.filter(x => !cur || x.order > cur.at).slice(0, 80).map(t => ({ topic: t, hasChildren: false }));
+      const last = items.at(-1)?.topic;
+      return Promise.resolve({
+        epoch: 'ep1', treeVersion: v, ancestors: [],
+        pages: [{ parent: pid, items, next: last && last !== updatedSeq.at(-1) ? { at: last.order, id: last.id } : null }],
+      });
+    };
+    hlNavTreePatched({ topicId: moved.id, version: v, oldParent: pid, totalDelta: 0, archiveDelta: 0, hasChildren: false, parents: [] });
+    await new Promise(r => setTimeout(r, 40));
+    globalThis.__tailSwap = { n: page.ids.length, last: page.ids.at(-1), next: page.next, stale: !!page.stale };
+  })()`);
+  const tailSwap = nav.value('__tailSwap');
+  assert.equal(tailSwap.n, 80, 'page 1 keeps 80 items instead of shrinking to 79');
+  assert.equal(tailSwap.last, 'tail_swap_k78', 'item moved after #80 remains visible at end of page 1');
+  assert.deepEqual(tailSwap.next, { at: 1159, id: 'tail_swap_k78' });
+  assert.equal(tailSwap.stale, false);
+});
+
+test('EDGE_DRAG touch long-press consumes click before TAP_HOST, sends zero PATCH on in-place release, and cancels on swipe or Escape', async () => {
+  const vm = await import('node:vm');
+  const winListeners = new Map<string, Array<{ fn: (e: any) => void; capture: boolean }>>();
+  const docListeners = new Map<string, Array<{ fn: (e: any) => void; capture: boolean }>>();
+  const addL = (map: Map<string, Array<{ fn: (e: any) => void; capture: boolean }>>) => (type: string, fn: (e: any) => void, opts?: unknown) => {
+    const capture = opts === true || (typeof opts === 'object' && !!opts && !!(opts as { capture?: boolean }).capture);
+    const list = map.get(type) ?? [];
+    list.push({ fn, capture });
+    map.set(type, list);
+  };
+  const fire = (target: 'win' | 'doc', type: string, event: any) => {
+    let stopped = false;
+    event.stopImmediatePropagation = () => { stopped = true; };
+    event.stopPropagation = () => {};
+    event.preventDefault = () => { event.defaultPrevented = true; };
+    const run = (list: Array<{ fn: (e: any) => void; capture: boolean }> | undefined) => {
+      for (const item of list ?? []) {
+        if (stopped) break;
+        item.fn(event);
+      }
+    };
+    if (target === 'win') run(winListeners.get(type));
+    run(docListeners.get(type));
+    return event;
+  };
+  const rowClasses = new Set<string>();
+  const rowEl = {
+    isConnected: true,
+    style: { cursor: '' },
+    classList: {
+      add: (c: string) => rowClasses.add(c),
+      remove: (c: string) => rowClasses.delete(c),
+      contains: (c: string) => rowClasses.has(c),
+    },
+    matches: (sel: string) => sel.includes('.lr'),
+    closest: (sel: string) => sel.includes('.lr') ? rowEl : null,
+    contains: (other: unknown) => other === rowEl,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 32, width: 200, height: 32 }),
+  };
+  const ctx = vm.createContext({
+    console, setTimeout, clearTimeout,
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class {},
+    matchMedia: () => ({ matches: true, addEventListener() {} }),
+    document: {
+      addEventListener: addL(docListeners),
+      getElementById: () => null,
+      body: { classList: { add() {}, remove() {} } },
+      documentElement: { setPointerCapture() {}, hasPointerCapture: () => false, releasePointerCapture() {} },
+      querySelectorAll: () => [],
+    },
+    window: { addEventListener: addL(winListeners) },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    history: { replaceState() {} },
+    location: { hash: '', search: '' },
+  });
+  for (const file of ['pdl/engine/i18n.js', 'pdl/engine/core.js', 'pdl/engine/proj.js', 'pdl/engine/frame.js', 'pdl/engine/units.js', 'pdl/engine/pdl-view.js', 'pdl/library/registry.js', 'pdl/library/rows.js']) {
+    new vm.Script(read(file), { filename: file }).runInContext(ctx);
+  }
+  const events: string[] = [];
+  (new vm.Script('EDGE_DRAG').runInContext(ctx) as any[]).push({
+    find: (t: unknown) => t === rowEl ? { el: rowEl, whole: true, distance: 6, hold: 30, holdTouch: 30, touchSlop: 8, cursor: false } : null,
+    start: () => {
+      events.push('start');
+      return {
+        move: () => { events.push('move'); },
+        end: (_e: unknown, moved: boolean) => { events.push('end:' + moved); },
+      };
+    },
+  });
+
+  // 1) Touch long-press activates at 30ms, releases in place (moved=false), eats trailing click BEFORE TAP_HOST (no tap-on!).
+  fire('doc', 'pointerdown', { button: 0, isPrimary: true, pointerId: 1, pointerType: 'touch', clientX: 50, clientY: 16, target: rowEl });
+  await new Promise((r) => setTimeout(r, 45));
+  fire('doc', 'pointerup', { pointerId: 1, pointerType: 'touch', clientX: 50, clientY: 16, target: rowEl });
+  const clickAfterHold = fire('win', 'click', { target: rowEl });
+  assert.deepEqual(events, ['start', 'end:false']);
+  assert.equal(clickAfterHold.defaultPrevented, true, 'CLICK_EAT consumes trailing click after activated long-press');
+  assert.equal(rowClasses.has('tap-on'), false, 'TAP_HOST does not mark tap-on on consumed long-press click');
+  const menuAfterHold = fire('win', 'contextmenu', { target: rowEl });
+  assert.equal(menuAfterHold.defaultPrevented, true, 'touch long-press suppresses trailing OS contextmenu');
+
+  // 2) Touch vertical swipe (>= 8px) before holdTouch cancels drag and preserves native scrolling.
+  events.length = 0;
+  fire('doc', 'pointerdown', { button: 0, isPrimary: true, pointerId: 2, pointerType: 'touch', clientX: 50, clientY: 16, target: rowEl });
+  fire('doc', 'pointermove', { pointerId: 2, pointerType: 'touch', clientX: 50, clientY: 30, target: rowEl });
+  await new Promise((r) => setTimeout(r, 45));
+  fire('doc', 'pointerup', { pointerId: 2, pointerType: 'touch', clientX: 50, clientY: 30, target: rowEl });
+  assert.deepEqual(events, [], 'touch scroll swipe never activates drag');
+
+  // 3) Escape mid-drag cancels cleanly with moved=false.
+  fire('doc', 'pointerdown', { button: 0, isPrimary: true, pointerId: 3, pointerType: 'mouse', clientX: 50, clientY: 16, target: rowEl });
+  fire('doc', 'pointermove', { pointerId: 3, pointerType: 'mouse', clientX: 50, clientY: 32, target: rowEl });
+  const esc = fire('doc', 'keydown', { key: 'Escape' });
+  fire('doc', 'pointerup', { pointerId: 3, pointerType: 'mouse', clientX: 50, clientY: 32, target: rowEl });
+  assert.equal(esc.defaultPrevented, true);
+  assert.deepEqual(events, ['start', 'move', 'end:false']);
 });

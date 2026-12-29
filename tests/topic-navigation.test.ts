@@ -10,7 +10,7 @@ test('topic navigation returns one level, searches unloaded topics, and pages by
   const root = t.topics.create({ title: 'Workspace' });
   const children = Array.from({ length: 84 }, (_, i) => t.topics.create({ title: 'Workspace child ' + i, parentId: root.id, tags: ['Scope'] }));
   const tail = children.at(-1)!;
-  t.topics.update(tail.id, { title: '未加载结果', pinned: true });
+  t.topics.update(tail.id, { title: '未加载结果', beforeId: children[0]!.id });
   const request = async (query: object) => {
     const response = await fetch(t.host.url + '/api/topics/navigation', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(query),
@@ -26,9 +26,10 @@ test('topic navigation returns one level, searches unloaded topics, and pages by
   assert.equal(first.items.length, 80);
   assert.equal(first.items[0].topic.id, tail.id);
   assert.ok(first.next);
+  assert.equal('rank' in first.next, false, 'navigation cursor drops legacy rank');
   /* Inserting a sibling ahead of the boundary cannot shift a keyset page. */
-  const inserted = t.topics.create({ title: 'New pin', parentId: root.id });
-  t.topics.update(inserted.id, { pinned: true });
+  const inserted = t.topics.create({ title: 'New head', parentId: root.id });
+  t.topics.update(inserted.id, { beforeId: tail.id });
   const second = (await request({ parents: [{ id: root.id, cursor: first.next }] })).pages[0];
   assert.equal(second.items.length, 4);
   assert.equal(new Set([...first.items, ...second.items].map((row: any) => row.topic.id)).size, 84);
@@ -163,4 +164,54 @@ test('the sparse status snapshot and move notifications share a version and pres
   const clear = events.flatMap((event) => event.operations).find((op) => op.type === 'set' && op.path.at(-1) === c.id && op.values.unread === 0);
   assert.ok(clear, 'subscribers receive absolute zero even though it disappears from the next snapshot');
   await t.close();
+});
+
+test('rebalancing 81 siblings publishes reorderedParent and repages cleanly across the 80-item boundary', async () => {
+  const t = await testHost();
+  try {
+    const parent = t.topics.create({ title: 'Large' });
+    const kids = Array.from({ length: 81 }, (_, i) => t.topics.create({ title: `K${String(i).padStart(2, '0')}`, parentId: parent.id }));
+    // Force equal createdAt on kids[0] and kids[1] so moving kids[80] between them triggers a rebalance.
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    for (const k of [kids[0]!, kids[1]!]) {
+      const f = join(k.dir, 'topic.json');
+      const d = JSON.parse(readFileSync(f, 'utf8'));
+      d.createdAt = 1000;
+      delete d.order;
+      writeFileSync(f, `${JSON.stringify(d, null, 2)}\n`);
+    }
+    await t.close(true);
+    const t2 = await testHost(t.home);
+    try {
+      const nav = async (body: object) => {
+        const res = await fetch(`${t2.host.url}/api/topics/navigation`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200);
+        return await res.json() as any;
+      };
+      const events: any[] = [];
+      t2.watchPush('topics.tree', (payload) => events.push(payload));
+      const beforeP1 = (await nav({ parents: [{ id: parent.id }] })).pages[0];
+      assert.equal(beforeP1.items.length, 80);
+      assert.ok(beforeP1.next);
+      const secondId = beforeP1.items[1].topic.id;
+      const tailId = kids[80]!.id;
+      t2.topics.update(tailId, { beforeId: secondId });
+      assert.equal(events.at(-1)?.reorderedParent, parent.id);
+      const afterP1 = (await nav({ parents: [{ id: parent.id }] })).pages[0];
+      const afterP2 = (await nav({ parents: [{ id: parent.id, cursor: afterP1.next }] })).pages[0];
+      const allIds = [...afterP1.items, ...afterP2.items].map((r: any) => r.topic.id);
+      assert.equal(afterP1.items.length, 80);
+      assert.equal(afterP2.items.length, 1);
+      assert.equal(new Set(allIds).size, 81);
+      assert.equal(allIds[1], tailId);
+      assert.equal(allIds[2], secondId);
+    } finally {
+      await t2.close();
+    }
+  } finally {
+    await t.close(true).catch(() => {});
+  }
 });

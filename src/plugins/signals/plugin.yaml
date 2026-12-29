@@ -10,7 +10,6 @@ description:
 topic:
   title: 信号
   summary: 集中管理订阅和讯息，并按来源关联的主题整理。
-  pinned: true
   view:
     main: signals.inbox
     panel: chat

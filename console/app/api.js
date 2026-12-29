@@ -316,7 +316,7 @@ function hlRememberTopic(topic) {
   else HL.topics.set(topic.id, topic);
   if (hlTopicMetaChanged(prev, topic)) HL_TOPIC_VER.touch(topic.id);
   if (!prev || topic.deletedAt != null) HL_TOPIC_VER.touchStruct();
-  const changed = !prev || prev.title !== topic.title || prev.pinned !== topic.pinned || prev.archivedAt !== topic.archivedAt
+  const changed = !prev || prev.title !== topic.title || prev.order !== topic.order || prev.archivedAt !== topic.archivedAt
     || prev.parentId !== topic.parentId || prev.lastActiveAt !== topic.lastActiveAt || prev.deletedAt !== topic.deletedAt;
   if (changed) {
     if (typeof hlNavTouchPath === 'function') {

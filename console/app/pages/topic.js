@@ -509,7 +509,6 @@ VM.hlTopicHead = function () {
     navHidden: navHidden, showHeader: true, hasTopic: true, panelClosed: !navTabOpen('panel'),
     id: topic.id, title: topic.title, titleEditKey: 'topic-head:' + topic.id, archived: archived, canArchive: topic.archivedAt === null, renameOff: !!hlCant(topic.id, 'topics.update'),
     pluginIcons: hlTopicIndicators(HL_NAV.state.own(hlNavPath(topic.id))).icons,
-    pinned: topic.pinned, pinLabel: topic.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'),
     searchOpen: S.chatSearchOpen, hasChildren: hlNavChild(topic.id),
     main: tabs.open, showTitle: tabs.tabs.length === 1, showMainTabs: tabs.tabs.length > 1, mainPopOpen: !!S.mainPop,
     mainTabs: tabs.tabs.map(function (k) { return { k: k, label: hlMainViewLabel(k, t.id), on: k === tabs.open }; }),

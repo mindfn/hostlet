@@ -636,7 +636,6 @@
      "s090": "工作台菜单",
      "s091": "已归档",
      "s092": "已归档主题数",
-     "s093": "已置顶",
      "s094": "引用出处",
      "s095": "引用（在主线上说，带上这条）",
      "s096": "归档",
@@ -927,8 +926,6 @@
     "nav": {
      "root": "顶层",
      "archive": "归档",
-     "pin": "置顶",
-     "unpin": "取消置顶",
      "unreadTip": "{0} 条未读消息",
      "clearAllUnread": "清除全部未读计数",
      "clearUnread": "清除本主题未读计数",
@@ -2189,7 +2186,6 @@
      "s090": "Workbench menu",
      "s091": "Archived",
      "s092": "Archived topics",
-     "s093": "Pinned",
      "s094": "Reference source",
      "s095": "Quote (reply on main line)",
      "s096": "Archive",
@@ -2480,8 +2476,6 @@
     "nav": {
      "root": "Top level",
      "archive": "Archive",
-     "pin": "Pin",
-     "unpin": "Unpin",
      "unreadTip": "{0} unread message(s)",
      "clearAllUnread": "Clear all unread counts",
      "clearUnread": "Clear this topic’s unread count",
@@ -3394,12 +3388,6 @@
      "dot": "warn",
      "tip": "@reminder",
      "when": "@reminder"
-    },
-    {
-     "icon": "pin",
-     "size": "xs",
-     "tip": "t:hl.pdl.s093",
-     "when": "@pinned"
     }
    ],
    "topicTail": [
@@ -3514,14 +3502,6 @@
         "topicOp",
         "topics.update"
        ]
-      },
-      {
-       "label": "@pinLabel",
-       "act": "hlPin",
-       "args": {
-        "id": "@id"
-       },
-       "when": "!@archived"
       },
       {
        "label": "t:hl.pdl.s195",
@@ -7455,11 +7435,6 @@
           "label": "$.resetViewLabel",
           "act": "hlViewReset",
           "when": "$.canResetView"
-         },
-         {
-          "label": "$.pinLabel",
-          "act": "hlPin",
-          "when": "!$.archived"
          },
          {
           "label": "$.chatViewLabel",

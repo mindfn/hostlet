@@ -336,7 +336,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           }
         }
         const result = ownership.create({
-          title: declared.title, summary: declared.summary, parentId, pinned: declared.pinned, view: declared.view ?? null,
+          title: declared.title, summary: declared.summary, parentId, view: declared.view ?? null,
         }, id);
         clearTrashedBindings(topics, ownership, id, result.id);
         return result;

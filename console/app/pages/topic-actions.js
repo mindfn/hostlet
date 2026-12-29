@@ -206,7 +206,6 @@ A.hlRename = function (d) {
   if (inlineEditOpen(rowKey)) return;
   if (HL.topic?.id === id) inlineEditOpen('topic-head:' + id);
 };
-A.hlPin = function (d) { const id = hlTid(d); hlPatch(id, { pinned: !hlTopic(id).pinned }).catch(hlFail); };
 /* Archiving and deleting ask nothing: both are undone from the archive and the trash. */
 A.hlArchive = function (d) { return hlFetch('POST', '/api/topics/' + encodeURIComponent(hlTid(d)) + '/archive').catch(hlFail); };
 A.hlUnarchive = function (d) { return hlFetch('POST', '/api/topics/' + encodeURIComponent(hlTid(d)) + '/unarchive').catch(hlFail); };

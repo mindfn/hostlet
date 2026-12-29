@@ -135,20 +135,28 @@ test('where a remote topic hangs is this host\'s, what it is called and who work
   const { t, answering, there, calls, http } = await answered(['topics.update']);
   ctx.after(() => t.close());
   const parent = t.topics.create({ title: 'Parent' }), patch = async (body: object) => (await http('PATCH', `/api/topics/${AT}`, body)).status;
-  const place = { parentId: parent.id, pinned: true, tags: ['shared'], view: { main: 'files' } };
+  const place = { parentId: parent.id, tags: ['shared'], view: { main: 'files' } };
   // The other host has no say in that, so it need not be there.
   there.allowed = undefined;
   assert.equal(await patch(place), 200);
   assert.partialDeepStrictEqual(t.topics.get(ID), place);
+  const sibling = t.topics.create({ title: 'A local sibling', parentId: parent.id });
+  const order = () => t.topics.page('tree', parent.id, '', null, 100).map((row) => row.id);
+  assert.equal(await patch({ afterId: sibling.id }), 200);
+  assert.deepEqual(order(), [sibling.id, ID]);
+  assert.equal(await patch({ beforeId: sibling.id }), 200);
+  assert.deepEqual(order(), [ID, sibling.id]);
+  assert.equal(t.topics.get(ID)!.parentId, parent.id);
+  assert.deepEqual(calls, [], 'ordering is local even with no connection');
   assert.equal(await patch({ title: 'Mine now' }), 503);
   there.allowed = [];
   assert.equal(await patch({ title: 'Mine now' }), 403);
-  assert.equal(await patch({ title: 'Mine now', pinned: false }), 403);
-  assert.deepEqual([t.topics.get(ID)!.pinned, calls], [true, []], 'refused as a whole');
+  assert.equal(await patch({ title: 'Mine now', tags: ['updated'] }), 403);
+  assert.deepEqual([t.topics.get(ID)!.tags, calls], [['shared'], []], 'refused as a whole');
   there.allowed = ['topics.update'];
-  assert.equal(await patch({ title: 'Ours now', members: ['owner'], pinned: false }), 200);
+  assert.equal(await patch({ title: 'Ours now', members: ['owner'], tags: ['updated'] }), 200);
   assert.deepEqual(calls.map(({ op, args }) => [op, args]), [['topics.update', { id: ID, title: 'Ours now', members: ['owner'] }]]);
-  assert.partialDeepStrictEqual(t.topics.get(ID), { title: 'Far away', pinned: false }, 'its title here follows theirs');
+  assert.partialDeepStrictEqual(t.topics.get(ID), { title: 'Far away', tags: ['updated'] }, 'its title here follows theirs');
 
   assert.throws(() => t.topics.setSummary(ID, 'Mine now'), { status: 403 });
   assert.throws(() => t.topics.archive(ID), { status: 409 });
@@ -412,8 +420,8 @@ test('what that host does not allow is refused here and never sent to it', async
 test('what this host keeps of a remote topic is done here', async (ctx) => {
   const { t, calls, http, topic } = await answered(['topics.update', 'channel.draft_save']);
   ctx.after(() => t.close());
-  assert.equal((await http('PATCH', `/api/topics/${AT}`, { pinned: true })).status, 200);
-  assert.equal(t.topics.get(ID)!.pinned, true);
+  assert.equal((await http('PATCH', `/api/topics/${AT}`, { tags: ['mine'] })).status, 200);
+  assert.deepEqual(t.topics.get(ID)!.tags, ['mine']);
   assert.equal((await http('PUT', `/api/topics/${AT}/draft`, { revision: 0, text: 'Not said yet' })).status, 200);
   assert.equal(t.topics.draft(ID).text, 'Not said yet');
   assert.deepEqual(calls, []);
@@ -572,7 +580,7 @@ test('nothing said in a remote topic is written or delivered here, and its unrea
   const updated: string[] = [];
   answering.ctx.on('channel.updated', ({ topicId }: { topicId: string }) => { updated.push(topicId); });
   t.a2a.markRead(ID, 'owner', []);
-  t.topics.update(ID, { pinned: true });
+  t.topics.update(ID, { tags: ['mine'] });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(updated, []);
   assert.equal(t.topics.status.values('unread').get(ID), 4);

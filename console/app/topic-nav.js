@@ -74,9 +74,9 @@ function hlNavPageAt(parent, depth) {
   return page;
 }
 function hlNavOrder(t, view) {
-  return { rank: view === 'tree' && t.pinned ? -1 : 0, at: view === 'tree' ? t.createdAt : -t.lastActiveAt, id: t.id };
+  return { at: view === 'tree' ? (t.order ?? t.createdAt) : -t.lastActiveAt, id: t.id };
 }
-function hlNavCompare(a, b) { return (a.rank - b.rank) || (a.at - b.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); }
+function hlNavCompare(a, b) { return (a.at - b.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); }
 function hlNavSetPageIds(page, ids) {
   if (page.ids.length !== ids.length || ids.some(function (id, i) { return page.ids[i] !== id; })) {
     page.ids = ids;
@@ -116,6 +116,11 @@ function hlNavRead(pages, more = false, view = 'tree') {
       hlNavSetPageIds(page, more ? [...new Set(page.ids.concat(ids))] : ids);
       if (!page.loaded || page.stale || !!page.next !== !!item.next) HL_NAV_BRANCH.touch(page.parent);
       page.next = item.next;
+      if (more) {
+        if (page.baseVersion == null) page.baseVersion = page.version;
+      } else {
+        page.baseVersion = data.treeVersion;
+      }
       page.version = data.treeVersion;
       page.loaded = true;
       page.stale = false;
@@ -135,6 +140,69 @@ function hlNavRead(pages, more = false, view = 'tree') {
   }).finally(function () {
     HL_NAV.requests.delete(job);
     for (const page of pages) if (page.request === job) page.request = null;
+    if (HL.ready && !controller.signal.aborted) hlDrawSoon();
+  });
+}
+function hlNavReloadParent(parent, minVersion, wantCount) {
+  const page = HL_NAV.pages.get(parent);
+  if (!page) return Promise.resolve();
+  const prevJob = page.request;
+  page.request = null;
+  if (prevJob && prevJob.pages.length === 1) prevJob.controller.abort();
+  const controller = new AbortController();
+  const job = { controller: controller, pages: [page] };
+  page.request = job;
+  page.stale = true;
+  hlNavFailed(page, false);
+  HL_NAV.requests.add(job);
+  const targetCount = Math.max(80, wantCount || page.ids.length);
+  return (async function () {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const needVersion = Math.max(minVersion, HL_NAV.treeVersion);
+      let cursor = null, next = null, version = needVersion, batchVersion = -1, retry = false;
+      const seen = new Set(), collected = [];
+      while (true) {
+        const data = await hlNavQuery({ view: 'tree', parents: [{ id: parent, ...(cursor ? { cursor: cursor } : {}) }] }, controller.signal);
+        if (controller.signal.aborted || page.request !== job || (HL_NAV.epoch && data.epoch !== HL_NAV.epoch)) return;
+        if (data.treeVersion < HL_NAV.treeVersion || data.treeVersion < needVersion) { retry = true; break; }
+        if (batchVersion >= 0 && data.treeVersion !== batchVersion) { retry = true; break; }
+        batchVersion = data.treeVersion;
+        version = data.treeVersion;
+        hlNavRemember(data.ancestors);
+        const item = data.pages[0];
+        if (!item) break;
+        hlNavRemember(item.items);
+        for (const row of item.items) {
+          if (seen.has(row.topic.id)) continue;
+          seen.add(row.topic.id);
+          collected.push(row.topic.id);
+        }
+        next = item.next;
+        if (!next || collected.length >= targetCount) break;
+        cursor = next;
+      }
+      if (retry) continue;
+      if (controller.signal.aborted || page.request !== job) return;
+      if (version < HL_NAV.treeVersion) continue;
+      hlNavSetPageIds(page, collected);
+      if (!page.loaded || page.stale || !!page.next !== !!next) HL_NAV_BRANCH.touch(parent);
+      page.next = next;
+      page.version = version;
+      page.baseVersion = version;
+      page.loaded = true;
+      page.stale = false;
+      return;
+    }
+    page.stale = true;
+    HL_NAV_BRANCH.touch(parent);
+  })().catch(function (error) {
+    if (controller.signal.aborted || page.request !== job) return;
+    page.stale = true;
+    hlNavFailed(page, true);
+    hlFail(error);
+  }).finally(function () {
+    HL_NAV.requests.delete(job);
+    if (page.request === job) page.request = null;
     if (HL.ready && !controller.signal.aborted) hlDrawSoon();
   });
 }
@@ -284,18 +352,43 @@ function hlNavTreePatched(tree) {
     state.children.set(parentId, hasChildren);
     if (prev !== hasChildren) hlNavTouch(parentId);
   }
+  const reorderedParent = tree.reorderedParent;
   const current = !!topic && topic.deletedAt === null && (topic.archivedAt === null ? topic.parentId || '' : HL_ARCHIVE_NODE);
   const update = new Set([tree.oldParent || '', current, HL_ARCHIVE_NODE]);
   for (const parent of update) {
     const page = state.pages.get(parent);
-    if (!page || page.version >= tree.version) continue;
+    if (!page || page.stale || page.version >= tree.version) continue;
+    if (reorderedParent !== undefined && parent === reorderedParent) continue;
+    const wasInPage = page.ids.includes(id);
     const ids = page.ids.filter(function (one) { return one !== id; });
     const view = parent === HL_ARCHIVE_NODE ? 'archive' : 'tree';
     if (current === parent && hlNavAcceptTopic(topic)) {
       ids.push(id);
       ids.sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), view), hlNavOrder(hlTopic(b), view)); });
+    } else if (wasInPage && current === parent && view === 'tree' && page.next) {
+      const wantCount = Math.max(80, page.ids.length);
+      page.next = null;
+      page.stale = true;
+      hlNavReloadParent(parent, tree.version, wantCount);
+      continue;
     }
     hlNavSetPageIds(page, ids);
+  }
+  if (reorderedParent !== undefined) {
+    const page = state.pages.get(reorderedParent);
+    const chainVersion = page ? (page.baseVersion ?? page.version) : Infinity;
+    if (page && chainVersion < tree.version) {
+      const wantCount = Math.max(80, page.ids.length);
+      if (!page.next && page.loaded && !page.stale) {
+        const ids = page.ids.filter(function (one) { return one !== id; });
+        if (current === reorderedParent && topic) ids.push(id);
+        ids.sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), 'tree'), hlNavOrder(hlTopic(b), 'tree')); });
+        hlNavSetPageIds(page, ids);
+      }
+      page.next = null;
+      page.stale = true;
+      hlNavReloadParent(reorderedParent, tree.version, wantCount);
+    }
   }
   if (hlTopicFiltering()) hlNavSearch();
   const selected = HL.topic?.id;

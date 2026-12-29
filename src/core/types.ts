@@ -147,7 +147,9 @@ export function fixedMember(topic: { routing?: TopicRouting | null }): string | 
 
 /** One thing somebody wants done. A node of the tree with one channel and a folder of its own. */
 export const topicSchema = object({
-  title: stringValue, parentId: nullableString, tags: strings, refs: array(topicRefSchema), pinned: booleanValue,
+  title: stringValue, parentId: nullableString, tags: strings, refs: array(topicRefSchema),
+  /** Sibling order in the topic tree; absent falls back to createdAt. */
+  order: numberValue,
   caps: { type: 'object', patternProperties: { '.*': booleanValue } },
   view: { ...topicViewSchema, type: ['object', 'null'] },
   /** The plugin that maintains this topic. Written only by the host, not by topic edits. */
@@ -167,7 +169,7 @@ export const topicSchema = object({
   archivedAt: nullableNumber, deletedAt: nullableNumber,
   /** Its folder stays the same when the topic moves in the tree. */
   id: stringValue, dir: stringValue, createdAt: numberValue, lastActiveAt: numberValue,
-}, ['id', 'title', 'parentId', 'tags', 'refs', 'pinned', 'caps', 'dir', 'createdAt', 'lastActiveAt', 'archivedAt', 'deletedAt']);
+}, ['id', 'title', 'parentId', 'tags', 'refs', 'caps', 'dir', 'createdAt', 'lastActiveAt', 'archivedAt', 'deletedAt']);
 export type Topic = FromSchema<typeof topicSchema>;
 
 /** Who said something: a member, or the host itself. */
