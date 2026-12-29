@@ -141,3 +141,61 @@ test('cutover locks the home, backs up the exact member file, preserves history 
   assert.equal(updated.prepare("SELECT delivery_error FROM a2a_addressed WHERE message_id='old'").get()?.delivery_error, null);
   updated.close();
 });
+
+test('active read-only authors route replies through the topic, but a missing author never falls back', async (suite) => {
+  const visitor = peer('desk:visitor', 'visitor', false), friend = peer('desk:friend', 'friend');
+  const calls: string[][] = [];
+  let channel!: ExternalChannel;
+  const t = await testHost(undefined, [{ name: 'desk', start(ctx) {
+    channel = ctx.get('members').registerChannel(ctx, {
+      members: () => [visitor, friend], async invoke({ targets }) { calls.push(targets); },
+    });
+  } }]);
+  suite.after(() => t.close());
+  const local = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topicId = t.topics.create({ title: 'Shared', routing: { mode: 'fix', target: 'topic' } }).id;
+  const incoming = (id: string) => channel.send(id, { topicId, content: 'hello' }).message.id;
+  const visit = incoming(visitor.id), chat = incoming(friend.id);
+  const reply = (replyTo: string) => t.a2a.send({ topicId, from: owner, content: 'answer', replyTo });
+  const room = reply(visit);
+  assert.deepEqual(room.targets, []);
+  assert.ok(!room.message.note);
+  assert.equal(room.message.thread, visit);
+  assert.deepEqual(reply(chat).targets, [friend.id]);
+  await until(() => calls.length === 1, 'direct friend reply');
+  const restricted = t.a2a.send({ topicId, from: owner, targets: [], content: 'local', visibility: 'local' }).message;
+  assert.throws(() => t.a2a.send({ topicId, from: owner, replyTo: restricted.id, content: 'x', targets: [friend.id] }),
+    /不能发给外部成员 friend。/);
+  await t.host.runtime.disable('desk');
+  t.topics.update(topicId, { routing: { mode: 'fix', target: local.id } });
+  for (const id of [chat, visit]) {
+    const gone = reply(id);
+    assert.deepEqual(gone.targets, []);
+    assert.match(gone.message.note ?? '', /没有投递/);
+  }
+});
+
+for (const action of ['hold', 'archive']) {
+  test('a queued wake rechecks ' + action + ' before invoking an external channel', async (suite) => {
+    const calls: string[] = [];
+    const t = await testHost(undefined, [{ name: 'desk', start(ctx) {
+      ctx.get('members').registerChannel(ctx, {
+        members: () => [peer('desk:a', 'a')], async invoke({ message }) { calls.push(message.id); },
+      });
+    } }]);
+    suite.after(() => t.close());
+    const topicId = t.topics.create({ title: 'Wake' }).id;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    // Both sends are synchronous. The second wake is queued while the first yields.
+    t.a2a.send({ topicId, from: owner, targets: [], content: 'first' });
+    const queued = t.a2a.send({ topicId, from: owner, targets: ['desk:a'], content: 'second' }).message;
+    if (action === 'hold') t.a2a.hold(true);
+    else t.topics.archive(topicId);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, []);
+    if (action === 'hold') t.a2a.hold(false);
+    else t.topics.unarchive(topicId);
+    await until(() => calls.length > 0, 'resume delivery');
+    assert.deepEqual(calls, [queued.id]);
+  });
+}

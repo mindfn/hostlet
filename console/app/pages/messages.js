@@ -507,6 +507,7 @@ function hlReadReceipt(m) {
 function hlItem(x, working, archived, adjacent, savedById) {
   const m = x.m, live = x.turn;
   const member = m.from.kind === 'member' && hlMember(m.from.id);
+  const identity = member || (m.from.kind === 'member' && hlIdentity(m.from.id, HL.topic?.id));
   const turn = live || HL.topic.turns[m.turnId || m.id];
   const model = hlTurnModel(turn) || (!live ? hlTurnModel(m) : '');
   const requestedModel = turn?.modelMismatch || m.modelMismatch;
@@ -580,7 +581,7 @@ function hlItem(x, working, archived, adjacent, savedById) {
     segs: segs, inFloor: x.inFloor, restricted: restricted, text: m.content || '', running: !!live, memberId: m.from.id,
     actx: {
       mid: m.id, archived: archived, running: !!live, memberId: m.from.id,
-      canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!member?.canReceive || (m.parts || []).some(function (part) { return !!part.answerTo; })),
+      canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!identity?.canReceive || identity?.kind === 'external' || (m.parts || []).some(function (part) { return !!part.answerTo; })),
       canStop: !!live && !archived && m.from.kind === 'member' && m.from.id !== HL.owner.id,
     },
     thumbs: hlThumbs(m.attachments || []), files: (function (fs) { return fs.length ? fs : null; })((m.attachments || []).filter(function (path) { return !HL_PIC.test(path); }).map(function (path) { return { name: hlFileName(path), path: path }; })),

@@ -28406,3 +28406,40 @@ test('a qualified mention never highlights the local prefix, and the next mentio
   const text = String(nav.run("mdMentions('@ann(old) @bob @ann(kai)')"));
   assert.match(text, /^@ann\(old\) <span [^>]*>@bob<\/span> <span [^>]*>@ann\(kai\)<\/span>$/);
 });
+
+test('external messages offer Reply, including a read-only visitor whose reply stays in the room', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', enabled: true, kind: 'agent', canReceive: true }];
+    const authors = [
+      { id: 'desk:friend', name: 'Kai', kind: 'external', handle: 'kai', canReceive: true },
+      { id: 'desk:visitor', name: 'Lin', kind: 'external', canReceive: false },
+    ];
+    fixtureTopics([{ id: 'room', title: 'Room', routing: { mode: 'fix', target: 'topic' }, archivedAt: null }]);
+    HL.topic = { id: 'room', text: '', live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set(),
+      messages: authors.map((m,i) => ({ id: 'm'+i, createdAt: i+1, from: { kind: 'member', id: m.id }, content: 'hi', parts: [] })) };
+    const historical = authors.slice();
+    HL_EXTERNAL.define({ readIds: ids => historical.filter(p => ids.includes(p.id)) });
+    await HL_EXTERNAL.ensure(authors.map(p => p.id));
+    HL_RECIPIENTS.define({ scoped: true, read: () => HL.members.concat(authors) });
+    await HL_RECIPIENTS.load('room');
+    globalThis.route = mid => hlComposerRoutingState(HL.topic, { thread: mid, mid }, '', '');
+    globalThis.leave = async () => {
+      hlTopic('room').routing.target = 'ann';
+      authors.length = 0;
+      await HL_RECIPIENTS.refresh('room');
+    };
+  })()`);
+  for (const idx of [0, 1]) {
+    assert.equal(nav.run(`hlItem({ m: HL.topic.messages[${idx}] }, new Map(), false).actx.canReply`), true);
+  }
+  assert.match(nav.run("hlReceived(HL.topic, { trace: { delivered: ['m0'] } }).sub"), /Kai/);
+  assert.equal(nav.run("route('m0').to.join()"), 'desk:friend');
+  assert.equal(nav.run("route('m1').channel"), true);
+  assert.equal(nav.run("route('m1').unavailable"), '');
+  await nav.run('leave()');
+  assert.equal(nav.run("route('m0').unavailable"), 'desk:friend');
+  assert.equal(nav.run("route('m1').unavailable"), 'desk:visitor');
+  assert.equal(nav.run("route('m1').to.length"), 0);
+});

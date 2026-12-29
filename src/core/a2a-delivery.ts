@@ -238,9 +238,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     // A main-line quote keeps the ordinary routing.
     const answerTo = quoted ? undefined : answered?.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string');
     if (!specified.length && answerTo && answerTo !== from.id) specified = [answerTo];
-    if (!specified.length && answered?.from.kind === 'member'
-      && (members.get(answered.from.id)?.kind !== 'plugin' || members.acceptsDelivery(answered.from.id))) {
-      specified = answered.from.id === from.id ? answered.to.filter((id) => id !== connector) : [answered.from.id];
+    if (!specified.length && answered?.from.kind === 'member') {
+      const author = answered.from.id;
+      // Only an active, display-only author yields to topic routing. A missing recipient must stay unavailable.
+      const active = rows.find((p) => p.id === author);
+      const readOnly = active?.kind === 'external' ? !active.canReceive
+        : members.get(author)?.kind === 'plugin' && !members.acceptsDelivery(author);
+      if (!readOnly) specified = author === from.id ? answered.to.filter((id) => id !== connector) : [author];
     }
     if (specified.length) {
       const to = specified.filter(available);
@@ -310,7 +314,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const route = personRoute?.() ?? { to: targets ?? namedIn(rows, content, from) };
     // What is said on this host stays on it: a local floor does not take in anyone from outside.
     const outsider = visibility === 'local' || localFloor ? route.to.find((id) => !members.isLocal(id)) : undefined;
-    if (outsider) throw new HttpError(409, `这里仅本机可见，不能发给外部成员 ${members.get(outsider)?.name ?? outsider}。要对外说，请在主线另发。`);
+    if (outsider) throw new HttpError(409, `这里仅本机可见，不能发给外部成员 ${rows.find((p) => p.id === outsider)?.name ?? members.get(outsider)?.name ?? outsider}。要对外说，请在主线另发。`);
     const to = [...new Set(route.to)].filter(eligible);
     // A forward supplies the names from its new note, even when that list is empty. A cross-topic reply goes only
     // to who it answers and never falls back to a new-floor default (which may be an external contact or group).
@@ -822,7 +826,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const retryExternal = (topicId: string, messageId: string) => {
     const message = messages.forMember(OWNER_ID).get(messageId);
     if (!message || message.topicId !== topicId) throw new HttpError(404, '没有这条消息');
-    if (held || !canWake(topicId)) throw new HttpError(409, '当前不能重试投递');
+    if (kernel.isStopped() || held || !canWake(topicId)) throw new HttpError(409, '当前不能重试投递');
     const retried = db.prepare(`UPDATE a2a_addressed SET delivery_error = NULL
       WHERE message_id = ? AND read_at IS NULL AND delivery_error IS NOT NULL RETURNING member_id`).all(messageId);
     if (!retried.length) throw new HttpError(409, '没有需要重试的外部投递');
@@ -837,6 +841,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (member.kind === 'agent') return () => dispatchTurn(topicId, member);
   };
   const wakeOnce = async (topicId: string, only?: ReadonlySet<string>) => {
+    if (kernel.isStopped() || held || !canWake(topicId)) return;
     dispatchExternal(topicId, only);
     for (const member of members.list()) {
       if (kernel.isStopped() || held || !canWake(topicId)) return;
