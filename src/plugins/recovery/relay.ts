@@ -1207,10 +1207,20 @@ export function startRelay(
     networkUnreachable: boolean | null = null,
   ): Promise<RecoveryOutcome> {
     const approved = active();
-    if (stopped || !isStillActive()) return { kind: 'stale' };
-    if (!approved) return { kind: 'giveup', detail: '恢复策略未启用' };
+    if (stopped) return { kind: 'stale' };
+    if (!isStillActive()) {
+      outage.abandonAttempt(item);
+      return { kind: 'stale' };
+    }
+    if (!approved) {
+      outage.abandonAttempt(item);
+      return { kind: 'giveup', detail: '恢复策略未启用' };
+    }
     const member = members.get(item.memberId);
-    if (!member?.adapter || !member.enabled) return { kind: 'giveup', detail: '成员不可用' };
+    if (!member?.adapter || !member.enabled) {
+      outage.abandonAttempt(item);
+      return { kind: 'giveup', detail: '成员不可用' };
+    }
     if (outage.owns(item.replyId)) return { kind: 'yielded' };
 
     const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
@@ -1224,8 +1234,10 @@ export function startRelay(
       () => !stopped && isStillActive() && !outage.owns(item.replyId) && active() === approved,
     );
     if (decision.kind === 'aborted') {
+      if (stopped) return { kind: 'stale' };
       if (outage.owns(item.replyId)) return { kind: 'yielded' };
-      if (stopped || !isStillActive()) return { kind: 'stale' };
+      outage.abandonAttempt(item);
+      if (!isStillActive()) return { kind: 'stale' };
       return { kind: 'giveup', detail: '恢复策略已变更' };
     }
     if (decision.kind === 'none') {
@@ -1359,12 +1371,18 @@ export function startRelay(
    * `notify`-only, or a failure explicitly released by outage). Runs synchronously when no earlier policy needs
    * `issue.quotaFull` so outage waiting registers immediately in the same tick. Never scans historical `failures.json`.
    */
-  function handlePassiveFailure(ref: ReleasedFailure): Promise<void> | void {
+  function handlePassiveFailure(ref: ReleasedFailure, depth = 0): Promise<void> | void {
     if (stopped || outage.owns(ref.replyId)) return;
     const list = outagePolicies();
-    if (!list.length) return;
+    if (!list.length) {
+      outage.abandonAttempt(ref);
+      return;
+    }
     const member = members.get(ref.memberId);
-    if (!member?.adapter || !member.enabled) return;
+    if (!member?.adapter || !member.enabled) {
+      outage.abandonAttempt(ref);
+      return;
+    }
     const policies = list.filter((policy) => policy.enabled && inScope(policy, member, ref.topicId));
     if (!policies.length) {
       outage.abandonAttempt(ref);
@@ -1375,7 +1393,12 @@ export function startRelay(
     const approvedSnapshot = active();
 
     const applyDecision = (decision: PolicyDecision): Promise<void> | void => {
-      if (decision.kind === 'aborted') return;
+      if (decision.kind === 'aborted') {
+        if (stopped || outage.owns(ref.replyId)) return;
+        if (active() !== approvedSnapshot && depth < 2) return handlePassiveFailure(ref, depth + 1);
+        outage.abandonAttempt(ref);
+        return;
+      }
       if (decision.kind === 'none') {
         outage.abandonAttempt(ref);
         return;
@@ -1390,56 +1413,63 @@ export function startRelay(
           outage.abandonAttempt(ref);
           if (policy.actions.length === 1) return;
         }
-      } else {
-        outage.abandonAttempt(ref);
       }
-      if (!approvedSnapshot || active() !== approvedSnapshot) return;
+      if (!approvedSnapshot || active() !== approvedSnapshot) {
+        if (!stopped && active() !== approvedSnapshot && depth < 2) return handlePassiveFailure(ref, depth + 1);
+        outage.abandonAttempt(ref);
+        return;
+      }
       return (async () => {
-        const issue = failures.resolveAttempt(ref, OWNER_ID);
-        if (!issue) return;
-        let resolved: Resolved;
         try {
-          resolved = await resolveWork({ memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, turnId: ref.turnId }, OWNER_ID);
-        } catch { return; }
-        if (!resolved.failure) return;
-        if (policy.dryRun) {
-          await recordDryRun(policy, resolved);
-          return;
-        }
-        if (!policy.actions.some((act) => act.kind === 'notify' || act.kind === 'handoff')) return;
-        const prevAttempt = attempts.get(ref.replyId);
-        if (prevAttempt?.turnId === ref.turnId) return;
-        if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) return;
-        attempts.set(ref.replyId, { turnId: ref.turnId, count: (prevAttempt?.count ?? 0) + 1 });
-        saveAttempts();
-        for (const action of policy.actions) {
-          if (stopped || active() !== approvedSnapshot || outage.owns(ref.replyId)) return;
-          if (action.kind === 'wait_network_retry') continue;
-          if (action.kind === 'notify') {
-            notices.add({
-              key: `recovery-relay:${ref.replyId}`, from: { kind: 'system', id: 'recovery' },
-              text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
-            });
-            record({ at: Date.now(), kind: 'notify', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });
+          const issue = failures.resolveAttempt(ref, OWNER_ID);
+          if (!issue) return;
+          let resolved: Resolved;
+          try {
+            resolved = await resolveWork({ memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, turnId: ref.turnId }, OWNER_ID);
+          } catch { return; }
+          if (stopped) return;
+          if (!resolved.failure) return;
+          if (policy.dryRun) {
+            await recordDryRun(policy, resolved);
             return;
           }
-          if (action.kind === 'handoff' && !resolved.bound) {
-            try {
-              const { to, listed } = await pickMember(resolved, action as Filter, undefined);
-              const res = failures.handoffAttempt(ref, to);
-              if (!res.handed) continue;
-              record({
-                at: Date.now(), kind: 'handoff', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
-                policyId: policy.id, action: 'handoff', target: to, candidates: listed, outcome: '已转交',
+          if (!policy.actions.some((act) => act.kind === 'notify' || act.kind === 'handoff')) return;
+          const prevAttempt = attempts.get(ref.replyId);
+          if (prevAttempt?.turnId === ref.turnId) return;
+          if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) return;
+          attempts.set(ref.replyId, { turnId: ref.turnId, count: (prevAttempt?.count ?? 0) + 1 });
+          saveAttempts();
+          for (const action of policy.actions) {
+            if (stopped || active() !== approvedSnapshot || outage.owns(ref.replyId)) return;
+            if (action.kind === 'wait_network_retry') continue;
+            if (action.kind === 'notify') {
+              notices.add({
+                key: `recovery-relay:${ref.replyId}`, from: { kind: 'system', id: 'recovery' },
+                text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
               });
+              record({ at: Date.now(), kind: 'notify', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });
               return;
-            } catch {
-              record({
-                at: Date.now(), kind: 'error', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
-                policyId: policy.id, action: 'handoff', outcome: '动作未生效',
-              });
+            }
+            if (action.kind === 'handoff' && !resolved.bound) {
+              try {
+                const { to, listed } = await pickMember(resolved, action as Filter, undefined);
+                const res = failures.handoffAttempt(ref, to);
+                if (!res.handed) continue;
+                record({
+                  at: Date.now(), kind: 'handoff', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
+                  policyId: policy.id, action: 'handoff', target: to, candidates: listed, outcome: '已转交',
+                });
+                return;
+              } catch {
+                record({
+                  at: Date.now(), kind: 'error', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
+                  policyId: policy.id, action: 'handoff', outcome: '动作未生效',
+                });
+              }
             }
           }
+        } finally {
+          if (!stopped) outage.abandonAttempt(ref);
         }
       })();
     };

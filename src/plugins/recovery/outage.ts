@@ -155,6 +155,9 @@ export function startOutage(
   const pending = new Map(saved.items.map((item) => [item.replyId, item]));
   const retryCounts = new Map(Object.entries(saved.retryCounts));
   const candidates = new Map((saved.candidates ?? []).map((item) => [item.replyId, item]));
+  /** Candidates already probed offline whose async policy decision is still in flight (kept persisted until settled). */
+  const deciding = new Set<string>();
+  const hasUnprobedCandidates = () => [...candidates.keys()].some((replyId) => !deciding.has(replyId));
   let { outage, lastProbeAt, outageDismissed = false } = saved;
   let nextProbeAt: number | null = null;
   let step = 0, poll: NodeJS.Timeout | undefined;
@@ -305,6 +308,7 @@ export function startOutage(
   };
   const forget = (replyId: string, removeCount: boolean, deleted = false) => {
     const item = pending.get(replyId) ?? candidates.get(replyId);
+    deciding.delete(replyId);
     const probing = candidates.delete(replyId);
     const removed = pending.delete(replyId);
     const cleared = removeCount && retryCounts.delete(replyId);
@@ -319,6 +323,7 @@ export function startOutage(
     for (const [replyId, item] of candidates) {
       const reply = failedReply(item.replyId);
       if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
+        deciding.delete(replyId);
         candidates.delete(replyId);
         abandon(item);
         droppedCandidates.push(toReleased(item, outage ? true : null));
@@ -405,7 +410,7 @@ export function startOutage(
     }).finally(() => {
       if (dispatching?.control !== control) return;
       dispatching = undefined;
-      if (!stopped && candidates.size) background(check());
+      if (!stopped && hasUnprobedCandidates()) background(check());
     });
     dispatching = { control, task };
     return task;
@@ -420,16 +425,20 @@ export function startOutage(
       if (signal.aborted) return null;
       lastProbeAt = Date.now();
       const released: ReleasedFailure[] = [];
-      const batch = [...candidates.values()];
-      candidates.clear();
+      const batch = [...candidates.values()].filter((item) => !deciding.has(item.replyId));
       // Do not evaluate policies here with partial signals: release probed candidates with confirmed
       // connectivity (`networkUnreachable = !reachable`) so the single policy evaluator decides once.
+      // Offline candidates remain persisted in `candidates` (marked in-memory as `deciding`) until
+      // `enqueueWait` moves them to `pending` or `abandonAttempt` settles them, so restarts preserve them.
       for (const item of batch) {
         if (reachable || !current(item)) {
+          deciding.delete(item.replyId);
+          candidates.delete(item.replyId);
           abandon(item);
           if (reachable) released.push(toReleased(item, false));
           continue;
         }
+        deciding.add(item.replyId);
         released.push(toReleased(item, true));
       }
       save();
@@ -468,6 +477,7 @@ export function startOutage(
       abandon(item);
       released.push(toReleased(item, wasOutage ? true : null));
     }
+    deciding.clear();
     candidates.clear();
     leaveOutage();
     for (const item of pending.values()) {
@@ -483,6 +493,7 @@ export function startOutage(
     let droppedCandidates = false;
     for (const [replyId, item] of candidates) {
       if (needsProbe(item)) continue;
+      deciding.delete(replyId);
       candidates.delete(replyId);
       abandon(item);
       released.push(toReleased(item, outage ? true : null));
@@ -523,7 +534,7 @@ export function startOutage(
     released.push(...cand.released);
     const activeDetect = detects();
     const needReset = probeChanged || !endpoints.length
-      || ((!pending.size && !candidates.size) && (droppedPending || droppedCandidates || outage || !!poll));
+      || ((!pending.size && !hasUnprobedCandidates()) && (droppedPending || droppedCandidates || outage || !!poll));
     if (needReset) {
       abortProbe();
       clearPoll();
@@ -533,7 +544,7 @@ export function startOutage(
       if (pending.size) {
         if (outage) schedule(Math.min(1000, backoffMs[0]!));
         else background(retryAll(true));
-      } else if (candidates.size && !dispatching) {
+      } else if (hasUnprobedCandidates() && !dispatching) {
         background(check());
       }
     }
@@ -561,6 +572,7 @@ export function startOutage(
         abandon(item);
         released.push(toReleased(item, outage ? true : null));
       }
+      deciding.clear();
       candidates.clear();
       const wasOutage = outage;
       for (const item of pending.values()) {
@@ -662,14 +674,17 @@ export function startOutage(
   };
 
   return {
-    owns: (replyId) => pending.has(replyId) || candidates.has(replyId),
+    owns: (replyId) => pending.has(replyId) || (candidates.has(replyId) && !deciding.has(replyId)),
     isOutage: () => outage,
     canProbe: () => endpoints.length > 0,
     enqueueWait(ref, policy) {
       if (stopped || home.checkOnly) return false;
       const item = buildFailure(ref);
+      const hadCandidate = candidates.get(item.replyId)?.turnId === item.turnId && candidates.delete(item.replyId);
+      if (hadCandidate) deciding.delete(item.replyId);
       if (!endpoints.length || !current(item) || !canWait(item, policy.maxRetries, policy.maxWaitMs)) {
         abandon(item);
+        if (hadCandidate) save();
         return false;
       }
       if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
@@ -681,11 +696,15 @@ export function startOutage(
       return true;
     },
     abandonAttempt(ref) {
-      if (stopped || home.checkOnly || pending.has(ref.replyId) || candidates.has(ref.replyId)) return;
+      if (stopped || home.checkOnly || pending.has(ref.replyId)) return;
+      if (candidates.has(ref.replyId) && !deciding.has(ref.replyId)) return;
+      const hadCandidate = candidates.get(ref.replyId)?.turnId === ref.turnId && candidates.delete(ref.replyId);
+      if (hadCandidate) deciding.delete(ref.replyId);
       abandon({
         topicId: ref.topicId, memberId: '', replyId: ref.replyId, turnId: ref.turnId,
         failedAt: Date.now(), reason: null,
       });
+      if (hadCandidate) save();
     },
     reconcilePolicies() {
       return reconcileState(false);
@@ -706,9 +725,20 @@ export function startOutage(
         abandon(item);
         return;
       }
-      // When already in confirmed outage, skip probing: the single policy evaluator runs right away with networkUnreachable=true.
-      if (outage) return;
+      // When already in confirmed outage, persist in `candidates` (marked `deciding`) without triggering a
+      // redundant probe so async policy decisions survive a restart before `enqueueWait` or `abandonAttempt`.
+      if (outage) {
+        if (needsProbe(item)) {
+          candidates.set(item.replyId, item);
+          deciding.add(item.replyId);
+          save();
+        } else {
+          abandon(item);
+        }
+        return;
+      }
       if (needsProbe(item)) {
+        deciding.delete(item.replyId);
         candidates.set(item.replyId, item);
         save();
         if (!dispatching) background(check());
@@ -735,12 +765,12 @@ export function startOutage(
         background(reconcileState(false).then(() => {
           if (stopped) return;
           if (pending.size && !outage) background(retryAll(true));
-          else if (!pending.size && candidates.size && !dispatching) background(check());
+          else if (!pending.size && hasUnprobedCandidates() && !dispatching) background(check());
         }));
         return;
       }
       const { released } = dropIneligibleCandidates();
-      if (candidates.size) background(check());
+      if (hasUnprobedCandidates()) background(check());
       if (saved.items.length || saved.candidates?.length || saved.outage) persistPending();
       notifyReleased(released);
     },

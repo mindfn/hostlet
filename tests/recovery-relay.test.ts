@@ -1640,3 +1640,98 @@ test('overlapping policy saves do not drop pending outage items when superseded 
   assert.equal(after.outage, true);
   assert.deepEqual(after.items.map((one) => one.topicId).sort(), [topic1.id, topic2.id].sort(), 'latest save keeps both pending outage items intact');
 });
+
+test('host restart while an offline passive policy awaits quota preserves the candidate and resumes outage wait', async (ctx) => {
+  const home = testDirectory('recovery-restart-deciding-');
+  writeJson(join(home, 'settings.json'), { 'plugins.disabled': ['recovery'] });
+  writePluginSettings(home, 'recovery', { endpoints: ['http://127.0.0.1:9/injected'] });
+
+  let quotaGate: PromiseWithResolvers<void> | undefined = Promise.withResolvers<void>();
+  let quotaEntered = Promise.withResolvers<void>();
+  let probesBefore = 0;
+  const loadRecovery = async (t: T, probeFn: () => Promise<boolean>) => {
+    await t.host.runtime.unload('recovery');
+    const { manifest } = readPluginPackage(manifestDir);
+    await t.host.runtime.load(recoveryPlugin(t.host.home, {
+      id: 'recovery', dir: manifestDir, manifest,
+      config: {
+        get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery' }),
+        all: () => t.config.all('plugin:recovery', { owner: 'recovery' }) as never,
+        set: (key, value) => t.config.set('plugin:recovery', key, value, { owner: 'recovery' }),
+        declare: (fields) => t.config.declare({ scope: 'plugin:recovery', owner: 'recovery', fields }),
+        applyOperation: async () => ({ saved: true as const, scope: 'plugin:recovery' }),
+      },
+      secrets: { get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery', includeSecret: true }) },
+      topic: () => { throw new Error('unused'); },
+      reload: () => {},
+    }, { probe: probeFn, backoffMs: [60_000] }));
+  };
+  const registerGated = (t: T) => {
+    const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+    t.registerAdapter('restart-gated', {
+      ...echo,
+      title: 'Restart gated quota',
+      protocols: ['openai'],
+      append: false,
+      open: fixtureOpen,
+      quota: async () => {
+        if (quotaGate) {
+          quotaEntered.resolve();
+          await quotaGate.promise;
+        }
+        return [{ label: 'A', usedPercent: 100, models: ['fixture-x'] }];
+      },
+    } as never);
+  };
+
+  // 1) Boot host 1: passive `not(quotaFull === true) -> notify` placed ahead of default outage wait.
+  const t1 = await testHost(home);
+  registerGated(t1);
+  await loadRecovery(t1, async () => { probesBefore += 1; return false; });
+  const ann = t1.members.save({ name: 'Ann', handle: 'annrest', adapter: 'restart-gated', options: { model: 'fixture-x' } });
+  const topic = t1.topics.create({ title: 'restart during passive quota decision' });
+  await t1.host.runtime.get('entry').invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'not-full-notify', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'notify' }],
+        guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      defaultOutagePolicy({ enabled: true, maxAttemptsPerReply: 1 }),
+    ],
+  });
+
+  // Trigger offline failure -> probe returns false -> passive evaluator suspends on quota check.
+  failuresLeft = 1;
+  t1.a2a.send({ topicId: topic.id, from: owner, content: '!fail before restart', targets: [ann.id] });
+  await quotaEntered.promise;
+  assert.equal(probesBefore, 1);
+  const replyId = t1.a2a.turns(topic.id, { memberId: ann.id })[0]!.replyId;
+
+  // Candidate MUST remain persisted on disk while decision is still in flight; cleanly stop host 1 (keep dir).
+  const savedBeforeStop = readJson<{ candidates?: Array<{ replyId: string }> }>(join(home, 'data', 'recovery', 'pending.json'), {});
+  assert.deepEqual((savedBeforeStop.candidates ?? []).map((one) => one.replyId), [replyId], 'pending.json preserves deciding candidate');
+  await t1.close(true);
+  quotaGate.resolve();
+
+  // 2) Restart host 2 on the same home dir with unblocked quota -> MUST re-probe, decide, and enqueue into outage pending!
+  quotaGate = undefined;
+  let probesAfter = 0;
+  let reachableAfter = false;
+  const t2 = await testHost(home);
+  ctx.after(() => t2.close());
+  registerGated(t2);
+  await loadRecovery(t2, async () => { probesAfter += 1; return reachableAfter; });
+
+  await until(() => t2.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'restarted host resumed candidate into outage wait');
+  assert.ok(probesAfter >= 1, 'restarted host probed the persisted candidate');
+  const snap = await (await fetch(`${t2.host.url}/api/recovery`)).json() as { outage: boolean; items: Array<{ replyId: string }> };
+  assert.equal(snap.outage, true);
+  assert.deepEqual(snap.items.map((one) => one.replyId), [replyId]);
+
+  // 3) Once connectivity returns after restart, the recovered item automatically retries and completes.
+  reachableAfter = true;
+  await fetch(`${t2.host.url}/api/recovery/probe`, { method: 'POST' });
+  await until(() => t2.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'restarted outage wait retried and completed');
+});
