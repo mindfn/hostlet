@@ -662,11 +662,11 @@ test('manually deleting recovery outage notice survives polls, plugin reload, an
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const untilStatus = async (t: Host, check: (value: Status) => boolean, message: string) => {
-  const deadline = Date.now() + 5_000;
+  const deadline = performance.now() + 5_000;
   for (;;) {
     const value = await status(t);
     if (check(value)) return value;
-    if (Date.now() > deadline) throw new Error('Timed out waiting for ' + message);
+    if (performance.now() > deadline) throw new Error('Timed out waiting for ' + message);
     await sleep(10);
   }
 };
@@ -750,8 +750,10 @@ test('new floor progress cancels outage recovery, while unrelated or non-progres
 });
 
 test('an outage item that is expired or floor-advanced is dropped without an automatic retry', async (ctx) => {
+  const maxWaitMs = 50;
+  ctx.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   let reachable = false;
-  const { t, calls } = await fixture({ probe: async () => reachable, backoffMs: [60_000], staggerMs: 500, maxWaitMs: 50 });
+  const { t, calls } = await fixture({ probe: async () => reachable, backoffMs: [60_000], maxWaitMs });
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'recovery-test' });
@@ -770,14 +772,15 @@ test('an outage item that is expired or floor-advanced is dropped without an aut
   const carolTurn = t.a2a.live(secondTopic.id).find((item) => item.memberId === carol.id)!;
   await until(() => calls.some((call) => call.input.turnId === carolTurn.turnId), 'carol turn to reach the client');
   finish(calls.find((call) => call.input.turnId === carolTurn.turnId)!, 'completed');
+  const afterProgress = await untilStatus(t, (value) => value.items.length === 1, 'floor progress to remove the second wait');
+  assert.equal(afterProgress.items[0]?.replyId, first.messageId);
 
-  await sleep(70);
+  ctx.mock.timers.tick(maxWaitMs + 1);
   reachable = true;
   const beforeProbe = calls.length;
   await api(t, 'POST', '/api/recovery/probe');
-  await sleep(650);
+  await untilStatus(t, (value) => value.items.length === 0, 'expired wait to leave the queue');
   assert.equal(calls.length, beforeProbe, 'neither the expired nor the floor-advanced outage item is retried automatically');
-  assert.deepEqual((await status(t)).items, []);
   assert.ok(notice(t, failKey(first.messageId)), 'the expired failure stays with its member-health notice for manual handling');
 });
 
@@ -799,30 +802,31 @@ test('afterSeq ignores floor messages predating an in-place second failure', asy
 });
 
 test('expired automatic outage waits fall back to manual handling, while manual retry-all still retries pending items', async (ctx) => {
+  const maxWaitMs = 50;
+  ctx.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   let reachable = false;
-  const automatic = await fixture({ probe: async () => reachable, backoffMs: [10, 10], maxWaitMs: 50 });
+  const automatic = await fixture({ probe: async () => reachable, backoffMs: [60_000], maxWaitMs });
   ctx.after(() => automatic.t.close());
   const ann = automatic.t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const topic = automatic.t.topics.create({ title: 'Expired automatic outage' });
   const failed = await startInThread(automatic.t, automatic.calls, topic.id, ann);
   finish(failed.call, 'failed');
   await untilStatus(automatic.t, (value) => value.items.length === 1, 'outage pending');
-  await sleep(70);
+  ctx.mock.timers.tick(maxWaitMs + 1);
   reachable = true;
   await api(automatic.t, 'POST', '/api/recovery/probe');
   await until(() => !!notice(automatic.t, failKey(failed.messageId)), 'expired outage to become an individual manual card');
   assert.equal(automatic.calls.length, 1, 'expired automatic outage wait is not retried');
   assert.deepEqual((await status(automatic.t)).items, []);
 
-  let manualReachable = false;
-  const manual = await fixture({ probe: async () => manualReachable, backoffMs: [60_000], maxWaitMs: 50 });
+  const manual = await fixture({ probe: async () => false, backoffMs: [60_000], maxWaitMs });
   ctx.after(() => manual.t.close());
   const manualAnn = manual.t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const manualTopic = manual.t.topics.create({ title: 'Manual retry despite expiry' });
   const manualFailed = await startInThread(manual.t, manual.calls, manualTopic.id, manualAnn);
   finish(manualFailed.call, 'failed');
   await untilStatus(manual.t, (value) => value.items.length === 1, 'manual outage pending');
-  await sleep(70);
+  ctx.mock.timers.tick(maxWaitMs + 1);
   await api(manual.t, 'POST', '/api/recovery/retry-all');
   await until(() => manual.calls.length === 2, 'manual retry-all still retries an expired pending item');
   assert.equal(manual.t.a2a.live(manualTopic.id)[0]?.messageId, manualFailed.messageId);
