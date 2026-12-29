@@ -187,6 +187,80 @@ if (typeof TICK_TEXT !== 'undefined' && typeof TICK_SLOW !== 'undefined') {
   TICK_TEXT.hlIdle = function (node) { return hlFormatIdle(Number(node.dataset.ts)); };
   TICK_SLOW.add('hlIdle');
 }
+/** Deterministic 1v1 topic id for a local agent member. Rule is permanent once deployed. */
+function hlMemberChatTopicId(memberId) {
+  const id = String(memberId ?? '');
+  const match = /^mem_([1-9a-z][0-9a-z]*)$/.exec(id);
+  if (match) return 'top_dm' + match[1];
+  const bytes = new TextEncoder().encode(id);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+  return 'top_dm0' + hex;
+}
+function hlCanDirectChat(member) {
+  return !!member && member.kind === 'agent' && !member.external && !!member.enabled;
+}
+const HL_MEMBER_CHAT_PENDING = new Map();
+let hlMemberChatSeq = 0;
+async function hlEnsureMemberChatTopic(member) {
+  const id = hlMemberChatTopicId(member.id);
+  const unarchive = function (topic) {
+    if (!topic || topic.archivedAt == null) return Promise.resolve(topic);
+    return hlFetch('POST', '/api/topics/' + id + '/unarchive', {});
+  };
+  let existing = null;
+  try {
+    existing = await hlFetch('GET', '/api/topics/' + id);
+  } catch (error) {
+    if (error?.status !== 404) throw error;
+  }
+  if (existing) return unarchive(existing);
+  try {
+    return await hlFetch('POST', '/api/topics', {
+      id: id, title: member.name, members: [member.id], routing: { mode: 'fix', target: member.id },
+    });
+  } catch (error) {
+    if (error?.status !== 409) throw error;
+  }
+  try {
+    const restored = await hlFetch('POST', '/api/trash/' + id + '/restore', {});
+    return await unarchive(restored?.topic || restored);
+  } catch (error) {
+    if (error?.status !== 404 && error?.status !== 409) throw error;
+  }
+  return unarchive(await hlFetch('GET', '/api/topics/' + id));
+}
+A.hlMemberChat = function (d) {
+  const member = hlMember(d?.id);
+  if (!hlCanDirectChat(member)) return;
+  const id = hlMemberChatTopicId(member.id);
+  const seq = ++hlMemberChatSeq;
+  if (typeof hlCancelTopicOpen === 'function') hlCancelTopicOpen();
+  const openSeq = typeof HL_TOPIC_OPEN_SEQ === 'number' ? HL_TOPIC_OPEN_SEQ : 0;
+  const navSeq = typeof NAV !== 'undefined' ? NAV.seq : 0;
+  const stillActive = function () {
+    return seq === hlMemberChatSeq
+      && (typeof HL_TOPIC_OPEN_SEQ !== 'number' || HL_TOPIC_OPEN_SEQ === openSeq)
+      && (typeof NAV === 'undefined' || NAV.seq === navSeq);
+  };
+  let pending = HL_MEMBER_CHAT_PENDING.get(id);
+  if (!pending) {
+    pending = hlEnsureMemberChatTopic(member).finally(function () {
+      if (HL_MEMBER_CHAT_PENDING.get(id) === pending) HL_MEMBER_CHAT_PENDING.delete(id);
+    });
+    HL_MEMBER_CHAT_PENDING.set(id, pending);
+  }
+  return pending.then(function (topic) {
+    if (!topic?.id) return topic;
+    if (typeof hlRememberTopic === 'function') hlRememberTopic(topic);
+    if (!stillActive()) return topic;
+    if (typeof hlOpen === 'function') hlOpen('chat-' + topic.id);
+    else if (typeof A.hlTopic === 'function') A.hlTopic({ id: topic.id });
+    return topic;
+  }, function (error) {
+    if (stillActive()) hlFail(error);
+  });
+};
 VM.hlMembers = function () {
   const id = S.route === 'member' && navArg('p');
   const identity = id && hlIdentity(id), member = hlHasMemberSettings(identity) ? identity : null;
@@ -214,6 +288,7 @@ VM.hlMembers = function () {
       });
       const active = instances.filter(function (i) { return i.busy; }).length;
       return { id: m.id, name: m.name, isDefault: !!def && def.id === m.id && on.length > 1,
+        canChat: hlCanDirectChat(m),
         instanceCounts: tc('hl.members.instanceCounts', active, instances.length - active),
         sub: ['@' + m.handle, a ? a.title : m.adapter, hlMemberModel(m)].filter(Boolean).join(' · ') + (m.enabled ? '' : tc('hl.members.disabledTag')),
         on: m.enabled, instances: instances };

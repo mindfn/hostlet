@@ -1056,6 +1056,7 @@
      "busy": "回合进行中",
      "idle": "空闲 {0}",
      "openTopic": "打开主题「{0}」",
+     "chat": "聊天",
      "stopInstance": "停止「{0}」在主题「{1}」的实例",
      "instanceCounts": "{0} 活跃 · {1} 空闲",
      "disabledTag": " · 已停用",
@@ -2600,6 +2601,7 @@
      "busy": "Turn running",
      "idle": "Idle {0}",
      "openTopic": "Open topic \"{0}\"",
+     "chat": "Chat",
      "stopInstance": "Stop \"{0}\" in \"{1}\"",
      "instanceCounts": "{0} active · {1} idle",
      "disabledTag": " · Disabled",
@@ -4568,6 +4570,15 @@
          ],
          "sub": "@sub",
          "acts": [
+          {
+           "label": "t:hl.members.chat",
+           "act": "hlMemberChat",
+           "args": {
+            "id": "@id"
+           },
+           "icon": "chat",
+           "when": "@canChat"
+          },
           {
            "label": "t:hl.pdl.s186",
            "act": "hlMemberEdit",
