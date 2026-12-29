@@ -657,6 +657,16 @@ function anchorKeepAll(scrolls, previous = function (sc) {
   anchorCommit(plans);
 }
 function anchorKeep(sc) { anchorKeepAll([sc]); }
+/* 主动回到顶部的滚动区（翻页、筛选变化）：清掉滞留回声并重置顶部锚点，保留外页和其他滚动区 */
+const SCROLL_RESET = new Set();
+function scrollResetTop(el) {
+  if (!el || !el.isConnected) return;
+  const from = el.scrollTop;
+  ANCHOR_SELF.delete(el);
+  if (from) { el.scrollTop = 0; anchorWrote(el, from); }
+  ANCHOR.set(el, { top: true, st: 0 });
+  SCROLL_RESET.add(el);
+}
 /* stick-end 首次挂载即落在底部并建立底部锚点；容器自身尺寸变化（如输入框变高）时沿同一锚点还原。 */
 function stickEndSync(els) {
   const keep = [];

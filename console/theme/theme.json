@@ -876,6 +876,7 @@
      "approvalRuleAddTitle": "添加审批例外",
      "approvalRuleEditTitle": "编辑审批例外",
      "approvalRulesEmpty": "暂无审批例外。点击右上角「添加」可按操作放宽免审批、开放会签或收紧为需机主批准。",
+     "approvalRulesNoMatch": "没有匹配的审批例外。",
      "approvalCoSign": "会签设置",
      "approvalTierFree": "免审批",
      "approvalTierSign": "可会签",
@@ -2420,6 +2421,7 @@
      "approvalRuleAddTitle": "Add approval exception",
      "approvalRuleEditTitle": "Edit approval exception",
      "approvalRulesEmpty": "No approval exceptions yet. Click Add above to allow, co-sign, or tighten a member operation.",
+     "approvalRulesNoMatch": "No matching approval exceptions.",
      "approvalCoSign": "Co-signing",
      "approvalTierFree": "No approval",
      "approvalTierSign": "Co-sign",
@@ -7821,9 +7823,20 @@
         "type": "list",
         "id": "hl-approval-rules",
         "from": "$.rows",
-        "empty": "t:hl.system.approvalRulesEmpty",
+        "rows": 8,
+        "searchable": true,
+        "pagination": {
+         "mode": "pages"
+        },
+        "empty": {
+         "of": "$.hasRules",
+         "map": {
+          "true": "t:hl.system.approvalRulesNoMatch",
+          "_": "t:hl.system.approvalRulesEmpty"
+         }
+        },
         "row": {
-         "layout": "line",
+         "layout": "two",
          "key": "@id",
          "title": "@title",
          "inline": [
@@ -7840,11 +7853,11 @@
            "when": "@problem"
           }
          ],
-         "cols": [
+         "sub": [
           {
-           "v": "@summary",
-           "w": "auto",
-           "tip": "@summaryTip"
+           "text": "@sub",
+           "tip": "@summaryTip",
+           "when": "@sub"
           }
          ],
          "act": "hlApprovalRuleOpen",

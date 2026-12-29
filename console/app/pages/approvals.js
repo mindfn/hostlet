@@ -69,22 +69,25 @@ VM.hlApprovals = function () {
     const label = hlApprovalHasScopeLabel(rule) ? tc('hl.system.approvalAllCalls', rule.op) : rule.label;
     const bits = [];
     if (label) bits.push(label);
-    else if (info && info.about) bits.push(hlLine(info.about, 48));
-    if (rule.key) bits.push(rule.key);
+    else if (rule.key) bits.push(rule.key);
+    else if (info && info.about) bits.push(hlLine(info.about, 64));
     if (tier === 'sign') {
       if (rule.members != null) bits.push(tc('hl.system.approvalSignSummary', rule.members));
       if (rule.wait != null) bits.push(tc('hl.system.approvalWaitSummary', rule.wait));
     }
     if (rule.card) bits.push(tc('hl.system.approvalFromCard'));
-    const summary = bits.join(' · ');
+    const sub = bits.join(' · ');
     return {
       id: String(i), i: i, title: rule.op || '',
       tierLabel: hlApprovalTierLabel(tier), tierTone: hlApprovalTierTone(tier),
-      problem: problem, problemBadge: tc('hl.system.approvalInactive'),
-      summary: summary, summaryTip: [info && info.about, rule.key, label, problem].filter(Boolean).join('\n'),
+      problem: problem, problemBadge: problem ? tc('hl.system.approvalInactive') : '',
+      sub: sub, summaryTip: [info && info.about, rule.key, label, problem].filter(Boolean).join('\n'),
     };
   });
-  return { rows: rows };
+  rows.sort(function (a, b) {
+    return a.title.localeCompare(b.title) || a.i - b.i;
+  });
+  return { rows: rows, hasRules: rows.length > 0 };
 };
 function hlApprovalRuleKeep() {
   const s = HU.approvalRule;

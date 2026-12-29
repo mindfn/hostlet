@@ -18179,14 +18179,19 @@ test('contextmenu builds menu items from context-actions toolbar and yields to l
   });
 });
 
-test('approvals page separates approval exceptions into a single-row list with create/detail modal and co-sign section', async () => {
+test('approvals page separates approval exceptions into a bounded searchable two-line list with create/detail modal and co-sign section', async () => {
   const sections = pdl.views['page.approvals'].blocks.filter((b: { type: string }) => b.type === 'section');
   assert.equal(sections.length, 3);
   assert.equal(sections[0].title, 't:hl.system.approvalRulesTitle');
   assert.equal(sections[0].actions[0].act, 'hlApprovalRuleAdd');
-  assert.equal(sections[0].blocks[0].type, 'list');
-  assert.equal(sections[0].blocks[0].row.layout, 'line');
-  assert.equal(sections[0].blocks[0].row.act, 'hlApprovalRuleOpen');
+  const rulesList = sections[0].blocks[0];
+  assert.equal(rulesList.type, 'list');
+  assert.equal(rulesList.rows, 8);
+  assert.equal(rulesList.searchable, true);
+  assert.deepEqual(rulesList.pagination, { mode: 'pages' });
+  assert.equal(rulesList.row.layout, 'two');
+  assert.equal(rulesList.row.cols, undefined);
+  assert.equal(rulesList.row.act, 'hlApprovalRuleOpen');
   assert.equal(sections[1].blocks[0].data.section, 'coSign');
   assert.equal(sections[2].blocks[0].data.section, 'clientPermissions');
   assert.equal(pdl.views['dlg.hlApprovalRule'].vm, 'hlApprovalRule');
@@ -18217,16 +18222,22 @@ test('approvals page separates approval exceptions into a single-row list with c
   `);
 
   const listVm = JSON.parse(nav.run('JSON.stringify(VM.hlApprovals())'));
+  assert.equal(listVm.hasRules, true);
   assert.equal(listVm.rows.length, 2);
-  assert.equal(listVm.rows[0].title, 'mcp.save');
-  assert.equal(listVm.rows[0].tierTone, 'ok');
-  assert.equal(listVm.rows[0].problem, '');
-  assert.match(listVm.rows[0].summary, /允许配置 MCP/);
-  assert.equal(listVm.rows[1].title, 'host.config_set');
-  assert.equal(listVm.rows[1].problem, '这个操作不能放宽');
+  // Sorted by op name while preserving each rule's original index in approval.rules.
+  assert.equal(listVm.rows[0].title, 'host.config_set');
+  assert.equal(listVm.rows[0].i, 1);
+  assert.equal(listVm.rows[0].problem, '这个操作不能放宽');
+  assert.equal(listVm.rows[0].problemBadge, '不生效');
+  assert.equal(listVm.rows[1].title, 'mcp.save');
+  assert.equal(listVm.rows[1].i, 0);
+  assert.equal(listVm.rows[1].tierTone, 'ok');
+  assert.equal(listVm.rows[1].problem, '');
+  assert.equal(listVm.rows[1].problemBadge, '');
+  assert.match(listVm.rows[1].sub, /允许配置 MCP/);
 
-  // Open detail/edit modal for row 0: shows read-only source card metadata, hides key & sign fields.
-  nav.run('A.hlApprovalRuleOpen({ i: 0 });');
+  // Open detail/edit modal for the sorted mcp.save row via its preserved index 0.
+  nav.run(`A.hlApprovalRuleOpen({ i: ${listVm.rows[1].i} });`);
   assert.equal(nav.run('S.dialog.kind'), 'hlApprovalRule');
   const detailVm = JSON.parse(nav.run('JSON.stringify(VM.hlApprovalRule())'));
   assert.equal(detailVm.op, 'mcp.save');
@@ -18268,7 +18279,7 @@ test('approval exception notes preserve card grants and distinguish the automati
     hlApprovalRuleSaveAll = (next) => { saved = next; };
     A.hlApprovalRuleOpen({ i: 0 });
   `);
-  assert.match(nav.run('VM.hlApprovals().rows[0].summary'), /All example\.install calls/);
+  assert.match(nav.run('VM.hlApprovals().rows[0].sub'), /All example\.install calls/);
   assert.equal(nav.run('VM.hlApprovalRule().showNote'), false);
   assert.equal(nav.run('VM.hlApprovalRule().label'), '');
   nav.run('S.dialog.on()');
@@ -18282,6 +18293,115 @@ test('approval exception notes preserve card grants and distinguish the automati
     assert.equal(nav.run('VM.hlApprovalRule().showNote'), true);
     assert.equal(nav.run(`saved[${index}].label`), '所有 example.install 调用');
   }
+});
+
+test('approvals list groups by op, keeps original edit/delete indices, hides raw key behind label, and paginates + filters locally', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`
+    const rules = [
+      { op: 'mcp.save', tier: 'free', label: '允许配置 MCP' },
+      { op: 'clowder-friends.group_send', tier: 'free', key: 'grp_alpha_secret_key_0001', label: '发群消息给 虾虾实验室', card: 'msg_a' },
+      { op: 'host.config_set', tier: 'free' },
+      { op: 'clowder-friends.group_send', tier: 'free', key: 'grp_raw_only_key_0002' },
+    ];
+    for (let k = 0; k < 21; k++) {
+      rules.push({
+        op: k % 2 === 0 ? 'clowder-friends.send' : 'workspace.exec',
+        tier: 'free',
+        key: 'target_key_' + String(k).padStart(2, '0'),
+        label: '允许目标 ' + String(k).padStart(2, '0'),
+        card: 'msg_' + k,
+      });
+    }
+    const problems = rules.map((_, idx) => idx === 2 ? '这个操作不能放宽' : null);
+    HLP.config = {
+      groups: [{
+        scope: 'settings',
+        fields: [{ key: 'approval.rules', kind: 'records', section: 'approvals', value: rules }],
+      }],
+    };
+    HLP.approvalOps = {
+      ops: [
+        { name: 'clowder-friends.group_send', group: 'clowder-friends', about: '发群消息', defaultTier: 'owner', maxTier: 'free', canSign: false, minSignMembers: 2, minSignWait: 0, hasGrant: true },
+        { name: 'host.config_set', group: 'host', about: '修改配置', defaultTier: 'owner', maxTier: 'owner', canSign: false, minSignMembers: 2, minSignWait: 0, hasGrant: false },
+      ],
+      problems,
+    };
+  `);
+
+  const vm = JSON.parse(nav.run('JSON.stringify(VM.hlApprovals())'));
+  assert.equal(vm.rows.length, 25);
+  // Same-op rows are adjacent in original relative order, with original array indices intact.
+  assert.equal(vm.rows[0].title, 'clowder-friends.group_send');
+  assert.equal(vm.rows[0].i, 1);
+  assert.equal(vm.rows[0].id, '1');
+  assert.equal(vm.rows[0].sub, '发群消息给 虾虾实验室 · 审批卡授权');
+  assert.doesNotMatch(vm.rows[0].sub, /grp_alpha_secret_key_0001/);
+  assert.match(vm.rows[0].summaryTip, /grp_alpha_secret_key_0001/);
+
+  assert.equal(vm.rows[1].title, 'clowder-friends.group_send');
+  assert.equal(vm.rows[1].i, 3);
+  assert.equal(vm.rows[1].sub, 'grp_raw_only_key_0002');
+
+  // Original delete index removes rules[3] rather than sorted position 1.
+  nav.run(`
+    globalThis.__deletedNext = null;
+    hlApprovalRuleSaveAll = (next) => { globalThis.__deletedNext = next; };
+    A.hlApprovalRuleDelete({ i: 3 });
+    S.dialog.on();
+  `);
+  const afterDelete = JSON.parse(nav.run('JSON.stringify(globalThis.__deletedNext)'));
+  assert.equal(afterDelete.length, 24);
+  assert.ok(!afterDelete.some((r: { key?: string }) => r.key === 'grp_raw_only_key_0002'));
+  assert.ok(afterDelete.some((r: { key?: string }) => r.key === 'grp_alpha_secret_key_0001'));
+
+  const listBlockJson = JSON.stringify(pdl.views['page.approvals'].blocks[1].blocks[0]);
+  const renderList = () => nav.run(`(() => {
+    const block = ${listBlockJson};
+    const root = VM.hlApprovals();
+    PV.viewId = 'page.approvals';
+    return PDL_BLOCKS.list(block, root, root);
+  })()`);
+
+  // Render list block via PDL: bounded 8-row scrollbox, search input, and 2-page pagination.
+  const page1Html = renderList();
+  assert.match(page1Html, /id="lq-hl-approval-rules"/);
+  assert.match(page1Html, /class="group lr-list scroll" data-rows style="--rows:8;--row-step:var\(--row-h\)"/);
+  assert.match(page1Html, /class="list-pagination"/);
+  assert.match(page1Html, />1 \/ 2</);
+  assert.equal((page1Html.match(/data-layout="two"/g) || []).length, 20);
+  assert.doesNotMatch(page1Html, /class="lr-cols"/);
+
+  // Page 2 shows remaining 5 rows.
+  nav.run("A.listTurnPage({ list: 'hl-approval-rules', page: 2, query: '' });");
+  const page2Html = renderList();
+  assert.match(page2Html, />2 \/ 2</);
+  assert.equal((page2Html.match(/data-layout="two"/g) || []).length, 5);
+
+  // Search still matches hidden machine key in summaryTip and resets pagination.
+  nav.run("INPUTS.listQ({ target: { id: 'lq-hl-approval-rules', value: 'grp_alpha_secret_key_0001' } });");
+  const keySearchHtml = renderList();
+  assert.equal((keySearchHtml.match(/data-layout="two"/g) || []).length, 1);
+  assert.match(keySearchHtml, /发群消息给 虾虾实验室/);
+  assert.doesNotMatch(keySearchHtml, /class="list-pagination"/);
+
+  // Searching inactive badge text only hits the broken rule, not healthy rows.
+  nav.run("INPUTS.listQ({ target: { id: 'lq-hl-approval-rules', value: '不生效' } });");
+  const inactiveSearchHtml = renderList();
+  assert.equal((inactiveSearchHtml.match(/data-layout="two"/g) || []).length, 1);
+  assert.match(inactiveSearchHtml, /host\.config_set/);
+
+  // Zero-hit search shows no-match copy; empty ruleset still shows empty copy even if query lingers.
+  nav.run("INPUTS.listQ({ target: { id: 'lq-hl-approval-rules', value: 'no-such-rule-xyz' } });");
+  const noMatchHtml = renderList();
+  assert.match(noMatchHtml, /没有匹配的审批例外/);
+
+  nav.run('HLP.config.groups[0].fields[0].value = [];');
+  const emptyRulesHtml = renderList();
+  assert.match(emptyRulesHtml, /暂无审批例外/);
+  assert.doesNotMatch(emptyRulesHtml, /id="lq-hl-approval-rules"/);
 });
 
 test('record rows adaptively truncate inline meta summaries without overflowing status columns or shrinking short inline tags on other layouts', () => {

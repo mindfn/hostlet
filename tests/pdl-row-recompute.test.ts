@@ -418,6 +418,86 @@ test('paged lists replace their 20 rows, reset on a new filter and clamp after r
   }
 });
 
+test('paged and searchable scrolling lists reset only their own scrollTop on page turn or filter change while preserving outer, sibling, and ordinary redraw scroll', () => {
+  const { run } = consoleRows();
+  run(`
+    const mkScrollEl = (listKey, covered = false) => ({
+      isConnected: true,
+      scrollTop: 0,
+      dataset: { list: listKey },
+      closest: (sel) => sel === '.layer-covered' && covered ? {} : null,
+    });
+    const listA = mkScrollEl('list-a');
+    const listACovered = mkScrollEl('list-a', true);
+    const listB = mkScrollEl('list-b');
+    const outer = mkScrollEl('outer');
+    const allEls = [listA, listACovered, listB];
+    document.querySelectorAll = (sel) => {
+      const m = /data-list="([^"]+)"/.exec(sel);
+      if (!m) return [];
+      return allEls.filter(el => el.dataset.list === m[1]);
+    };
+    const resetCalls = [];
+    globalThis.scrollResetTop = (el) => {
+      resetCalls.push(el.dataset.list);
+      el.scrollTop = 0;
+    };
+    const records = Array.from({ length: 46 }, (_, i) => ({ id: 'r' + i, title: 'item ' + i, tag: 'shared' }));
+    const block = { type: 'list', id: 'list-a', rows: 8, searchable: true, pagination: { mode: 'pages' }, from: '$.rows', row: { layout: 'two', key: '@id', title: '@title', sub: '@tag' } };
+    const draw = () => {
+      const html = PDL_BLOCKS.list(block, { rows: records }, { rows: records });
+      listScrollSync();
+      return html;
+    };
+    render = () => { draw(); };
+
+    // Initial page 1 renders data-list="list-a" and 1 / 3 pager.
+    const p1 = draw();
+    if (!p1.includes('data-list="list-a"') || !p1.includes('1 / 3')) throw new Error('missing data-list or pager: ' + p1);
+
+    // Scroll listA, covered copy, sibling listB, and outer page.
+    listA.scrollTop = 572; listACovered.scrollTop = 400; listB.scrollTop = 310; outer.scrollTop = 120;
+    resetCalls.length = 0;
+
+    // Ordinary redraw on same page & query preserves all scroll positions.
+    draw();
+    if (listA.scrollTop !== 572 || listB.scrollTop !== 310 || outer.scrollTop !== 120 || resetCalls.length !== 0) {
+      throw new Error('ordinary redraw should preserve scroll: ' + JSON.stringify({ a: listA.scrollTop, b: listB.scrollTop, o: outer.scrollTop, resetCalls }));
+    }
+
+    // Turn page 1 -> 2: only active listA resets to 0; covered, sibling listB, and outer stay put.
+    A.listTurnPage({ list: 'list-a', page: 2, query: '' });
+    if (listA.scrollTop !== 0 || listACovered.scrollTop !== 400 || listB.scrollTop !== 310 || outer.scrollTop !== 120) {
+      throw new Error('page turn reset wrong containers: ' + JSON.stringify({ a: listA.scrollTop, c: listACovered.scrollTop, b: listB.scrollTop, o: outer.scrollTop }));
+    }
+
+    // Scroll page 2 down, then filter to a multi-page query ('shared') -> resets to 0 and returns to page 1.
+    listA.scrollTop = 572;
+    INPUTS.listQ({ target: { id: 'lq-list-a', value: 'shared' } });
+    if (listA.scrollTop !== 0 || listB.scrollTop !== 310 || outer.scrollTop !== 120) {
+      throw new Error('filter from page 2 did not reset only listA');
+    }
+
+    // Scroll filtered page 1 down, then edit query on page 1 ('shared' -> 'shared ') -> still resets listA to 0.
+    listA.scrollTop = 572;
+    INPUTS.listQ({ target: { id: 'lq-list-a', value: 'shared ' } });
+    if (listA.scrollTop !== 0 || listB.scrollTop !== 310 || outer.scrollTop !== 120) {
+      throw new Error('same-page filter edit did not reset only listA');
+    }
+
+    // External pagination.resetOn change without INPUTS.listQ also triggers scroll reset on render.
+    const extBlock = { type: 'list', id: 'list-b', rows: 8, pagination: { mode: 'pages', resetOn: '$.filter' }, from: '$.rows', row: { layout: 'two', key: '@id', title: '@title' } };
+    PDL_BLOCKS.list(extBlock, { rows: records, filter: 'f1' }, { rows: records, filter: 'f1' });
+    listScrollSync();
+    listB.scrollTop = 420;
+    PDL_BLOCKS.list(extBlock, { rows: records, filter: 'f2' }, { rows: records, filter: 'f2' });
+    listScrollSync();
+    if (listB.scrollTop !== 0 || outer.scrollTop !== 120) {
+      throw new Error('external resetOn did not reset listB');
+    }
+  `);
+});
+
 test('long lists load 20 more rows from one tail row, across groups, reset on a new filter and always draw the open row', () => {
   const { run } = consoleRows();
   run(`
