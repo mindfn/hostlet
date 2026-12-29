@@ -549,9 +549,11 @@ export function membersPlugin(home: Home): Plugin {
         const member = get(id), stored = plugins.get(id)?.stored;
         return !!channelFor(id) || !!member && (!stored || !!stored.identity.persona || stored.receives);
       },
-      toldName(id, lang = ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh') {
+      toldName(id, lang) {
         const name = get(id)?.name ?? service.resolveExternal(id)?.name, stored = plugins.get(id)?.stored;
         if (name === undefined || !channelFor(id) && (!stored || !service.converses(id))) return name;
+        // Local names need no translation. Reading the configured language touches settings.json.
+        lang ??= ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh';
         const mark = lang === 'en' ? ' (external)' : '（外部）';
         return name.endsWith(mark) ? name : name + mark;
       },

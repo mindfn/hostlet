@@ -53,6 +53,9 @@ test('with 1,400 closed plans the board reads the open ones only, and a change r
   const open = await get('/api/plans?summary=true') as { id: string; state: string }[];
   assert.deepEqual([open.length, open.filter((plan) => plan.state === 'done').length], [130, 0]);
   settingsReads = 0;
+  // Topic summaries may run between HTTP reads. A local byline must stay cheap even without a supplied language.
+  assert.equal(t.members.toldName(ann.id), ann.name);
+  assert.equal(settingsReads, 0, 'rendering a local plan author does not consult the language setting');
   assert.equal((await get('/api/plans?state=doing') as unknown[]).length, 30);
   assert.equal(settingsReads, 0, 'who may see each step of a trail is known without reading the settings');
 
