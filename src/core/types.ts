@@ -20,7 +20,9 @@ export const memberSchema = object({
   key: stringValue,
   env: { type: 'object', additionalProperties: stringValue },
   color: { ...object({ primary: stringValue }, ['primary']), type: ['string', 'object'] },
-  avatarPath: stringValue, enabled: booleanValue,
+  avatarPath: stringValue,
+  prompt: { ...stringValue, description: '成员专属人设提示词，仅对该成员在每段会话开头注入' },
+  enabled: booleanValue,
 }, ['id', 'kind', 'name', 'handle', 'adapter', 'options', 'enabled']);
 export type Member = FromSchema<typeof memberSchema>;
 

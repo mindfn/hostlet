@@ -125,22 +125,23 @@ test('Codex replaces the Hostlet instructions in the original thread only on a p
   const host = await testHost();
   t.after(() => host.close());
   const topic = host.topics.create({ title: 'Codex prompt changes' });
-  const member = host.members.save({ name: 'Codex', handle: 'codex', adapter: 'codex', options: { command: client.command } });
-  const persona = join(host.home, 'prompts', 'codex.md');
-  writeFileSync(persona, 'First fixture persona');
+  const member = host.members.save({
+    name: 'Codex', handle: 'codex', adapter: 'codex', options: { command: client.command },
+    prompt: 'First fixture persona',
+  });
   const session = await sendTurn(host, topic.id, member);
-  writeFileSync(persona, 'Second fixture persona');
-  assert.equal(await sendTurn(host, topic.id, member), session);
-  assert.equal(await sendTurn(host, topic.id, member), session);
+  const updated = host.members.save({ id: member.id, prompt: 'Second fixture persona' });
+  assert.equal(await sendTurn(host, topic.id, updated), session);
+  assert.equal(await sendTurn(host, topic.id, updated), session);
   await host.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
-  assert.equal(await sendTurn(host, topic.id, member), session);
+  assert.equal(await sendTurn(host, topic.id, updated), session);
 
   const trace = client.trace();
   assert.deepEqual(trace.map((row) => row.method), [
     'thread/start', 'turn/start', 'thread/resume', 'thread/inject_items', 'turn/start',
     'turn/start', 'thread/resume', 'turn/start',
   ]);
-  const prompt = (await runSessionInit(host.host.runtime, { topicId: topic.id, member })).systemPrompt.join('\n\n');
+  const prompt = (await runSessionInit(host.host.runtime, { topicId: topic.id, member: updated })).systemPrompt.join('\n\n');
   const { threadId, items } = trace[3].params;
   assert.equal(threadId, session);
   assert.equal(items.length, 1);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -214,7 +214,7 @@ test('09:13 regression: static session.init stays stable while non-native skill 
 
 test('ACP prompt edits and deletions replace the rules once in the same session', async (test) => {
   const { t, outside, member, topic } = await hostWithAcp(test);
-  writeFileSync(join(t.home, 'prompts', 'agy.md'), 'PERSONA MARKER\n');
+  t.members.save({ id: member.id, prompt: 'PERSONA MARKER\n' });
   const first = await sendTurn(t, topic.id, 'agy', 'START\n!acp-no-usage');
   const s1 = first.sessionId!;
   const pid1 = pid(t, topic.id, member.id)!;
@@ -239,7 +239,7 @@ test('ACP prompt edits and deletions replace the rules once in the same session'
 
   const rules = readFileSync(join(t.home, 'prompts/rules.md'), 'utf8');
   writeFileSync(join(t.home, 'prompts/rules.md'), rules.replace('\nCUSTOM RULE MARKER\n', '\n'));
-  unlinkSync(join(t.home, 'prompts', 'agy.md'));
+  t.members.save({ id: member.id, prompt: null });
   await sendTurn(t, topic.id, 'agy', 'DELETED\n!acp-no-usage');
   assert.equal(t.instances.session(topic.id, member.id), s1);
   assert.ok(outside.heard(s1)[4]!.startsWith('以下为更新后的完整规则，替换此前的规则。'));

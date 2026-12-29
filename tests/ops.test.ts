@@ -2137,7 +2137,9 @@ test('successive host requests get separate approval cards that can be answered 
   assert.deepEqual(t.card(firstId).items!.map((item) => item.result), [{ ok: true }]);
   assert.match(t.turnInput(approved), /- 目标：@pat[\s\S]*操作参数（JSON）[\s\S]*"member": "@pat"[\s\S]*已同意。Proceed with the persona change\.\n执行：已完成：已执行/);
   assert.doesNotMatch(t.turnInput(approved), /→ 已完成/);
-  assert.equal(readFileSync(join(t.home, 'prompts', 'renamed.md'), 'utf8'), persona.text);
+  assert.equal(t.members.get(pat.id)?.prompt, persona.text);
+  assert.equal(existsSync(join(t.home, 'prompts', 'pat.md')), false);
+  assert.equal(existsSync(join(t.home, 'prompts', 'renamed.md')), false);
   assert.deepEqual(t.pending().map((one) => one.id), [secondId]);
   assert.deepEqual(t.card(secondId), other);
   assert.deepEqual(readPluginSettings(t.home, 'skills').disabled ?? [], []);

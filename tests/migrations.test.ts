@@ -13,6 +13,7 @@ import { registerMessageSearchText } from '../src/core/message-search.ts';
 import { allSteps, FileChanges, migrate, pendingMigrations, SCHEMA_VERSION, type DataRoots, type Step } from '../src/core/migrations.ts';
 import { steps as v1Steps } from '../src/core/migrations/v1.ts';
 import { steps as v2Steps } from '../src/core/migrations/v2.ts';
+import { steps as v4Steps } from '../src/core/migrations/v4.ts';
 const steps = allSteps;
 import { testDirectory, testHost, until } from './helpers.ts';
 
@@ -513,5 +514,154 @@ test('v2 migration strips approved (fail-closed) when member-relay was disabled 
     if (mode === 'disabled') {
       assert.deepEqual(read(home, 'settings.json')['plugins.disabled'], ['voice']);
     }
+  }
+});
+
+test('v4 migration moves per-member personas into members.json, preserves raw text and rules.md, handles interruptions and conflicts, and rolls back cleanly', () => {
+  const home = copyOf('v4-personas');
+  // Bring fixture to v3 first to mirror live upgrade from v3 -> v4.
+  migrate(roots(home), [...v1Steps, ...v2Steps]);
+  withDb(home, (db) => db.exec('PRAGMA user_version = 3'));
+  rmSync(join(home, 'backups'), { recursive: true, force: true });
+
+  const rulesText = '# Shared Rules\n\n- Keep rules.md intact.\n';
+  const unrelatedText = 'User notes kept untouched.\n';
+  const annText = '  Role: Builder\r\nStyle: Direct\r\n';
+  const disabledText = 'Disabled member persona stays migrated.\n';
+  const unicodeText = 'Unicode handle persona.\n';
+  const interruptedSame = 'Already written before crash.\n';
+  const conflictConfig = 'Config version wins? No, keep both.\n';
+  const conflictFile = 'Different file copy kept.\n';
+
+  save(join(home, 'members.json'), [
+    { id: 'mem_ann', kind: 'agent', name: 'Ann', handle: 'ann', adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_off', kind: 'agent', name: 'Off', handle: 'off', adapter: 'echo', options: {}, enabled: false },
+    { id: 'mem_empty', kind: 'agent', name: 'Empty', handle: 'empty', adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_uni', kind: 'agent', name: '小墨', handle: '小墨', adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_same', kind: 'agent', name: 'Same', handle: 'same', adapter: 'echo', options: {}, enabled: true, prompt: interruptedSame },
+    { id: 'mem_conflict', kind: 'agent', name: 'Conflict', handle: 'conflict', adapter: 'echo', options: {}, enabled: true, prompt: conflictConfig },
+    { id: 'mem_rules', kind: 'agent', name: 'Rules', handle: 'Rules', adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_escape', kind: 'agent', name: 'Escape', handle: '../rules', adapter: 'echo', options: {}, enabled: true },
+  ]);
+  save(join(home, 'prompts', 'rules.md'), rulesText);
+  save(join(home, 'prompts', 'unrelated.md'), unrelatedText);
+  save(join(home, 'prompts', 'ann.md'), annText);
+  save(join(home, 'prompts', 'off.md'), disabledText);
+  save(join(home, 'prompts', 'empty.md'), '  \r\n\t ');
+  save(join(home, 'prompts', '小墨.md'), unicodeText);
+  save(join(home, 'prompts', 'same.md'), interruptedSame);
+  save(join(home, 'prompts', 'conflict.md'), conflictFile);
+
+  // pendingMigrations on v3 slices to v4 only and leaves files untouched.
+  const before = tree(home);
+  assert.equal(pendingMigrations(roots(home)).length, v4Steps.length);
+  assert.deepEqual(tree(home), before);
+
+  // Failure mid-migration restores members.json and every removed prompt file atomically.
+  assert.throws(
+    () => migrate(roots(home), [...v4Steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]),
+    /BOOM.*数据已全部还原/s,
+  );
+  assert.deepEqual(tree(home), before);
+  assert.equal(versionOf(home), 3);
+
+  // Full upgrade v3 -> v4 (pure file step: no VACUUM database backup).
+  migrate(roots(home));
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+
+  const [backup] = readdirSync(join(home, 'backups'));
+  assert.equal(existsSync(join(home, 'backups', backup!, 'home', 'hostlet.db')), false, 'v4 does not copy hostlet.db');
+  assert.equal(readFileSync(join(home, 'backups', backup!, 'home', 'prompts', 'ann.md'), 'utf8'), annText);
+  assert.equal(readFileSync(join(home, 'backups', backup!, 'home', 'prompts', 'same.md'), 'utf8'), interruptedSame);
+
+  const migrated = read(home, 'members.json') as Json[];
+  const byId = new Map(migrated.map((m) => [m.id, m]));
+  assert.equal(byId.get('mem_ann')!.prompt, annText, 'raw CRLF and spacing preserved byte-for-byte');
+  assert.equal(byId.get('mem_off')!.prompt, disabledText, 'disabled agent persona migrated');
+  assert.equal('prompt' in byId.get('mem_empty')!, false, 'whitespace-only persona file omitted from config');
+  assert.equal(byId.get('mem_uni')!.prompt, unicodeText, 'Unicode handle persona migrated');
+  assert.equal(byId.get('mem_same')!.prompt, interruptedSame, 'interrupted identical persona kept');
+  assert.equal(byId.get('mem_conflict')!.prompt, conflictConfig, 'conflicting config prompt preserved');
+  assert.equal('prompt' in byId.get('mem_rules')!, false, 'case-folded rules handle never reads rules.md');
+  assert.equal('prompt' in byId.get('mem_escape')!, false, 'path traversal handle rejected');
+
+  // Migrated, empty, and interrupted-identical files are retired; rules.md, unrelated.md, and conflict.md stay intact.
+  assert.equal(existsSync(join(home, 'prompts', 'ann.md')), false);
+  assert.equal(existsSync(join(home, 'prompts', 'off.md')), false);
+  assert.equal(existsSync(join(home, 'prompts', 'empty.md')), false);
+  assert.equal(existsSync(join(home, 'prompts', '小墨.md')), false);
+  assert.equal(existsSync(join(home, 'prompts', 'same.md')), false, 'interrupted identical file retired');
+  assert.equal(readFileSync(join(home, 'prompts', 'rules.md'), 'utf8'), rulesText);
+  assert.equal(readFileSync(join(home, 'prompts', 'unrelated.md'), 'utf8'), unrelatedText);
+  assert.equal(readFileSync(join(home, 'prompts', 'conflict.md'), 'utf8'), conflictFile, 'conflicting file preserved');
+
+  // Re-running v4 step explicitly is a clean no-op (only conflict.md remains and stays untouched).
+  assert.deepEqual(pendingMigrations(roots(home), v4Steps), []);
+});
+
+test('v4 migration resolves filesystem-equivalent filenames (case-folded and NFD Unicode) with actual spelling backup/retirement and skips symlinks', () => {
+  const home = copyOf('v4-fs-equiv');
+  migrate(roots(home), [...v1Steps, ...v2Steps]);
+  withDb(home, (db) => db.exec('PRAGMA user_version = 3'));
+  rmSync(join(home, 'backups'), { recursive: true, force: true });
+
+  const annMixedText = 'Mixed-case Ann persona\n';
+  const cafeNfdText = 'Decomposed NFD cafe persona\n';
+  const rulesText = '# Shared Rules\n';
+  const nfcHandle = 'caf\u00e9';
+  const nfdFilename = 'cafe\u0301.md';
+  const outsideFile = join(home, 'outside-secret.md');
+  save(outsideFile, 'do not follow symlink\n');
+
+  save(join(home, 'members.json'), [
+    { id: 'mem_ann', kind: 'agent', name: 'Ann', handle: 'ann', adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_cafe', kind: 'agent', name: 'Cafe', handle: nfcHandle, adapter: 'echo', options: {}, enabled: true },
+    { id: 'mem_link', kind: 'agent', name: 'Link', handle: 'linked', adapter: 'echo', options: {}, enabled: true },
+  ]);
+  save(join(home, 'prompts', 'rules.md'), rulesText);
+  save(join(home, 'prompts', 'Ann.MD'), annMixedText);
+  save(join(home, 'prompts', nfdFilename), cafeNfdText);
+  fs.symlinkSync(outsideFile, join(home, 'prompts', 'linked.md'));
+
+  // Determine which filenames this host OS filesystem actually resolves via the legacy lookup path.
+  const resolvesMixed = existsSync(join(home, 'prompts', 'ann.md'));
+  const resolvesNfd = existsSync(join(home, 'prompts', `${nfcHandle}.md`));
+  const before = tree(home);
+
+  if (resolvesMixed || resolvesNfd) {
+    assert.throws(
+      () => migrate(roots(home), [...v4Steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]),
+      /BOOM.*数据已全部还原/s,
+    );
+    assert.deepEqual(tree(home), before, 'rollback restores actual on-disk filenames');
+  }
+
+  migrate(roots(home));
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+
+  const migrated = read(home, 'members.json') as Json[];
+  const byId = new Map(migrated.map((m) => [m.id, m]));
+  const remaining = readdirSync(join(home, 'prompts'));
+
+  // Symlink is never migrated or removed, and rules.md stays intact.
+  assert.equal('prompt' in byId.get('mem_link')!, false);
+  assert.equal(lstatSync(join(home, 'prompts', 'linked.md')).isSymbolicLink(), true);
+  assert.equal(readFileSync(join(home, 'prompts', 'rules.md'), 'utf8'), rulesText);
+
+  if (resolvesMixed) {
+    assert.equal(byId.get('mem_ann')!.prompt, annMixedText);
+    assert.equal(remaining.some((name) => name.toLowerCase() === 'ann.md'), false);
+    const [backup] = readdirSync(join(home, 'backups'));
+    const backupNames = readdirSync(join(home, 'backups', backup!, 'home', 'prompts'));
+    assert.ok(backupNames.includes('Ann.MD'), `backup should keep exact on-disk name Ann.MD, got: ${backupNames.join(', ')}`);
+  }
+  if (resolvesNfd) {
+    assert.equal(byId.get('mem_cafe')!.prompt, cafeNfdText);
+    assert.equal(remaining.some((name) => name.normalize('NFC') === `${nfcHandle}.md`), false);
+    const [backup] = readdirSync(join(home, 'backups'));
+    const backupNames = readdirSync(join(home, 'backups', backup!, 'home', 'prompts'));
+    assert.ok(backupNames.includes(nfdFilename), `backup should keep exact on-disk NFD name, got: ${backupNames.join(', ')}`);
   }
 });
