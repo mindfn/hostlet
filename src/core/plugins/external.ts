@@ -304,6 +304,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           return config().patch(scope, updates, { owner: id, operation: operationKey });
         },
       },
+      topicOptions(group) {
+        if (dynamicConfig.get(id) !== disposers) throw new Error('只能在插件运行期间声明主题配置');
+        const registration = topicOwnership(runtime.get('topics')).declareOptions(id, group);
+        disposers.push(registration.dispose);
+        return registration.access;
+      },
       secrets: { get: (key) => config().get<string | undefined>(scope, key, { owner: id, includeSecret: true }) },
       topic() {
         const declared = manifest?.topic;
@@ -726,7 +732,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const id = source.kind === 'local-directory' ? basename(source.path) :
       source.kind === 'local-archive' ? source.filename.replace(/\.(?:tgz|tar\.gz)$/i, '') : source.package.split('/').at(-1)!;
     const unset = () => undefined;
-    const ext: ExternalPluginContext = { id, dir, config: { get: unset, all: () => ({}), set: () => {}, declare: () => () => {}, applyOperation: async () => ({ saved: true, scope: `plugin:${id}` }) }, secrets: { get: unset }, topic: () => { throw new Error('主题服务还没有准备好'); }, reload: () => {} };
+    const ext: ExternalPluginContext = { id, dir, config: { get: unset, all: () => ({}), set: () => {}, declare: () => () => {}, applyOperation: async () => ({ saved: true, scope: `plugin:${id}` }) }, secrets: { get: unset }, topicOptions: () => { throw new Error('主题配置只能在启动时声明'); }, topic: () => { throw new Error('主题服务还没有准备好'); }, reload: () => {} };
     return (await readPlugin(join(dir, pkg.entrypoint), home, ext)).name;
   }
 

@@ -50,6 +50,7 @@ function storageTestExt(runtime: Runtime): ExternalPluginContext {
       applyOperation: async () => ({ saved: true as const, scope: 'plugin:storage' }),
     },
     secrets: { get: (key) => cfg.get('plugin:storage', key, { owner: 'storage', includeSecret: true }) },
+    topicOptions: () => { throw new Error('unused'); },
     topic: () => { throw new Error('unused'); },
     reload: () => {},
   };

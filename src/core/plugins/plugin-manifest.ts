@@ -50,7 +50,7 @@ const configurationStep = object({
   id: str, label: str, render: { enum: ['button', 'polling'] }, resultRender: str,
   action: operationRef, next: str, rollback: str, cancel: str, timeout: num,
 }, ['id', 'label', 'render', 'action']);
-const configField = object({
+export const configField = object({
   ...fieldProps, kind: { type: 'string', enum: [...VALUE_KINDS, 'secret', 'records', 'operation'] },
   recordFields: array(valueField), presets: array(num), recordPresets: array(object({ id: str, label: localizedTextSchema, value: { type: 'object' } }, ['id', 'label', 'value'])),
   actions: array(configurationStep), target: array(str), status: operationRef,
@@ -131,7 +131,10 @@ function validateOperation(field: ConfigField, fields: ConfigField[]): void {
   }
 }
 
-export function validateConfigFields(fields: ConfigField[], knownFields: ConfigField[] = fields, nested = false): void {
+export function validateConfigFields(
+  fields: ConfigField[], knownFields: ConfigField[] = fields,
+  { nested, dynamicOptions }: { nested?: boolean; dynamicOptions?: boolean } = {},
+): void {
   const keys = new Set<string>();
   for (const field of fields) {
     if (!FIELD_KEY.test(field.key) || Object.hasOwn(Object.prototype, field.key) || keys.has(field.key)) {
@@ -150,7 +153,7 @@ export function validateConfigFields(fields: ConfigField[], knownFields: ConfigF
     if (['actions', 'target', 'status'].some((prop) => Object.hasOwn(field, prop))) {
       throw new Error(`配置项 ${field.key} 需要 kind: operation 才能声明操作步骤`);
     }
-    if (field.kind === 'select' && !field.options?.length) throw new Error(`${field.key} 需要 options`);
+    if (field.kind === 'select' && !field.options?.length && !dynamicOptions) throw new Error(`${field.key} 需要 options`);
     if (field.kind !== 'number' && (field.minimum !== undefined || field.maximum !== undefined || field.integer !== undefined || field.unit !== undefined || field.presets !== undefined || field.inherited !== undefined)) {
       throw new Error(`${field.key} 只有 number 字段支持 minimum / maximum / integer / unit / presets / inherited`);
     }
@@ -162,7 +165,7 @@ export function validateConfigFields(fields: ConfigField[], knownFields: ConfigF
     }
     if (field.kind === 'records') {
       if (!field.recordFields?.length) throw new Error(`${field.key} 需要 recordFields`);
-      validateConfigFields(field.recordFields, field.recordFields, true);
+      validateConfigFields(field.recordFields, field.recordFields, { nested: true });
       for (const preset of field.recordPresets ?? []) validateConfigRecord(field.recordFields, preset.value, `${field.key}.${preset.id}`, false);
     }
     if (field.kind === 'secret') {

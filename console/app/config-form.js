@@ -165,6 +165,17 @@ function cfValues(detail) {
   });
   return out;
 }
+/* External forms only submit changed keys. In particular an untouched placeholder is not a new value. */
+function cfChanges(detail) {
+  const state = CF_STATES.get(detail.stateKey);
+  if (!state) return {};
+  const changes = pcfUpdates(state);
+  if (!Object.keys(changes).length) return {};
+  const values = cfValues(detail);
+  return Object.fromEntries(Object.keys(changes).map(function (key) {
+    return [key, changes[key] === null ? null : values[key]];
+  }));
+}
 function cfMembers() {
   return hlRecipients().filter(function (m) { return m.enabled !== false; }).map(function (m) { return m.id; });
 }
@@ -210,7 +221,9 @@ function cfLimitOptions(state, row, field) {
     return choice?.allowedValues && Object.hasOwn(choice.allowedValues, field.key) ? [choice.allowedValues[field.key]] : [];
   });
   if (!rules.length) {
-    if (row.value !== '' && !options.some(function (one) { return one.value === row.value; })) options.unshift({ value: row.value, label: row.value });
+    if (row.value !== '' && !options.some(function (one) { return one.value === row.value; })) options.unshift({
+      value: row.value, label: row.value, why: state.input.strictChoices ? (field.error || tc('hl.topicSet.unavailable')) : undefined
+    });
     row.options = options;
     return;
   }

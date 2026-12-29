@@ -104,6 +104,73 @@ function hlTsTargetFits(topicId, who, memberList) {
   if (!m?.canReceive) return false;
   return m.topics ? m.topics.includes(topicId) : !memberList.length || memberList.includes(who);
 }
+function hlTsDraft(s) {
+  const id = s.id, t = hlTopic(id);
+  const patch = { title: s.title.trim(), parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members.slice() };
+  const curRouting = t.routing?.mode === 'fix' ? { mode: 'fix', target: t.routing.target } : { mode: 'recent' };
+  const nextRouting = s.routingMode === 'fix' && hlTsTargetFits(id, s.routingTarget, s.members)
+    ? { mode: 'fix', target: s.routingTarget }
+    : { mode: 'recent' };
+  if (JSON.stringify(nextRouting) !== JSON.stringify(curRouting)) patch.routing = nextRouting;
+  const curVis = t.visibility === 'local' ? 'local' : 'all';
+  const nextVis = s.visibility === 'local' ? 'local' : 'all';
+  if (nextVis !== curVis) patch.visibility = nextVis;
+  return patch;
+}
+/* The dialog can edit another topic from the sidebar. Its own draft and request generation
+   identify the result, even if that same topic has since been reopened. */
+function hlTsOptionsRead(s) {
+  if (!s || S.dialog?.kind !== 'hlTopicSet' || HU.topicSet !== s || !hlTopic(s.id)) return;
+  const request = ++s.request;
+  const current = function () { return s === HU.topicSet && s.request === request && S.dialog?.kind === 'hlTopicSet'; };
+  const draft = hlTsDraft(s);
+  return Promise.resolve(hlSubscribe()).then(function () {
+    if (current()) return hlFetch('POST', '/api/topics/' + s.id + '/options', draft);
+  }).then(function (groups) {
+    if (!current()) return;
+    const next = groups.map(function (group) {
+      const key = 'topic-edit:' + s.id + ':' + group.plugin;
+      return Object.assign({}, group, { scope: key, stateKey: key, commitMode: 'external', strictChoices: true });
+    });
+    const conflicts = [];
+    s.groups.forEach(function (old) {
+      const index = next.findIndex(function (one) { return one.plugin === old.plugin; });
+      if (index >= 0 && next[index].version === old.version) return;
+      if (!cfDirty(old.stateKey)) { cfReset(old.stateKey); return; }
+      // Never silently rebase a dirty form on a new authorization or discard its version.
+      conflicts.push(old.stateKey);
+      if (index >= 0) next[index] = old;
+      else next.push(old);
+    });
+    hlTsKeep();
+    s.conflicts = conflicts;
+    s.groups = next;
+    s.optionsError = '';
+    render(true);
+  }).catch(function (error) {
+    if (!current()) return;
+    s.optionsError = error.message;
+    hlFail(error);
+  });
+}
+A.hlTsReload = function () {
+  const s = hlTsKeep();
+  if (!s) return;
+  s.conflicts.forEach(cfReset);
+  return hlTsOptionsRead(s);
+};
+// A push can repaint the dialog before blur. Keep raw text locally and resolve choices on change.
+INPUTS.hlTsBasic = hlTsKeep;
+CHANGES.hlTsBasic = function () { return hlTsOptionsRead(hlTsKeep()); };
+CHANGES.hlTsParent = function (e) {
+  const s = hlTsKeep();
+  if (!s) return;
+  s.parentId = e.target.value;
+  return hlTsOptionsRead(s);
+};
+onStart('boot', function () {
+  HL_PLUGIN_LIST.on(function () { if (S.dialog?.kind === 'hlTopicSet') hlTsOptionsRead(HU.topicSet); });
+});
 VM.hlTopicSet = function () {
   const s = HU.topicSet, t = s && hlTopic(s.id);
   if (!t) return { topicId: '', open: false, parents: [], pool: [], members: [], defaults: [], routingMode: 'recent', routingFix: false, routingTarget: '', routingMember: '', routingModes: [], hasExternal: false, visibility: 'all', visibilityModes: [], tabs: [], hasTabs: false, basic: true, capResetDisabled: true, capResetTip: '' };
@@ -123,6 +190,10 @@ VM.hlTopicSet = function () {
   const visibility = s.visibility === 'local' ? 'local' : 'all';
   return {
     topicId: t.id, open: S.dialog?.kind === 'hlTopicSet',
+    optionGroups: (s.groups || []).map(function (group) {
+      return { title: group.title, form: Object.assign(cfModel(group), { inline: true }) };
+    }),
+    optionsChanged: !!s.conflicts?.length,
     title: s.title ?? t.title, parents: parents, parentId: s.parentId ?? (t.parentId || ''), tags: s.tags ?? t.tags.join(' '),
     pool: pool, members: s.members, defaults: defaults,
     routingMode: routingMode, routingFix: routingFix, routingTarget: routingTarget, routingMember: routingMember,
@@ -144,7 +215,7 @@ VM.hlTopicSet = function () {
 /* Typed fields outlive a switch to another tab: what the inputs hold is kept before they leave the page. */
 function hlTsKeep() {
   const s = HU.topicSet; if (!s || !document.getElementById('hl-ts-title')) return s;
-  s.title = val('hl-ts-title'); s.parentId = val('hl-ts-parent'); s.tags = val('hl-ts-tags');
+  s.title = val('hl-ts-title', true); s.parentId = val('hl-ts-parent'); s.tags = val('hl-ts-tags', true);
   if (s.routingMode === 'fix' && document.getElementById('hl-ts-target')) s.routingTarget = val('hl-ts-target') || 'topic';
   return s;
 }
@@ -158,7 +229,9 @@ A.hlTopicSet = function (d) {
   const cachedCaps = isOpen ? hlTopicCaps(id) : null;
   const members = (t.members || []).slice();
   const initialFix = t.routing?.mode === 'fix' && hlTsTargetFits(id, t.routing.target, members);
+  if (HU.topicSet?.groups?.length) cfResetPrefix('topic-edit:');
   HU.topicSet = {
+    groups: [], request: 0, conflicts: [],
     id: id, tab: d && d.tab === 'caps' ? 'caps' : 'basic', title: t.title, parentId: t.parentId || '', tags: t.tags.join(' '),
     members: members,
     routingMode: initialFix ? 'fix' : 'recent',
@@ -169,17 +242,21 @@ A.hlTopicSet = function (d) {
   dialog({ kind: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
     const s = hlTsKeep(), title = s.title.trim();
     if (!title) { s.tab = 'basic'; render(true); return false; }
-    const patch = { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members };
-    const curRouting = t.routing?.mode === 'fix' ? { mode: 'fix', target: t.routing.target } : { mode: 'recent' };
-    const nextRouting = s.routingMode === 'fix' && hlTsTargetFits(id, s.routingTarget, s.members)
-      ? { mode: 'fix', target: s.routingTarget }
-      : { mode: 'recent' };
-    if (JSON.stringify(nextRouting) !== JSON.stringify(curRouting)) patch.routing = nextRouting;
-    const curVis = t.visibility === 'local' ? 'local' : 'all';
-    const nextVis = s.visibility === 'local' ? 'local' : 'all';
-    if (nextVis !== curVis) patch.visibility = nextVis;
-    return hlPatch(id, patch);
+    const patch = hlTsDraft(s);
+    if (s.conflicts.length) throw new Error(tc('hl.topicSet.changed'));
+    s.groups.forEach(function (group) {
+      const updates = cfChanges(group);
+      if (!Object.keys(updates).length) return;
+      if (s.optionsError) throw new Error(s.optionsError);
+      (patch.options ||= {})[group.plugin] = updates;
+      (patch.optionVersions ||= {})[group.plugin] = group.version;
+    });
+    return Promise.resolve(hlPatch(id, patch)).catch(function (error) {
+      if (error.status === 409) hlTsOptionsRead(s);
+      throw error;
+    });
   } });
+  hlTsOptionsRead(HU.topicSet);
   if (isOpen) { if (!cachedCaps) HL_TOPIC_CAPS.load(id).catch(hlFail); }
   else hlTopicSetCapsRead(id);
 };
@@ -192,21 +269,25 @@ A.hlTsMember = function (d) {
     s.routingMode = 'recent';
     s.routingTarget = '';
   }
+  hlTsOptionsRead(s);
   render(true);
 };
 A.hlTsRoutingMode = function (d) {
   const s = hlTsKeep(); if (!s) return;
   s.routingMode = d.v === 'fix' ? 'fix' : 'recent';
   if (s.routingMode === 'fix' && (!s.routingTarget || !hlTsTargetFits(s.id, s.routingTarget, s.members))) s.routingTarget = 'topic';
+  hlTsOptionsRead(s);
   render(true);
 };
 CHANGES.hlTsRoutingTarget = function (e) {
   const s = HU.topicSet; if (!s) return;
   s.routingTarget = e.target.value || 'topic';
+  hlTsOptionsRead(s);
 };
 A.hlTsVisibility = function (d) {
   const s = hlTsKeep(); if (!s) return;
   s.visibility = d.v === 'local' ? 'local' : 'all';
+  hlTsOptionsRead(s);
   render(true);
 };
 /* A topic's source choices, as the plugin pushes them per topic (`spec.resource`, one view a topic). */

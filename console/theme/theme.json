@@ -1016,6 +1016,9 @@
     "topicSet": {
      "routing": "投递策略",
      "routingHelp": "在这里说话没点名、也没回复特定消息时发给谁：跟随最近会找你上次在这里聊过的成员（空主题用全局默认）；固定对象始终发给指定成员或仅发到主题。",
+     "unavailable": "该选项已不可用",
+     "changed": "部分设置已变更，请重新载入冲突项后再保存。",
+     "reload": "重新载入冲突项",
      "routingRecent": "跟随最近",
      "routingFix": "固定对象",
      "routingTarget": "固定投递对象",
@@ -2557,6 +2560,9 @@
     "topicSet": {
      "routing": "Delivery routing",
      "routingHelp": "Who receives messages here when nobody is @mentioned and you are not replying: Recent follows whoever you last talked to here (or the global default); Fixed always routes to one member or channel-only.",
+     "unavailable": "This option is no longer available",
+     "changed": "Some settings have changed. Reload conflicting groups before saving.",
+     "reload": "Reload conflicting groups",
      "routingRecent": "Follow recent",
      "routingFix": "Fixed target",
      "routingTarget": "Fixed delivery target",
@@ -6846,6 +6852,8 @@
           "type": "input",
           "grow": true,
           "id": "hl-ts-title",
+          "input": "hlTsBasic",
+          "change": "hlTsBasic",
           "label": "t:hl.pdl.s050",
           "value": "$.title"
          }
@@ -6861,6 +6869,7 @@
          {
           "type": "select",
           "id": "hl-ts-parent",
+          "change": "hlTsParent",
           "label": "t:hl.pdl.s172",
           "from": "$.parents",
           "value": "$.parentId"
@@ -6878,6 +6887,8 @@
           "type": "input",
           "grow": true,
           "id": "hl-ts-tags",
+          "input": "hlTsBasic",
+          "change": "hlTsBasic",
           "label": "t:hl.pdl.s142",
           "placeholder": "t:hl.pdl.s174",
           "value": "$.tags"
@@ -6954,6 +6965,32 @@
           "from": "$.visibilityModes",
           "act": "hlTsVisibility",
           "label": "t:hl.topicSet.visibility"
+         }
+        ]
+       },
+       {
+        "type": "each",
+        "from": "$.optionGroups",
+        "blocks": [
+         {
+          "type": "label",
+          "text": "@title"
+         },
+         {
+          "type": "component",
+          "use": "configForm",
+          "props": "@form"
+         }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "$.optionsChanged",
+        "items": [
+         {
+          "type": "button",
+          "label": "t:hl.topicSet.reload",
+          "act": "hlTsReload"
          }
         ]
        }

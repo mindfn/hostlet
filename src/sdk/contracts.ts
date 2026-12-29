@@ -65,6 +65,23 @@ export interface PluginManifest {
   runtime?: { entrypoint?: string };
 }
 
+/** A single plugin group. Callbacks operate on the target topic, including pending edits in the form. */
+export interface TopicOptionGroup {
+  title?: LocalizedText;
+  fields: ConfigField[];
+  when?(topic: Readonly<Topic>): boolean;
+  resolve?(topic: Readonly<Topic>, values: Readonly<Record<string, Setting>>): Record<string, Pick<ConfigField, 'options' | 'description' | 'error' | 'readonly'>>;
+}
+
+export interface TopicOptions {
+  /** Current saved values in this plugin's namespace and the version for a conditional write. */
+  read(topicId: string): { values: Record<string, Setting>; version: number };
+  /** Null deletes a key. An explicit reset invalidates outstanding edits even when already empty. */
+  patch(topicId: string, updates: Record<string, Setting | null>, version: number): void;
+  /** Refresh an open editor after a change in applicability or dynamic choices. */
+  refresh(topicId: string): void;
+}
+
 export interface ExternalPluginContext {
   id: string;
   /** Directory that contains the plugin package, which can be separate from its data directory. */
@@ -78,6 +95,8 @@ export interface ExternalPluginContext {
     declare(fields: ConfigField[]): Disposer;
     applyOperation(operationKey: string, updates: Record<string, unknown>): Promise<ConfigSaveResult>;
   };
+  /** Declare once during start. The host withdraws the declaration when the plugin stops. */
+  topicOptions(group: TopicOptionGroup): TopicOptions;
   secrets: { get(key: string): string | undefined };
   /** The topic declared by this plugin: the bound one if there is one, else created from the manifest declaration. */
   topic(): Topic;

@@ -96,6 +96,25 @@ export function localizeText(text: LocalizedText | undefined, lang: string, fall
   return text.translations?.[lang] ?? text.default;
 }
 
+export function localizedField(field: ConfigField, language: string): ConfigField {
+  const option = <T extends { label: LocalizedText; hint?: LocalizedText; value: string }>(one: T): T => ({
+    ...one,
+    label: localizeText(one.label, language, one.value),
+    ...(one.hint !== undefined ? { hint: localizeText(one.hint, language) } : {}),
+  });
+  return {
+    ...field,
+    label: localizeText(field.label, language, field.key),
+    ...(field.description !== undefined ? { description: localizeText(field.description, language) } : {}),
+    ...(field.error !== undefined ? { error: localizeText(field.error, language) } : {}),
+    ...(field.approvalRisk !== undefined ? { approvalRisk: localizeText(field.approvalRisk, language) } : {}),
+    options: field.options?.map(option),
+    suggestions: field.suggestions?.map(option),
+    recordFields: field.recordFields?.map((sub) => localizedField(sub, language)),
+    recordPresets: field.recordPresets?.map((preset) => ({ ...preset, label: localizeText(preset.label, language, preset.id) })),
+  };
+}
+
 export function effectiveVisibility(group: Pick<ConfigDeclaration, 'visibility'>, field: Pick<ConfigField, 'visibility'>): 'system' | 'private' {
   return field.visibility ?? group.visibility ?? 'system';
 }

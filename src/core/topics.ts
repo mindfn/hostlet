@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { removePathSync } from '#platform';
+import { removePathSync, renamePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { Phase } from '../sdk/hooks.ts';
 import { address } from './address.ts';
@@ -10,6 +10,7 @@ import { HttpError } from './entry.ts';
 import type { Home } from './home.ts';
 import { ltext } from './i18n.ts';
 import { array, object } from './ops.ts';
+import { makeTopicOptions, type OptionEdit, type StoredOptions } from './topic-options.ts';
 import { topicOps } from './topic-ops.ts';
 import { makeTopicIndex, type TopicCursor, type TopicPage } from './topic-index.ts';
 import { makeTopicStatus, type TopicStatus } from './topic-status.ts';
@@ -235,6 +236,9 @@ export interface Topics {
  * and telling who archived one. Deliberately not on the public `Topics` service and not exported through the SDK.
  */
 export interface TopicOwnership {
+  declareOptions: ReturnType<typeof makeTopicOptions>['declare'];
+  optionForm: ReturnType<typeof makeTopicOptions>['form'];
+  edit(id: string, patch: TopicPatch, by?: string, settings?: OptionEdit): { topic: Topic; change?: TreeChange };
   /** Create a topic owned by a plugin (top-level unless `parentId` is given), with the declared pin and view. */
   create(input: { title: string; summary: string; parentId?: string | null; pinned?: boolean; view?: TopicView | null }, plugin: string): Topic;
   /** Return the live host-maintained system container topic, creating it at top-level on demand. */
@@ -462,6 +466,15 @@ export function topicsPlugin(home: Home): Plugin {
       const owners = new Map<string, string>();
       const systems = new Set<string>();
       const trashChanges = new Map<string, string>();
+      const settings = makeTopicOptions({
+        need: (id) => need(id),
+        enabled: (topic, plugin) => pluginEnabled(topic, plugin),
+        commit(topic, snapshot) {
+          save(topic, undefined, snapshot);
+          announce(topic);
+        },
+        refresh: (topic) => pushedTopics.upsert([topic]),
+      });
       const summaryAuthors = new Map<string, SummaryAuthor>();
       const ownedTopic = <T extends Topic>(topic: T, ownership?: { plugin?: string; system?: boolean }): T => {
         if (ownership?.plugin) owners.set(topic.id, ownership.plugin);
@@ -475,7 +488,8 @@ export function topicsPlugin(home: Home): Plugin {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
         const file = join(root, entry.name, 'topic.json');
         if (entry.isDirectory() && existsSync(file)) {
-          const { trashChangeId, summaryAuthor, plugin, system, autoTitle, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & { trashChangeId?: string; summaryAuthor?: unknown };
+          const { trashChangeId, summaryAuthor, plugin, system, autoTitle, options, optionVersions, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & Partial<StoredOptions> & { trashChangeId?: string; summaryAuthor?: unknown };
+          if (options || optionVersions) settings.stored.set(entry.name, { options: options ?? {}, optionVersions: optionVersions ?? {} });
           if (trashChangeId) trashChanges.set(entry.name, trashChangeId);
           const parsedAuthor = parseSummaryAuthor(summaryAuthor);
           if (parsedAuthor) summaryAuthors.set(entry.name, parsedAuthor);
@@ -517,10 +531,20 @@ export function topicsPlugin(home: Home): Plugin {
         }
         return out;
       };
-      const save = (topic: Topic, trashChangeId = trashChanges.get(topic.id)) => {
+      const save = (topic: Topic, trashChangeId = trashChanges.get(topic.id), snapshot = settings.stored.get(topic.id)) => {
         const { dir: _dir, ...stored } = topic;
         const summaryAuthor = summaryAuthors.get(topic.id);
-        writeFileSync(join(topic.dir, 'topic.json'), `${JSON.stringify({ ...stored, trashChangeId, summaryAuthor }, null, 2)}\n`);
+        // Topics may be on another volume than the data root. Stage beside the file being replaced.
+        const file = join(topic.dir, 'topic.json');
+        const staged = file + '.' + newId('tmp');
+        try {
+          writeFileSync(staged, JSON.stringify({ ...stored, trashChangeId, summaryAuthor, ...snapshot }, null, 2) + '\n', { flag: 'wx' });
+          renamePathSync(staged, file);
+        } catch (error) {
+          removePathSync(staged, { force: true });
+          throw error;
+        }
+        if (snapshot) settings.stored.set(topic.id, snapshot);
         index.write(topic);
       };
       const live = (topic: Topic | undefined): topic is Topic => !!topic && topic.deletedAt === null;
@@ -530,6 +554,15 @@ export function topicsPlugin(home: Home): Plugin {
         return out;
       };
       const topicPlugins = () => ctx.runtime.list().filter(({ topicSwitch }) => topicSwitch);
+      // A form may be previewing a new parent. Resolve local overrides against that same path on save.
+      const pluginEnabled = (topic: Topic | undefined, plugin: string | undefined) => {
+        if (!topic || !plugin) return true;
+        const registered = topicPlugins().find(({ name }) => name === plugin);
+        if (!registered) return true;
+        const key = 'plugin:' + plugin;
+        const fallback = registered.topicCap?.default ?? true;
+        return topic.caps[key] ?? (topic.parentId ? topics.uses(topic.parentId, key, fallback) : fallback);
+      };
       const status = makeTopicStatus(ctx, pathOf);
       const under = (parent: string, includeDeleted = false): Topic[] => index.descendants(parent, includeDeleted).map((id) => all.get(id)!);
       const pathText = (id: string) => pathOf(id).map((t) => t.title).join(' › ');
@@ -580,7 +613,7 @@ export function topicsPlugin(home: Home): Plugin {
         if (parent.archivedAt !== null) throw new HttpError(409, `父主题「${parent.title}」已归档`);
       };
       /** Apply a change to one topic and return the resulting log entry. */
-      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string, opts?: { keepAutoTitle?: boolean }) => {
+      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string, opts?: { keepAutoTitle?: boolean; settings?: OptionEdit; member?: boolean }) => {
         const patch: Partial<Editable> = rawPatch.view !== undefined ? { ...rawPatch, view: normalizeView(rawPatch.view) } : rawPatch;
         if (patch.parentId !== undefined && patch.parentId !== null) {
           checkParent(patch.parentId);
@@ -595,17 +628,28 @@ export function topicsPlugin(home: Home): Plugin {
           (after as Record<string, unknown>)[key] = patch[key];
         }
         const clearAutoTitle = !opts?.keepAutoTitle && patch.title !== undefined && topic.autoTitle === true;
-        if (!Object.keys(after).length && !clearAutoTitle) return;
+        const snapshot = opts?.settings && settings.prepare({ ...topic, ...after }, opts.settings, opts.member ? 'member' : 'owner');
+        if (!Object.keys(after).length && !clearAutoTitle && !snapshot) return;
         const orderChanged = ['title', 'tags', 'parentId', 'pinned'].some((key) => key in after);
         const prior = orderChanged ? ownedTopic({ ...topic }) : undefined;
         const commit = () => {
           const next = clearAutoTitle
             ? (() => { const { autoTitle: _drop, ...rest } = topic; return ownedTopic({ ...rest, ...after }); })()
             : ownedTopic({ ...topic, ...after });
-          save(next);
+          const previous = settings.stored.get(topic.id);
+          save(next, undefined, snapshot);
+          let entry: TreeChange | undefined;
+          try {
+            if (Object.keys(after).length) entry = record(topic.id, before, after, by);
+          } catch (error) {
+            // A tree-log failure must not leave a rejected form on disk or publish its versions.
+            if (previous) settings.stored.set(topic.id, previous);
+            else settings.stored.delete(topic.id);
+            save(topic);
+            throw error;
+          }
           Object.assign(topic, after);
           if (clearAutoTitle) delete topic.autoTitle;
-          const entry = Object.keys(after).length ? record(topic.id, before, after, by) : undefined;
           announce(topic, { before, prior });
           if ('title' in after) ctx.runtime.emit('address.changed', { addresses: [address.topic(topic.id)] });
           return entry;
@@ -796,6 +840,7 @@ export function topicsPlugin(home: Home): Plugin {
           for (const { item } of ordered) {
             removePathSync(item.dir, { recursive: true, force: true });
             all.delete(item.id);
+            settings.stored.delete(item.id);
             owners.delete(item.id);
             systems.delete(item.id);
             index.erase(item.id);
@@ -891,6 +936,23 @@ export function topicsPlugin(home: Home): Plugin {
         all.set(id, topic);
         return announce(topic, { prior: null, ...(refs.some(isDirRef) ? { before: { refs: [] } } : {}) });
       };
+      const edit: TopicOwnership['edit'] = (id, input, by, settings) => {
+        const topic = needActive(id);
+        const source = input as Record<string, unknown>;
+        const picked: Record<string, unknown> = {};
+        for (const key of TOPIC_PATCH_KEYS) if (Object.hasOwn(source, key)) picked[key] = source[key];
+        const { refs, title: rawTitle, ...patch } = picked as TopicPatch;
+        const title = rawTitle?.trim();
+        const who = patch.members !== undefined ? { members: normalizeMembers(patch.members) } : {};
+        // Absent, null (an undone change) and `recent` are one routing; absent, null and `all` are one visibility.
+        if (patch.routing !== undefined && JSON.stringify(patch.routing ?? RECENT) === JSON.stringify(topic.routing ?? RECENT)) delete patch.routing;
+        if (patch.visibility !== undefined && (patch.visibility ?? 'all') === (topic.visibility ?? 'all')) delete patch.visibility;
+        const edited = change(topic, {
+          ...patch, ...who, ...(title ? { title } : {}),
+          ...(refs ? { refs: normalizeRefs(id, refs, topic.refs) } : {}),
+        }, by ?? 'owner', { settings, member: by !== undefined });
+        return { topic, change: edited };
+      };
       const topics: Topics = {
         list: () => [...all.values()].filter(live).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActiveAt - a.lastActiveAt),
         all: () => [...all.values()],
@@ -924,10 +986,7 @@ export function topicsPlugin(home: Home): Plugin {
           const said = pathOf(id).reverse().find((t) => capId in t.caps);
           return said ? said.caps[capId]! : fallback;
         },
-        pluginEnabled(topicId, plugin) {
-          const registered = topicPlugins().find(({ name }) => name === plugin);
-          return !topicId || !plugin || topics.uses(topicId, `plugin:${plugin}`, registered?.topicCap?.default ?? true) || !registered;
-        },
+        pluginEnabled: (topicId, plugin) => pluginEnabled(topicId ? all.get(topicId) : undefined, plugin),
         pluginCaps() {
           return topicPlugins().map(({ name, title, about, topicCap }) => ({
             id: `plugin:${name}`, title: title ?? name, about, group: '插件', default: topicCap?.default ?? true,
@@ -955,23 +1014,7 @@ export function topicsPlugin(home: Home): Plugin {
         update(id, patch, by) {
           return topics.updateWithChange(id, patch, by).topic;
         },
-        updateWithChange(id, input, by = 'owner') {
-          const topic = needActive(id);
-          const source = input as Record<string, unknown>;
-          const picked: Record<string, unknown> = {};
-          for (const key of TOPIC_PATCH_KEYS) if (Object.hasOwn(source, key)) picked[key] = source[key];
-          const { refs, title: rawTitle, ...patch } = picked as TopicPatch;
-          const title = rawTitle?.trim();
-          const who = patch.members !== undefined ? { members: normalizeMembers(patch.members) } : {};
-          // Absent, null (an undone change) and `recent` are one routing; absent, null and `all` are one visibility.
-          if (patch.routing !== undefined && JSON.stringify(patch.routing ?? RECENT) === JSON.stringify(topic.routing ?? RECENT)) delete patch.routing;
-          if (patch.visibility !== undefined && (patch.visibility ?? 'all') === (topic.visibility ?? 'all')) delete patch.visibility;
-          const edited = change(topic, {
-            ...patch, ...who, ...(title ? { title } : {}),
-            ...(refs ? { refs: normalizeRefs(id, refs, topic.refs) } : {}),
-          }, by);
-          return { topic, change: edited };
-        },
+        updateWithChange: (id, input, by) => edit(id, input, by),
         isArchived(id) {
           const topic = all.get(id);
           return live(topic) && topic.archivedAt !== null;
@@ -1165,6 +1208,7 @@ export function topicsPlugin(home: Home): Plugin {
       ctx.phase(Phase.TOPIC_CONTEXT, { title: '主题说明的补充上下文', group: '主题页', about: '供成员查看主题说明和进入主题首轮时附加的结构化上下文（如产物、规划）。', order: 90, mode: 'pipeline' });
       ctx.phase(Phase.TOPIC_CAPS, { title: '主题可用的能力', group: '主题页', about: '一个主题可以启用或停用的东西：skill、MCP 服务、工具组和主题能力。', order: 91, mode: 'pipeline' });
       ownerships.set(topics, {
+        declareOptions: settings.declare, optionForm: settings.form, edit,
         create: (input, plugin) => createTopic(input, `plugin:${plugin}`, { plugin }),
         ensureSystem() {
           const existing = [...all.values()].find((topic) => topic.system === true && live(topic));

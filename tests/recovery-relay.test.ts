@@ -65,6 +65,7 @@ async function boot(probeOptions?: NonNullable<Parameters<typeof recoveryPlugin>
         applyOperation: async () => ({ saved: true as const, scope: 'plugin:recovery' }),
       },
       secrets: { get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery', includeSecret: true }) },
+      topicOptions: () => { throw new Error('unused'); },
       topic: () => { throw new Error('unused'); },
       reload: () => {},
     }, probeOptions));
@@ -1662,6 +1663,7 @@ test('host restart while an offline passive policy awaits quota preserves the ca
         applyOperation: async () => ({ saved: true as const, scope: 'plugin:recovery' }),
       },
       secrets: { get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery', includeSecret: true }) },
+      topicOptions: () => { throw new Error('unused'); },
       topic: () => { throw new Error('unused'); },
       reload: () => {},
     }, { probe: probeFn, backoffMs: [60_000] }));

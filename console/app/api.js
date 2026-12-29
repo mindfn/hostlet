@@ -208,6 +208,7 @@ function hlSubscriptionWanted() {
   const topics = new Set(), events = new Set(HL_EVENTS.names());
   if (HL.topic?.id) topics.add(HL.topic.id);
   if (hlSubOpening) topics.add(hlSubOpening);
+  if (S.dialog?.kind === 'hlTopicSet' && HU.topicSet?.id) topics.add(HU.topicSet.id);
   HL_RESOURCES.forEach(function (resource) { if (resource.watching(topics)) events.add(resource.name); });
   if (typeof plugWatchedTopics === 'function') plugWatchedTopics(topics);
   return { topics: [...topics].sort(), events: [...events].sort() };
@@ -1889,6 +1890,7 @@ function hlPushHandlers(es) {
     const views = (here || upstream) && S.route === 'chat' ? hlTopicViewAvailability(id) : null;
     if (previous || here || upstream || HL_TOPIC_CATALOG || hlNavAcceptTopic(topic)) hlRememberTopic(topic);
     hlNavTopicPatched(topic);
+    if (S.dialog?.kind === 'hlTopicSet' && HU.topicSet?.id === topic.id) hlTsOptionsRead(HU.topicSet);
     if (here) {
       hlStreamMarkDirty();
       if (previous?.archivedAt !== topic.archivedAt) {

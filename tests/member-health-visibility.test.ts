@@ -77,6 +77,7 @@ async function fixture(options: NonNullable<Parameters<typeof recoveryPlugin>[2]
       applyOperation: async () => ({ saved: true as const, scope: 'plugin:recovery' }),
     },
     secrets: { get: (key) => t.config.get(`plugin:recovery`, key, { owner: 'recovery', includeSecret: true }) },
+    topicOptions: () => { throw new Error('unused'); },
     topic: () => { throw new Error('unused'); },
     reload: () => {},
   }, options));

@@ -6511,6 +6511,7 @@ test('a plugin member registered for some topics is offered in those alone and i
     await fixtureAbout('here', undefined, []);
     HL_TOPIC_CATALOG = new Set(['here', 'other']);
     hlTopicSetCapsRead = () => {};
+    hlTsOptionsRead = () => {};
   })()`);
   const offered = (id?: string) => nav.run(`hlRecipients(${JSON.stringify(id)}).map(m => m.id).join(',')`);
   assert.equal(offered('here'), 'ann,guest', 'whatever the topic\'s own list says');
@@ -17734,6 +17735,7 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
       { id: 'plugin:signals', title: '信号', about: '信号', group: '插件', on: false, own: false },
     ];
     globalThis.hlFetch = (method, path, body) => {
+      if (path === '/api/topics/top_other/options') return Promise.resolve([]);
       __capCalls.push([method, path, body ?? null]);
       if (method === 'GET' && path === '/api/topics/top_other/caps') return Promise.resolve(otherCaps.slice());
       if (method === 'PUT' && path === '/api/topics/top_other/caps') {
@@ -26890,6 +26892,7 @@ test('topic settings exposes topicId, oneOf routing (recent / fix member / fix t
     await fixtureAbout('top_cur', undefined, []);
     HL_TOPIC_CATALOG = new Set(['top_cur', 'top_ext', 'top_share']);
     hlTopicSetCapsRead = () => {};
+    hlTsOptionsRead = () => {};
     globalThis.__patches = [];
     hlPatch = (id, body) => { __patches.push([id, body]); return Promise.resolve(); };
   })()`);
@@ -27440,4 +27443,66 @@ test('forward messages modal prefills recipients from destination topic routing 
   vm = JSON.parse(nav.run('JSON.stringify(VM.hlForward())') as string);
   assert.deepEqual(vm.targets, ['ben']);
   assert.match(vm.routingHint, /Ben/);
+});
+
+test('topic options use the sidebar target, keep pending choices and block a stale group until reloaded', async () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js');
+  await nav.run(`(async () => {
+    fixtureTopics([{id:'top_a',title:'A',tags:[]}, {id:'top_b',title:'B',tags:[]}]);
+    HL.topic = {id:'top_a', messages:[],live:{}};
+    await fixtureAbout('top_a', undefined, []);
+    HL_TOPIC_CATALOG = new Set(['top_a','top_b']);
+    hlTopicSetCapsRead = () => {};
+    globalThis.calls = [];
+    globalThis.rev = 3;
+    hlFetch = async (method, path, body) => {
+      calls.push([method,path,body]);
+      return [{plugin:'sample',title:'Options',version:rev,fields:[{key:'limit',kind:'number',value:2}]}];
+    };
+    hlPatch = async (id, body) => { calls.push(['PATCH',id,body]); };
+    A.hlTopicSet({id:'top_b'});
+    await hlTsOptionsRead(HU.topicSet);
+    globalThis.editLimit = (value) => {
+      VM.hlTopicSet();
+      pcfSet(CF_STATES.get(HU.topicSet.groups[0].stateKey),'limit',String(value));
+    };
+    editLimit(4);
+    await hlTsOptionsRead(HU.topicSet);
+    await S.dialog.on();
+  })()`);
+  const result = JSON.parse(nav.run('JSON.stringify(calls)') as string);
+  assert.equal(result[0][1], '/api/topics/top_b/options');
+  assert.deepEqual(result.at(-1), ['PATCH','top_b',{
+    title:'B', parentId:'root', tags:[], members:[], options:{ sample:{ limit:4 } }, optionVersions:{ sample:3 },
+  }]);
+  // A push can repaint the dialog while a text field still has focus, before change fires.
+  const beforeTyping = nav.run('calls.length');
+  await nav.run(`(async () => {
+    editLimit(5);
+    const inputs = pdl.views['dlg.hlTopicSet'].blocks[1].blocks.flatMap(b => b.items || []);
+    const fields = { 'hl-ts-title': { value:'B' }, 'hl-ts-tags': { value:'' } };
+    document.getElementById = id => fields[id] || null;
+    for (const [id, value] of [['hl-ts-title', 'Draft title '], ['hl-ts-tags', 'red blue ']]) {
+      fields[id].value = value;
+      INPUTS[inputs.find(item => item.id === id).input]?.({target:fields[id]});
+      const model = VM.hlTopicSet();
+      fields['hl-ts-title'].value = model.title;
+      fields['hl-ts-tags'].value = model.tags;
+    }
+  })()`);
+  assert.equal(nav.run('calls.length'), beforeTyping, 'typing only updates the local draft');
+  assert.equal(nav.run('VM.hlTopicSet().title'), 'Draft title ');
+  assert.equal(nav.run('VM.hlTopicSet().tags'), 'red blue ');
+  await nav.run('rev++; hlTsOptionsRead(HU.topicSet)');
+  assert.equal(nav.run('calls.at(-1)[2].title'), 'Draft title');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls.at(-1)[2].tags)') as string), ['red','blue']);
+  assert.equal(nav.run('VM.hlTopicSet().optionsChanged'), true);
+  assert.throws(() => nav.run('S.dialog.on()'));
+  await nav.run('A.hlTsReload()');
+  assert.equal(nav.run('VM.hlTopicSet().optionsChanged'), false);
+  assert.equal(nav.run('VM.hlTopicSet().title'), 'Draft title ');
+  assert.equal(nav.run('VM.hlTopicSet().tags'), 'red blue ');
+  assert.equal(nav.run('VM.hlTopicSet().optionGroups[0].form.rows[0].value'), '2');
+  assert.equal(nav.run("calls.filter(([method])=>method==='PATCH').length"), 1);
 });

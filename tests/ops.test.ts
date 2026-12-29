@@ -2983,7 +2983,7 @@ test('the tree of topics is the same operations for the console and for members;
   const listed = (await topicTool('tools/list')) as { name: string; inputSchema: { properties: object; required: string[] } }[];
   const topicTools = listed.filter((one) => one.name.startsWith('topic_') && one.name !== 'topic_read');
   assert.deepEqual(topicTools.map((one) => [one.name, Object.keys(one.inputSchema.properties).join(' '), one.inputSchema.required.join(' ')]), [
-    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'id title parentId refs topicRefs tags summary members routing', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members routing visibility view', ''],
+    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'id title parentId refs topicRefs tags summary members routing', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members options optionVersions routing visibility view', ''],
     ['topic_about', 'id', ''], ['topic_summary', 'text expectedVersion', 'text'],
   ]);
   assert.equal(await topicTool('topic_tree'), `${initialTree}\n- 新主题（${top.id}）\n- a（${a.id}）\n  - b（${b.id}） #t`);

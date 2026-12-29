@@ -75,7 +75,7 @@ function pcfCtl(r, p) {
     return sel(r.id, options, selected, { change: 'cfSel', data: d, invalid: !!r.err, label: label, disabled: disabled });
   }
   if (r.kind === 'select') {
-    const options = r.options.map(function (x) { return { v: x.value, label: pv(x.label, x, x) }; });
+    const options = r.options.map(function (x) { return { v: x.value, label: pv(x.label, x, x), why: x.why }; });
     const needChoose = r.value === '' && !options.some(function (x) { return x.v === ''; });
     return sel(r.id, needChoose ? [{ v: '', label: tc('pcf.choose') }].concat(options) : options, r.value, { change: r.record ? 'cfRecSel' : 'cfSel', data: d, invalid: !!r.err, label: label, disabled: disabled });
   }
@@ -155,7 +155,7 @@ function configForm(p) {
     return '';
   }
   if (p.external) {
-    return PV.inGroup ? rows.join('') : '<div class="group pcf" data-config-scope="' + h(p.scope || p.p) + '">' + rows.join('') + '</div>';
+    return PV.inGroup || p.inline ? rows.join('') : '<div class="group pcf" data-config-scope="' + h(p.scope || p.p) + '">' + rows.join('') + '</div>';
   }
   const body = '<div class="group pcf">' + rows.join('') + '</div>';
   const bar = p.dirty || p.saving ? '<div class="pcf-savebar">' + btn(tc('common.cancel'), { act: 'cfOp', data: argAttrs({ op: 'discard', p: p.p }), disabled: !!p.saving }) + btn(p.saving ? tc('common.saving') : tc('common.save'), { submit: true, primary: true, busy: !!p.saving, disabled: !!p.saving }) + '</div>' : '';

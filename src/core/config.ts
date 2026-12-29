@@ -9,7 +9,7 @@ import type { Schema } from './ops.ts';
 import { errorText, log, readJson } from './util.ts';
 import { writeDocuments } from './documents.ts';
 import {
-  decodeConfigValue, effectiveVisibility, localizeText, required, validateBatchEffective, validateConfigValue,
+  decodeConfigValue, effectiveVisibility, localizedField, localizeText, required, validateBatchEffective, validateConfigValue,
 } from './config-schema.ts';
 import type {
   ConfigDeclaration, ConfigField, ConfigSaveResult, ConfigurationStep, LocalizedText,
@@ -350,26 +350,8 @@ export function configPlugin(home: Home): Plugin {
           const language = lang();
           const entryService = ctx.runtime.has('entry') ? ctx.get('entry') : undefined;
           const ops = entryService ? entryService.ops().ops : [];
-          const localizedField = (field: ConfigField): ConfigField => {
-            const option = <T extends { label: LocalizedText; hint?: LocalizedText; value: string }>(one: T): T => ({
-              ...one,
-              label: localizeText(one.label, language, one.value),
-              ...(one.hint !== undefined ? { hint: localizeText(one.hint, language) } : {}),
-            });
-            return {
-              ...field,
-              label: localizeText(field.label, language, field.key),
-              ...(field.description !== undefined ? { description: localizeText(field.description, language) } : {}),
-              ...(field.error !== undefined ? { error: localizeText(field.error, language) } : {}),
-              ...(field.approvalRisk !== undefined ? { approvalRisk: localizeText(field.approvalRisk, language) } : {}),
-              options: field.options?.map(option),
-              suggestions: field.suggestions?.map(option),
-              recordFields: field.recordFields?.map(localizedField),
-              recordPresets: field.recordPresets?.map((preset) => ({ ...preset, label: localizeText(preset.label, language, preset.id) })),
-            };
-          };
           const projectField = (group: ConfigDeclaration, sourceField: RegisteredField): ProjectedConfigField => {
-            const field = localizedField(sourceField);
+            const field = localizedField(sourceField, language);
             const base: ProjectedConfigField = {
               ...field,
               registration: sourceField.registration,

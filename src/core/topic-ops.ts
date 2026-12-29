@@ -7,7 +7,8 @@ import { stripMentionMarks } from './mentions.ts';
 import { array, check, object, type Schema } from './ops.ts';
 import { blockText, topicText } from '../sdk/topic-text.ts';
 import { Phase } from '../sdk/hooks.ts';
-import { createTopicCapsContext, createTopicContext, draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, topicCreateIdSchema, type TopicAbout, type TreeChange } from './topics.ts';
+import type { OptionEdit } from './topic-options.ts';
+import { topicOwnership, createTopicCapsContext, createTopicContext, draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, topicCreateIdSchema, type TopicAbout, type TreeChange } from './topics.ts';
 import { dirRefSchema as dirRef, isDirRef, isTopicRef, TOPIC_TARGET, topicRefSchema as topicRef, topicSchema } from './types.ts';
 import type { Topic, TopicRef, TopicRefInput, TopicRouting, TopicView } from './types.ts';
 
@@ -416,6 +417,25 @@ export function topicOps(ctx: Ctx): void {
       return { ...topic, summaryVersion: topics.summaryVersion(topic.id) };
     },
   });
+  // The console resolves draft choices without exposing private values through topics.get.
+  op({
+    name: 'topics.options', about: '按目标主题和编辑草稿解析适用的设置分组与选项。',
+    input: object({
+      id, title: stringValue, tags: strings(), members: membersInput, parentId: { type: ['string', 'null'] },
+      routing: routingInput, visibility: fields.visibility,
+    }, ['id']),
+    http: ['POST', '/api/topics/:id/options'],
+    run({ id, members, parentId, title, routing, ...draft }, caller) {
+      if (caller.member) throw new HttpError(403, '仅供本机设置使用');
+      const topic = need(id);
+      const parent = parentOf(parentId);
+      return topicOwnership(topics).optionForm({
+        ...topic, ...draft, ...(title?.trim() ? { title: title.trim() } : {}),
+        ...(members !== undefined ? { members: [...new Set(members)] } : {}),
+        ...(parent !== undefined ? { parentId: parent } : {}), ...(routing ? { routing: resolveRouting(routing) } : {}),
+      }, ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh');
+    },
+  });
   op({
     name: 'topics.update', about: '增量修改主题的标题、父主题、标签、引用的目录、成员、投递策略（routing）、默认可见性和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行。',
     input: object({
@@ -423,6 +443,8 @@ export function topicOps(ctx: Ctx): void {
       refs: strings('整份替换这个主题自己引用的目录'), topicRefs: strings('整份替换这个主题自己引用的主题编号'),
       pinned: { type: 'boolean', description: '人在侧栏里把它置顶' },
       members: { ...membersInput, type: ['array', 'null'], description: '在这个主题里干活的成员。null 或空数组表示所有成员' },
+      options: { type: 'object', additionalProperties: { type: 'object', additionalProperties: true }, description: '按插件编号分组的主题选项改动，省略保留，单键 null 清除。' },
+      optionVersions: { type: 'object', additionalProperties: { type: 'integer' }, description: '各改动组编辑时的版本。' },
       routing: routingInput,
       visibility: { type: 'string', enum: ['all', 'local'], description: '主题里有外部成员时，只发给本机成员的消息默认谁看得到：all 公开，local 仅本机' },
       view: {
@@ -446,18 +468,18 @@ export function topicOps(ctx: Ctx): void {
         ...(parent !== undefined ? { impact: `将主题放到${parent ? topicLabel(parent) + '下' : '顶层'}。移动时子主题随行，继承的引用和能力可能改变` } : {}),
       };
     },
-    async run({ id: which, title, parentId, refs, topicRefs, members, routing, ...rest }: { id: string; title?: string; parentId?: string | null; tags?: string[]; pinned?: boolean; members?: string[] | null; routing?: TopicRouting; visibility?: 'all' | 'local'; view?: TopicView | null } & RefLists, caller) {
+    async run({ id: which, title, parentId, refs, topicRefs, members, routing, options, optionVersions, ...rest }: { id: string; title?: string; parentId?: string | null; tags?: string[]; pinned?: boolean; members?: string[] | null; routing?: TopicRouting; visibility?: 'all' | 'local'; view?: TopicView | null } & RefLists & OptionEdit, caller) {
       const found = need(which);
       const parent = parentOf(parentId);
       const by = caller.member?.id;
       const had = by && parent !== undefined && parent !== found.parentId ? await given(found.id) : undefined;
-      const { topic, change } = topics.updateWithChange(found.id, {
+      const { topic, change } = topicOwnership(topics).edit(found.id, {
         ...rest,
         ...(members !== undefined ? { members: members ?? [] } : {}),
         routing: resolveRouting(routing ?? undefined),
         ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),
         ...(refs || topicRefs ? { refs: refsFrom({ refs, topicRefs }, found.refs) } : {}),
-      }, by);
+      }, by, { options, optionVersions });
       if (had && change?.after.parentId !== undefined) await tidied(topic, change, had);
       return topic;
     },
