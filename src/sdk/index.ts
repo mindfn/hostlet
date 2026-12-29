@@ -60,7 +60,7 @@ export type { ApprovalResult, Caller, Entry, Op, PolicyEntry, PolicySource, Prep
 export type { Home } from '../core/home.ts';
 export type { Lang, LText } from '../core/i18n.ts';
 export type { AdapterDetection, AdapterImplementation, ApplyDimension, Instances, KeyProvider, MemberJob, MemberJobs, MemberOptionsProvider, SessionEndInfo, SessionEndReason, StartFingerprints } from '../core/instances.ts';
-export type { Members, PluginDelivery, PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberSend, PluginMemberReply } from '../core/members.ts';
+export type { ExternalChannel, ExternalChannelHandler, ExternalDeliveryOutcome, ExternalParticipant, Participant, Members, PluginDelivery, PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberSend, PluginMemberReply } from '../core/members.ts';
 export type { Messages, SavedAttachment } from '../core/messages.ts';
 export { mentions } from '../../console/sdk-browser/mentions.mjs';
 export type { MentionCandidate, MentionParse } from '../../console/sdk-browser/mentions.mjs';

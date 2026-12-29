@@ -10,16 +10,23 @@ export function mentionLineStart(line) {
 function scanLeadingMentions(line, handles) {
   const start = mentionLineStart(line);
   const folded = line.toLowerCase();
-  const matches = [];
+  const matches = [], unknown = [];
   let end = start;
   let cursor = start;
   while (folded.charAt(cursor) === '@') {
     const at = cursor + 1;
     const hit = handles.find((entry) => folded.startsWith(entry.handle, at)
-      && !/[a-z0-9_-]/.test(folded.charAt(at + entry.handle.length)));
-    if (!hit) break;
-    matches.push(hit);
-    end = at + hit.handle.length;
+      && !/[a-z0-9_(-]/.test(folded.charAt(at + entry.handle.length)));
+    if (hit) {
+      matches.push(hit);
+      end = at + hit.handle.length;
+    } else {
+      // An obsolete qualified name is one token. Keep scanning the leading run after it.
+      const qualified = /^@[^\s@()]+\([^()\r\n]*\)/.exec(folded.slice(cursor));
+      if (!qualified) break;
+      unknown.push(qualified[0]);
+      end = cursor + qualified[0].length;
+    }
     cursor = end + SEPARATORS.exec(folded.slice(end))[0].length;
   }
   if (matches.length && folded.length !== line.length) {
@@ -33,7 +40,7 @@ function scanLeadingMentions(line, handles) {
     }
     end = original;
   }
-  return { start, end, matches };
+  return { start, end, matches, unknown };
 }
 
 function orderedHandles(candidates, all) {
@@ -50,7 +57,7 @@ export function leadingMentionEnd(text, candidates) {
   return matches.length ? end : 0;
 }
 
-export function parseLeadingMentions(text, candidates, expandAll = false) {
+export function parseLeadingMentions(text, candidates, expandAll = false, onUnknown) {
   const all = expandAll && candidates.length ? { handle: 'all' } : undefined;
   const handles = orderedHandles(candidates, all);
 
@@ -59,20 +66,22 @@ export function parseLeadingMentions(text, candidates, expandAll = false) {
   let fence = 0;
   for (let i = 0; i < lines.length; i += 2) {
     const line = lines[i];
-    const { start, end, matches } = scanLeadingMentions(line, handles);
+    const { start, end, matches, unknown } = scanLeadingMentions(line, handles);
     const marker = /^(`{3,})([^`]*)$/.exec(line.slice(start));
     if (marker) {
       if (!fence) fence = marker[1].length;
       else if (marker[1].length >= fence && !marker[2].trim()) fence = 0;
       continue;
     }
-    if (fence || !matches.length) continue;
+    if (fence) continue;
+    if (onUnknown) unknown.forEach(onUnknown);
+    if (!matches.length) continue;
     for (const match of matches) {
       if (match === all) {
         for (const candidate of candidates) targets.add(candidate.memberId);
       } else targets.add(match.memberId);
     }
-    lines[i] = line.slice(0, start) + line.slice(end).trimStart();
+    if (!unknown.length) lines[i] = line.slice(0, start) + line.slice(end).trimStart();
   }
   return { targets: [...targets], rest: lines.join('') };
 }

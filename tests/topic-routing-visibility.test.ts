@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { PluginMember } from '../src/core/members.ts';
+import type { PluginMemberSend } from '../src/core/members.ts';
 import { FileChanges } from '../src/core/migrations.ts';
 import { steps as v3Steps } from '../src/core/migrations/v3.ts';
 import { visibleInTurn, visibleTo } from '../src/core/messages.ts';
@@ -19,9 +19,15 @@ const owner = { kind: 'member', id: 'owner' } as const;
 function outside() {
   let ctx!: Ctx;
   const got: Message[] = [];
-  const register = (topics: string[], extra: { external?: boolean; ownerAlias?: true } = { external: true }) => ctx.get('members').register(ctx, {
-    namespace: 'friend', name: 'Friend', handle: 'friend', topics, receive: ({ message }) => { got.push(message); }, ...extra,
-  });
+  const register = (topics: string[]) => {
+    const friend = { kind: 'external' as const, id: 'outside:friend', handle: 'friend', name: 'Friend', canReceive: true };
+    const channel = ctx.get('members').registerChannel(ctx, {
+      members: (id) => topics.includes(id) ? [friend] : [],
+      resolve: (id) => id === friend.id ? friend : undefined,
+      async invoke({ message }) { got.push(message); },
+    });
+    return { ...friend, send: (input: PluginMemberSend) => channel.send(friend.id, input) };
+  };
   return { got, register, plugin: { name: 'outside', start(started: Ctx) { ctx = started; } } };
 }
 
@@ -36,23 +42,26 @@ async function room() {
   return { t, ann, topic, friend, got, idle, register };
 }
 
-test('an external member is declared on registration, never together with ownerAlias, and kept while stopped', async (suite) => {
+test('the channel supplies participants only in its own topic, never in the global directory', async (suite) => {
   const { register, plugin } = outside();
   const t = await testHost(undefined, [plugin]);
   suite.after(() => t.close());
   const topic = t.topics.create({ title: 'Shared' });
-  assert.throws(() => register([topic.id], { external: true, ownerAlias: true }), /ownerAlias.*external/);
   const friend = register([topic.id]);
-  assert.equal(t.members.get(friend.id)?.external, true);
-  const listed = await (await fetch(`${t.host.url}/api/members`)).json() as (Member & { external?: true })[];
-  assert.equal(listed.find((one) => one.id === friend.id)?.external, true);
-  assert.equal(visibleTo('local', friend.id, t.members.isExternal), false);
-  assert.equal(visibleTo('local', 'owner', t.members.isExternal), true);
-  assert.equal(visibleTo('local', null, t.members.isExternal), false, 'local is not public');
-  assert.equal(visibleTo(undefined, friend.id, t.members.isExternal), true);
-  assert.equal(visibleInTurn('local', 'owner', 'local', t.members.isExternal), true);
-  assert.equal(visibleInTurn('local', 'owner', 'all', t.members.isExternal), false, 'a public turn does not see a local message');
-  assert.equal(visibleInTurn(['owner'], 'owner', 'local', t.members.isExternal), false, 'a local turn is read by every local member');
+  assert.throws(() => register([topic.id]), /已经登记/);
+  assert.equal(t.members.get(friend.id), undefined);
+  const listed = await (await fetch(`${t.host.url}/api/members`)).json() as Member[];
+  assert.equal(listed.some((one) => one.id === friend.id), false);
+  assert.equal(t.members.participants(topic.id).find((m) => m.id === friend.id)?.kind, 'external');
+  assert.equal(visibleTo('local', 'mem_unknown'), false);
+  assert.equal(visibleTo('local', 'unknown:stale', t.members.isLocal), false);
+  assert.equal(visibleTo('local', friend.id, t.members.isLocal), false);
+  assert.equal(visibleTo('local', 'owner', t.members.isLocal), true);
+  assert.equal(visibleTo('local', null, t.members.isLocal), false, 'local is not public');
+  assert.equal(visibleTo(undefined, friend.id, t.members.isLocal), true);
+  assert.equal(visibleInTurn('local', 'owner', 'local', t.members.isLocal), true);
+  assert.equal(visibleInTurn('local', 'owner', 'all', t.members.isLocal), false, 'a public turn does not see a local message');
+  assert.equal(visibleInTurn(['owner'], 'owner', 'local', t.members.isLocal), false, 'a local turn is read by every local member');
 });
 
 test('two hosts in the same process keep external visibility isolated after one closes', async (suite) => {
@@ -70,7 +79,7 @@ test('two hosts in the same process keep external visibility isolated after one 
 
   // Closing host B must not clear or disturb host A's external-member check.
   await hostB.close();
-  assert.equal(hostA.members.isExternal(friendA.id), true);
+  assert.equal(hostA.members.isLocal(friendA.id), false);
   assert.equal(hostA.messages.forMember(friendA.id).get(aside.message.id), undefined);
   assert.deepEqual(hostA.messages.forMember(friendA.id).page(topicA.id), []);
   assert.ok(hostA.messages.forMember(annA.id).get(aside.message.id));
@@ -105,7 +114,7 @@ test('what a message starts as follows who it is for, and the topic keeps local 
   await until(idle, 'ann to read the follow-up');
 
   // An unaddressed agent reply in a fix(friend) + local topic stays public for the friend.
-  const incoming = (friend as PluginMember).send({ topicId: topic.id, content: 'any news?', targets: [ann.id] });
+  const incoming = friend.send({ topicId: topic.id, content: 'any news?', targets: [ann.id] });
   assert.equal(incoming.message.visibility, undefined);
   await until(idle, 'ann to answer the friend');
   const openPost = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: ann.id }, replyTo: incoming.message.id, content: 'Wednesday works' });
@@ -153,7 +162,7 @@ test('completed default turn replies narrow to local only when explicitly addres
 
   // 1) Friend asks Ann; Ann ends her turn addressing @owner -> reply narrows to 'local', hidden from friend.
   nextReply = `${mention(t.members.owner().handle)} private check before answering`;
-  (friend as PluginMember).send({ topicId: topic.id, content: 'can you share the budget?', targets: [ann.id] });
+  friend.send({ topicId: topic.id, content: 'can you share the budget?', targets: [ann.id] });
   await until(idle, 'ann to ask owner privately');
   const privateCheck = t.messages.forMember('owner').page(topic.id).filter((m) => m.from.id === ann.id).at(-1)!;
   assert.equal(privateCheck.visibility, 'local');
@@ -321,11 +330,11 @@ test('plan_start by a member into a fix(external | topic) topic rejects before s
   releaseBob();
 });
 
-test('a topic without external members, or one that keeps talk public, starts messages public', async (suite) => {
+test('local defaults work offline, while the shared channel itself remains public', async (suite) => {
   const { t, ann, topic, friend } = await room();
   suite.after(() => t.close());
   const plain = t.topics.create({ title: 'Inside only', visibility: 'local' });
-  assert.equal(t.say(plain.id, `${mention('ann')} here`).message.visibility, undefined, 'nobody outside: public');
+  assert.equal(t.say(plain.id, `${mention('ann')} here`).message.visibility, 'local', 'local settings do not depend on external presence');
 
   t.topics.update(topic.id, { visibility: 'all', routing: { mode: 'fix', target: 'topic' } });
   const channel = t.say(topic.id, 'for the room');
@@ -355,7 +364,7 @@ test('only what the owner said moves the recent conversation, including external
   t.topics.update(topic.id, { routing: { mode: 'recent' } });
   t.say(topic.id, `${mention('ann')} first`);
   await until(idle, 'ann to answer');
-  (friend as PluginMember).send({ topicId: topic.id, content: 'hi bob', targets: [bob.id] });
+  friend.send({ topicId: topic.id, content: 'hi bob', targets: [bob.id] });
   t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content: 'reminder', targets: [bob.id] });
   await until(idle, 'bob to answer the friend and the reminder');
   assert.deepEqual(t.say(topic.id, 'and then?').targets, [ann.id]);

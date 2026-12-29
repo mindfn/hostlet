@@ -65,6 +65,8 @@
 .toolbar:has(> [data-act="hlRetryToggle"][aria-expanded="false"])::before { height: auto; }
 .meta-btn[data-act="hlRetryToggle"][aria-expanded="false"] { min-inline-size: 0; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
 /* The capsule of who a message was for follows the turn that read it: one that failed or was canceled is marked. */
+.msg-deliv:has(.msg-deliv-error) { flex-wrap: wrap; }
+.msg-deliv-error { color: var(--danger); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .msg-deliv .scap.failed .avatar { box-shadow: 0 0 0 1.5px var(--danger); }
 .msg-deliv .scap.canceled .avatar { opacity: .5; }
 .msg-deliv .cap[data-act] { cursor: pointer; }

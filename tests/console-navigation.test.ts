@@ -78,6 +78,8 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
     load('pdl/library/label-search.js');
   }
   run(`
+    // The default fixture has only local participants. Routing tests supply topic-specific external rows.
+    HL_RECIPIENTS.define({ scoped: true, read: id => ${withTopicViews} ? HL.members.filter(hlWorksHere(id)) : [] });
     function fixtureTopicAt(index) { return [...HL.topics.values()][index]; }
     function fixtureTopicPages() {
       const topics = [...HL.topics.values()];
@@ -1944,7 +1946,7 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
   `);
 
   const single = run("show({ quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } })") as string;
-  assert.match(single, /等待 <span class="who-line" data-tip="Vela @astra"><span class="avatar av-s"[^>]*data-live="mem_vela"[^>]*><\/span><span class="who-name"[^>]*>Vela<\/span><\/span> 审批/);
+  assert.match(single, /等待 <span class="who-line" data-tip="Vela @astra"><span class="avatar av-s"[^>]*data-live="mem_vela"[^>]*>V<\/span><span class="who-name"[^>]*>Vela<\/span><\/span> 审批/);
   assert.doesNotMatch(single, /@astra<\/span>/);
   assert.match(single, />直接拒绝<\/button>/);
   assert.match(single, />直接批准<\/button>/);
@@ -6550,7 +6552,6 @@ test('member page chat entry derives collision-free top_dm ids and lazily opens,
     HL.members = [
       { id: 'mem_alpha1', name: 'Alpha', handle: 'alpha', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
       { id: 'mem_beta2', name: 'Beta', handle: 'beta', kind: 'agent', adapter: 'echo', options: {}, enabled: false, canReceive: false },
-      { id: 'mem_ext3', name: 'External', handle: 'ext', kind: 'agent', adapter: 'echo', external: true, options: {}, enabled: true, canReceive: true },
       { id: 'plugin:bot', name: 'Bot', handle: 'bot', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true },
       { id: 'mem_gamma4', name: 'Gamma', handle: 'gamma', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
     ];
@@ -6558,7 +6559,7 @@ test('member page chat entry derives collision-free top_dm ids and lazily opens,
     openAddress('members');
   `);
   const vmFlags = JSON.parse(nav.run('JSON.stringify(VM.hlMembers().members.map(m => [m.id, m.canChat]))') as string);
-  assert.deepEqual(vmFlags, [['mem_alpha1', true], ['mem_beta2', false], ['mem_ext3', false], ['mem_gamma4', true]]);
+  assert.deepEqual(vmFlags, [['mem_alpha1', true], ['mem_beta2', false], ['mem_gamma4', true]]);
 
   // Full lazy-create / reuse / unarchive / restore / race / dedup / stale-nav verification.
   await nav.run(`(async () => {
@@ -6571,7 +6572,7 @@ test('member page chat entry derives collision-free top_dm ids and lazily opens,
 
     // Disabled, external, plugin, and unknown members make zero calls.
     await A.hlMemberChat({ id: 'mem_beta2' });
-    await A.hlMemberChat({ id: 'mem_ext3' });
+    await A.hlMemberChat({ id: 'desk:peer' });
     await A.hlMemberChat({ id: 'plugin:bot' });
     await A.hlMemberChat({ id: 'missing' });
     if (calls.length || opened.length) throw new Error('unexpected calls for non-chatable members');
@@ -27417,13 +27418,10 @@ test('topic settings exposes topicId, oneOf routing (recent / fix member / fix t
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
   await nav.run(`(async () => {
     const agent = (id, name) => ({ id, name, handle: id, kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true });
-    const ext = (id, name, extra) => ({ id, name, handle: id, kind: 'plugin', adapter: '', options: {}, enabled: true, external: true, ...extra });
-    HL.members = [
-      agent('ann', 'Ann'),
-      agent('ben', 'Ben'),
-      ext('friend', 'Friend', { topics: ['top_ext'], canReceive: true }),
-      ext('visitor', 'Visitor', { topics: ['top_share'], canReceive: false }),
-    ];
+    HL.members = [agent('ann', 'Ann'), agent('ben', 'Ben')];
+    HL_RECIPIENTS.define({ scoped: true, read: (id) => HL.members.concat(id === 'top_share'
+      ? [{ id: 'visitor', name: 'Visitor', kind: 'external', canReceive: false }] : []) });
+    await Promise.all(['top_cur', 'top_ext', 'top_share'].map(id => HL_RECIPIENTS.load(id)));
     fixtureTopics([
       { id: 'top_cur', title: 'Internal', tags: [], members: [], archivedAt: null },
       { id: 'top_ext', title: 'Friend Room', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, visibility: 'local', archivedAt: null },
@@ -27563,9 +27561,11 @@ test('composer live routing hint, bare-@ guard, one-click local toggle, and loca
     HL.members = [
       { id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
       { id: 'ben', name: 'Ben', handle: 'ben', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
-      { id: 'friend', name: 'Friend', handle: 'friend', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, external: true, topics: ['t_group', 't_recent'] },
-      { id: 'visitor', name: 'Visitor', handle: 'visitor', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: false, external: true, topics: ['t_share'] },
     ];
+    HL_RECIPIENTS.define({ scoped: true, read: (id) => HL.members.concat(
+      ['t_group', 't_recent'].includes(id) ? [{ id: 'friend', name: 'Friend', handle: 'friend', kind: 'external', canReceive: true }]
+        : id === 't_share' ? [{ id: 'visitor', name: 'Visitor', kind: 'external', canReceive: false }] : []) });
+    await Promise.all(['t_internal', 't_group', 't_share', 't_recent'].map(id => HL_RECIPIENTS.load(id)));
     fixtureTopics([
       { id: 't_internal', title: 'Internal', tags: [], members: [], archivedAt: null },
       { id: 't_group', title: 'Cat Group', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, visibility: 'local', archivedAt: null },
@@ -27934,8 +27934,11 @@ test('forward messages modal prefills recipients from destination topic routing 
     HL.members = [
       { id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
       { id: 'ben', name: 'Ben', handle: 'ben', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
-      { id: 'friend', name: 'Friend', handle: 'friend', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, external: true, topics: ['t_fix_friend'] },
     ];
+    HL_RECIPIENTS.define({ scoped: true, read: (id) => HL.members.concat(
+      ['t_fix_friend'].includes(id) ? [{ id: 'friend', name: 'Friend', handle: 'friend', kind: 'external', canReceive: true }]
+        : id === 't_share' ? [{ id: 'visitor', name: 'Visitor', kind: 'external', canReceive: false }] : []) });
+    await Promise.all(['t_fix_friend', 't_fix_topic', 't_recent'].map(id => HL_RECIPIENTS.load(id)));
     fixtureTopics([
       { id: 't_src', title: 'Source', tags: [], members: [], archivedAt: null },
       { id: 't_fix_friend', title: 'Friend Topic', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, archivedAt: null },
@@ -28505,4 +28508,58 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
   assert.match(webHtml, /<iframe[\s\S]*src="http:\/\/localhost:5173\/"/);
   assert.doesNotMatch(webHtml, /data-native-viewport/);
   assert.deepEqual(JSON.parse(webNav.run("JSON.stringify(VM['plugin:works/hlBrowserCapsule']())") as string), { items: [] });
+});
+
+test('a qualified mention never highlights the local prefix, and the next mention remains visible', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    HL.members = ['ann', 'bob'].map(id => ({ id, name: id, handle: id, kind: 'agent', enabled: true, canReceive: true }));
+    HL.topic = { id: 'room', messages: [], live: {} };
+    const friend = { id: 'desk:peer', kind: 'external', name: 'Kai', handle: 'kai', canReceive: false };
+    HL_RECIPIENTS.define({ scoped: true, read: () => HL.members.concat(friend, {
+      id: 'desk:child', kind: 'external', name: 'Ann', handle: 'ann(kai)', parentId: friend.id, canReceive: true
+    }) });
+    await HL_RECIPIENTS.load('room');
+  })()`);
+  assert.equal(nav.run("hlCanDirectChat(hlIdentity('desk:child'))"), false);
+  assert.equal(nav.run("hlRecipients('room').map(m => m.id).join(',')"), 'ann,bob,desk:child');
+  const text = String(nav.run("mdMentions('@ann(old) @bob @ann(kai)')"));
+  assert.match(text, /^@ann\(old\) <span [^>]*>@bob<\/span> <span [^>]*>@ann\(kai\)<\/span>$/);
+});
+
+test('external messages offer Reply, including a read-only visitor whose reply stays in the room', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', enabled: true, kind: 'agent', canReceive: true }];
+    const authors = [
+      { id: 'desk:friend', name: 'Kai', kind: 'external', handle: 'kai', canReceive: true },
+      { id: 'desk:visitor', name: 'Lin', kind: 'external', canReceive: false },
+    ];
+    fixtureTopics([{ id: 'room', title: 'Room', routing: { mode: 'fix', target: 'topic' }, archivedAt: null }]);
+    HL.topic = { id: 'room', text: '', live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set(),
+      messages: authors.map((m,i) => ({ id: 'm'+i, createdAt: i+1, from: { kind: 'member', id: m.id }, content: 'hi', parts: [] })) };
+    const historical = authors.slice();
+    HL_EXTERNAL.define({ readIds: ids => historical.filter(p => ids.includes(p.id)) });
+    await HL_EXTERNAL.ensure(authors.map(p => p.id));
+    HL_RECIPIENTS.define({ scoped: true, read: () => HL.members.concat(authors) });
+    await HL_RECIPIENTS.load('room');
+    globalThis.route = mid => hlComposerRoutingState(HL.topic, { thread: mid, mid }, '', '');
+    globalThis.leave = async () => {
+      hlTopic('room').routing.target = 'ann';
+      authors.length = 0;
+      await HL_RECIPIENTS.refresh('room');
+    };
+  })()`);
+  for (const idx of [0, 1]) {
+    assert.equal(nav.run(`hlItem({ m: HL.topic.messages[${idx}] }, new Map(), false).actx.canReply`), true);
+  }
+  assert.match(nav.run("hlReceived(HL.topic, { trace: { delivered: ['m0'] } }).sub"), /Kai/);
+  assert.equal(nav.run("route('m0').to.join()"), 'desk:friend');
+  assert.equal(nav.run("route('m1').channel"), true);
+  assert.equal(nav.run("route('m1').unavailable"), '');
+  await nav.run('leave()');
+  assert.equal(nav.run("route('m0').unavailable"), 'desk:friend');
+  assert.equal(nav.run("route('m1').unavailable"), 'desk:visitor');
+  assert.equal(nav.run("route('m1').to.length"), 0);
 });

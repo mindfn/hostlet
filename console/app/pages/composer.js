@@ -158,20 +158,23 @@ function hlComposerRoutingState(t, floor, quote, rawText) {
   if (!t || !topic || topic.archivedAt != null || hlTopicViewSpec(t.id)?.composer === false) return null;
   const hasExternal = hlTopicHasExternal(topic.id);
   const lockedVis = hlComposerLockedVisibility(t, floor, quote);
-  if (!hasExternal && !lockedVis) return null;
+  const { target, quoted } = hlComposerTargetMessages(t, floor, quote);
+  const author = target?.from?.kind === 'member' ? target.from.id : null;
+  const outside = author && author !== HL.owner.id && !hlMember(author);
+  if (!hasExternal && !outside && !lockedVis && topic.visibility !== 'local') return null;
   const text = rawText !== undefined ? rawText : (t.text || '');
   const availList = hlRecipients(topic.id);
   const availIds = new Set(availList.map(function (m) { return m.id; }));
   const available = function (id) { return availIds.has(id); };
-  const { target, quoted } = hlComposerTargetMessages(t, floor, quote);
-  const mentioned = hlFindMarkedMentions(text, HL.members);
+  const mentioned = hlFindMarkedMentions(text, hlIdentities(topic.id));
   let specified = mentioned;
   const answerTo = quoted ? undefined : target?.parts?.map(function (part) { return part.answerTo; }).find(function (id) { return typeof id === 'string'; });
   if (!specified.length && answerTo && answerTo !== HL.owner.id) specified = [answerTo];
-  if (!specified.length && target?.from?.kind === 'member') {
-    const sender = hlMember(target.from.id);
-    if (target.from.id === HL.owner.id) specified = (target.to || []).filter(function (id) { return id !== HL.owner.id; });
-    else if (!sender || sender.kind !== 'plugin' || sender.canReceive) specified = [target.from.id];
+  if (!specified.length && author) {
+    // A historical display profile cannot decide whether this topic routes replies for a read-only visitor.
+    const sender = hlMember(author) || (HL_RECIPIENTS.ready(topic.id) && HL_RECIPIENTS.get(author, topic.id));
+    if (author === HL.owner.id) specified = (target.to || []).filter(function (id) { return id !== HL.owner.id; });
+    else if (!sender || (sender.kind !== 'plugin' && sender.kind !== 'external') || sender.canReceive) specified = [author];
   }
   let to = [], channel = false, unavailable = '';
   if (specified.length) {
@@ -212,13 +215,13 @@ function hlComposerRoutingState(t, floor, quote, rawText) {
       }
     }
   }
-  const blockedIds = lockedVis ? to.filter(function (id) { return !hlVisibilityAllowsMember(lockedVis, hlMember(id)); }) : [];
-  const blockedExternal = blockedIds.map(function (id) { return hlIdentity(id)?.name || id; });
+  const blockedIds = lockedVis ? to.filter(function (id) { return !hlVisibilityAllowsMember(lockedVis, hlIdentity(id, topic.id)); }) : [];
+  const blockedExternal = blockedIds.map(function (id) { return hlIdentity(id, topic.id)?.name || id; });
   let visibility = 'all', locked = false, canToggle = false;
   if (lockedVis) {
     visibility = 'local';
     locked = true;
-  } else if (to.some(hlIsExternalMember) || (channel && !to.length)) {
+  } else if (to.some(function (id) { return !hlMember(id); }) || (channel && !to.length)) {
     visibility = 'all';
   } else if (to.length) {
     const defaultVis = topic.visibility === 'local' ? 'local' : 'all';
@@ -233,11 +236,11 @@ function hlComposerRoutingState(t, floor, quote, rawText) {
   const baseToLabel = blockedExternal.length
     ? tc('hl.composer.localNoExternal', blockedExternal.join(sep))
     : to.length
-      ? tc('hl.composer.routeTo', to.map(function (id) { return hlIdentity(id)?.name || id; }).join(sep))
+      ? tc('hl.composer.routeTo', to.map(function (id) { return hlIdentity(id, topic.id)?.name || id; }).join(sep))
       : channel
         ? tc('hl.composer.routeTopic')
         : unavailable
-          ? tc('hl.composer.routeUnavailable', hlIdentity(unavailable)?.name || unavailable)
+          ? tc('hl.composer.routeUnavailable', hlIdentity(unavailable, topic.id)?.name || unavailable)
           : tc('hl.composer.routeNone');
   const toLabel = canToggle && !local ? tc('hl.composer.routePublic', baseToLabel) : baseToLabel;
   const visTip = blockedExternal.length
@@ -512,11 +515,11 @@ function hlComposerSend(t, floor, quote, refs, source) {
             return;
           }
           if (requestedLocal) {
-            const external = (sendHint?.to || []).filter(hlIsExternalMember);
+            const external = (sendHint?.to || []).filter(function (id) { return !hlMember(id); });
             if (external.length) {
               if (scheduled && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
               if (HL.topic === t) shouldLoad = true;
-              toast(tc('hl.composer.localNoExternal', external.map(function (id) { return hlIdentity(id)?.name || id; }).join(tc('hl.common.sepList'))));
+              toast(tc('hl.composer.localNoExternal', external.map(function (id) { return hlIdentity(id, t.id)?.name || id; }).join(tc('hl.common.sepList'))));
               return;
             }
             body.visibility = 'local';
@@ -577,7 +580,7 @@ function hlSaveComposerText(input, text) {
   if (draft) {
     draft.text = text;
     hlDraftSchedule(draft, text);
-    if (HL.topic === draft && (hlTopicHasExternal(draft.id) || hlComposerLockedVisibility(draft, HU.floor, HU.quote))) {
+    if (HL.topic === draft) {
       let hint = hlComposerRoutingState(draft, HU.floor, HU.quote, text);
       if (HU.composeLocal && !hint?.canToggle) {
         HU.composeLocal = false;

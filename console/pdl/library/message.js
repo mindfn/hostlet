@@ -36,10 +36,14 @@ function msgDelivery(list, dir) {
   if (!people.length) return '';
   const names = people.map(function (d) { return who(d.who, 'text'); }).join(tc('hl.common.sepList'));
   const recipients = tc('delivery.toMembers', names);
+  const failures = people.filter(function (d) { return d.retry; });
+  const retry = failures[0]?.retry;
   return '<div class="msg-deliv' + (dir === 'left' ? ' end' : '') + '" aria-label="' + h(tc('delivery.label')) + '">' +
     /* 投递头像的执行状态由应用随投递数据给出（live）：组件只按它闪 / 停 */
     capStack(people.map(function (d) { const st = tcOr('delivery.' + d.state, 'delivery.delivered'), c = capWho(d, st, d.state); if (d.detail) c.tip += ' · ' + d.detail; if (d.open) { c.act = d.open.act; c.data = argAttrs(d.open.args); } return c; }), { dir: dir, label: tc('delivery.members') }) +
-    '<span class="msg-deliv-to">' + h(recipients) + '</span></div>';
+    '<span class="msg-deliv-to">' + h(recipients) + '</span>' +
+    (retry ? '<span class="msg-deliv-error">' + h(failures.map(function (d) { return who(d.who, 'text') + ' · ' + d.detail; }).join(tc('hl.common.sepList'))) + '</span>' +
+      btn(tc('common.retry'), { sm: true, act: retry.act, data: argAttrs(retry.args) }) : '') + '</div>';
 }
 /* 接收提示（B 的回复里，显示 A 的头像）：已收到 A · 时间 / 已读 A · 时间；悬停保留收到的正文，点一下跳到 A 的那条消息 */
 /* 接收状态的字在文案包 delivery 里（received / read） */

@@ -901,9 +901,10 @@ test('local-visibility cards preserve scoped notifications, live inbox, refreshe
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const topic = t.topics.create({ title: '猫猫群', visibility: 'local' });
-  const group = externalCtx.get('members').register(externalCtx, {
-    namespace: 'group', name: '猫猫群', handle: 'cat-group', external: true, topics: [topic.id],
-    receive: ({ message }) => { externalReceived.push(message); },
+  const group = { id: 'local-cards-fixture:group', kind: 'external' as const, name: '猫猫群', handle: 'cat-group', canReceive: true };
+  externalCtx.get('members').registerChannel(externalCtx, {
+    members: (id) => id === topic.id ? [group] : [],
+    async invoke({ message }) { externalReceived.push(message); },
   });
   t.topics.update(topic.id, { routing: { mode: 'fix', target: group.id } });
 
@@ -1027,11 +1028,11 @@ test('local-visibility cards preserve scoped notifications, live inbox, refreshe
   const ownerWords = ((await ownerWordsRes.json()) as { message: Message }).message;
   assert.equal(ownerWords.visibility, 'local');
   await assert.rejects(
-    () => entry.say('cards.answer', { id: consentCard.id, rev: 0, approved: false, on: ownerWords.id }, { member: t.members.get(group.id)!, topicId: topic.id }),
+    () => entry.say('cards.answer', { id: consentCard.id, rev: 0, approved: false, on: ownerWords.id }, { member: { ...ann, id: group.id }, topicId: topic.id }),
     /没有这条消息/,
   );
   await assert.rejects(
-    () => entry.say('cards.withdraw', { id: consentCard.id }, { member: t.members.get(group.id)!, topicId: topic.id }),
+    () => entry.say('cards.withdraw', { id: consentCard.id }, { member: { ...ann, id: group.id }, topicId: topic.id }),
     /没有这张卡/,
   );
   const relayed = await entry.say('cards.answer', { id: consentCard.id, rev: 0, approved: false, on: ownerWords.id }, { member: ann, topicId: topic.id });

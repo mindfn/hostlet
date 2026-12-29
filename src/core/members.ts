@@ -25,7 +25,6 @@ const memberOutput = object({
   icon: { type: 'string', description: '插件成员声明的头像图形，控制台图标库里的图形名；客户端成员则是所用客户端的图标地址，没有上传头像时 avatarPath 也是它' },
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
   needsHandling: { type: 'boolean', const: true, description: '插件成员发出待处理输入时为 true' },
-  external: { type: 'boolean', const: true, description: '插件成员代表本机以外的人（好友、群、访客）时为 true；仅本机可见（local）的消息不给它' },
   topics: { ...array({ type: 'string' }), description: '插件成员只在这些主题里收件，不含子主题；没有这一项就是所有主题' },
   canReceive: { type: 'boolean' },
 }, [...memberSchema.required, 'canReceive']);
@@ -47,25 +46,59 @@ type MemberFields = Omit<Partial<Member>, 'env' | 'options' | 'id' | 'name' | 'a
 type MemberEdit = MemberFields & ({ id: string; name?: string; adapter?: string } | { id?: string; name: string; adapter: string });
 type StoredMember = Member & { avatarPng?: string };
 type Profile = { member: MemberProfile; picture?: ReturnType<typeof profilePicture> };
-type Identity = Pick<MemberProfile, 'name' | 'handle' | 'color' | 'avatarPath' | 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'external' | 'topics'>;
-type IdentityOverride = Partial<Omit<Identity, 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'external' | 'topics'>> & PictureEdit;
+type Identity = Pick<MemberProfile, 'name' | 'handle' | 'color' | 'avatarPath' | 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'topics'>;
+type IdentityOverride = Partial<Omit<Identity, 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'topics'>> & PictureEdit;
 type StoredPluginMember = { id: string; identity: Identity; receives: boolean; override?: IdentityOverride };
 type PluginProfile = { stored: StoredPluginMember; profile: Profile };
+
+export interface ExternalParticipant {
+  id: string;
+  kind: 'external';
+  name: string;
+  handle?: string;
+  avatar?: string;
+  icon?: string;
+  color?: string;
+  parentId?: string;
+  canReceive: boolean;
+}
+export interface ExternalDeliveryOutcome {
+  delivered?: string[];
+  pending?: string[];
+  failed?: { id: string; error: string }[];
+}
+export interface ExternalChannelHandler {
+  members(topicId: string): ExternalParticipant[];
+  /** Display only. A historical identity never establishes eligibility. */
+  resolve?(id: string): ExternalParticipant | undefined;
+  invoke(input: { topicId: string; message: Message; targets: string[] }): Promise<ExternalDeliveryOutcome | void>;
+}
+export interface ExternalChannel {
+  send(id: string, input: PluginMemberSend): { message: Message; targets: string[] };
+  changed(topicId: string): void;
+}
+export type Participant = ExternalParticipant | (Pick<MemberProfile, 'id' | 'kind' | 'name' | 'handle'> & { canReceive: boolean });
+
+export function resolveParticipant(rows: Participant[], reference: string) {
+  const ref = reference.trim(), handle = ref.replace(/^@/, '').toLowerCase();
+  return rows.find((p) => p.id === ref) ?? (!memberIdSyntax.test(ref)
+    ? rows.find((p) => p.handle?.toLowerCase() === handle) : undefined);
+}
+
+export function admittedTo(topic: { id?: string; members?: readonly string[] } | undefined, member: MemberProfile): boolean {
+  if (member.topics) return !!topic?.id && member.topics.includes(topic.id);
+  return member.kind === 'person' || !topic?.members?.length || topic.members.includes(member.id);
+}
 
 export type PluginDelivery = { message: Message; credential: string };
 export type PluginMemberAttachment = {
   name: string;
   data: Uint8Array;
 };
-export type PluginMemberRegistration = Omit<Identity, 'needsHandling' | 'external'> & {
+export type PluginMemberRegistration = Omit<Identity, 'needsHandling'> & {
   namespace?: string;
   /** Route unaddressed messages from this identity as conversation input. */
   needsHandling?: boolean;
-  /**
-   * This identity speaks for somebody outside this host (a friend, a group, a visitor). It does not see `'local'`
-   * messages, and a message to it starts public. Absent: a member of this host, like an `ownerAlias`.
-   */
-  external?: boolean;
   /** Resolving acknowledges delivery. Keep the credential to reply after the receive call. */
   receive?: (delivery: PluginDelivery) => void | Promise<void>;
   /**
@@ -173,13 +206,16 @@ export interface Members {
    */
   clientEnv(id: string): { env: Record<string, string>; redactions: string[] };
   /** Resolve an input reference or explain why it could not be resolved. */
-  requireId(reference: string): string;
+  requireId(reference: string, candidates?: Participant[]): string;
   /** Whether this identity declares delivery, even while stopped. */
   acceptsDelivery(id: string): boolean;
   /** Whether this identity may receive a message now. */
   canReceive(id: string): boolean;
-  /** Whether this identity speaks for somebody outside this host (even while stopped). */
-  isExternal(id: string): boolean;
+  isLocal(id: string): boolean;
+  participants(topicId: string): Participant[];
+  resolveExternal(id: string): ExternalParticipant | undefined;
+  registerChannel(ctx: Ctx, handler: ExternalChannelHandler): ExternalChannel;
+  channelFor(id: string): ExternalChannelHandler | undefined;
   receiver(id: string): PluginMemberRegistration['receive'];
   isRegisteredSender(sender: Sender): boolean;
   /** The plugin members registered now as the owner's own private chat (`ownerAlias`). */
@@ -196,6 +232,7 @@ declare module '../runtime/runtime.ts' {
     members: Members;
   }
   interface Events {
+    'participants.changed': { topicId?: string };
     'members.changed': { id: string; removed?: boolean; previousKey?: string };
   }
 }
@@ -409,6 +446,32 @@ export function membersPlugin(home: Home): Plugin {
       return { kind: 'agent' as const, existing, profile: withPicture(member, avatarPng === undefined ? existing?.picture : uploadedPicture) };
     };
     const onlyIn = (topics: readonly string[] | null | undefined) => topics ? { topics: [...new Set(topics)] } : {};
+    const channels = new Map<string, ExternalChannelHandler>();
+    const senders = new WeakSet<Sender>();
+    const channelFor = (id: string) => {
+      const colon = id.indexOf(':');
+      return colon > 0 && colon < id.length - 1 ? channels.get(id.slice(0, colon)) : undefined;
+    };
+    const participants = (topicId: string): Participant[] => {
+      const topic = ctx.get('topics').get(topicId);
+      if (!topic || topic.deletedAt) return [];
+      const rows: Participant[] = [...list(), ...people()].filter((m) => admittedTo(topic, m))
+        .map(({ id, kind, name, handle }) => ({ id, kind, name, handle, canReceive: service.canReceive(id) }));
+      const ids = new Set(rows.map((m) => m.id));
+      for (const [owner, handler] of channels) {
+        try {
+          for (const m of handler.members(topicId)) {
+            if (m.kind !== 'external' || !m.id.startsWith(owner + ':') || m.id.length === owner.length + 1 ||
+                ids.has(m.id) || plugins.has(m.id) || typeof m.canReceive !== 'boolean')
+              throw new Error('无效或重复的外部参与者编号 ' + m.id);
+            ids.add(m.id);
+            rows.push(m);
+          }
+        } catch (error) { ctx.runtime.onError(owner + '.members', error); }
+      }
+      return rows;
+    };
+    const changed = (topicId?: string) => ctx.runtime.emit('participants.changed', { topicId });
     const service: Members = {
       owner,
       picture(id) {
@@ -442,24 +505,62 @@ export function membersPlugin(home: Home): Plugin {
         return config.resolveMemberEnv((member?.kind === 'agent' ? member.env : undefined) ?? {});
       },
       resolve,
-      requireId(reference) {
+      requireId(reference, candidates) {
         const member = resolve(reference);
         if (member) return member.id;
+        if (candidates) {
+          const external = resolveParticipant(candidates, reference);
+          if (external?.canReceive) return external.id;
+        }
         if (memberIdSyntax.test(reference.trim())) throw new ArgsError(`成员已经不在了：${reference}`);
         const handles = [...list(), ...people()].filter((one) => service.acceptsDelivery(one.id) && get(one.id)?.topics?.length !== 0).map((one) => `@${one.handle}`);
         throw new ArgsError(`没有 ${reference} 这个 @ 名。可以用 ${handles.join('、')}`);
       },
       acceptsDelivery: (id) => plugins.get(id)?.stored.receives ?? get(id) !== undefined,
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
-      isExternal: (id) => plugins.get(id)?.profile.member.external === true,
+      isLocal: (id) => id === OWNER_ID || !!find(id) || registered.get(id)?.plugin.active === true,
+      participants,
+      channelFor,
+      resolveExternal(id) {
+        const handler = channelFor(id);
+        if (!handler?.resolve || get(id)) return;
+        try {
+          const row = handler.resolve(id);
+          if (row?.id === id && row.kind === 'external') return row;
+        } catch (error) { ctx.runtime.onError('participants.resolve', error); }
+      },
+      registerChannel(plugin, handler) {
+        const { name } = ctx.runtime.ownerOf(plugin);
+        if (channels.has(name)) throw new Error('插件已经登记了外部通道');
+        channels.set(name, handler);
+        plugin.effect(() => { channels.delete(name); changed(); });
+        changed();
+        const check = () => {
+          if (!plugin.active || channels.get(name) !== handler) throw new HttpError(403, '外部通道已停用');
+        };
+        return {
+          changed(topicId) { check(); changed(topicId); },
+          send(id, input) {
+            check();
+            if (!id.startsWith(name + ':') || !participants(input.topicId).some((p) => p.kind === 'external' && p.id === id))
+              throw new HttpError(403, '外部发件人不在这个主题');
+            const from = Object.freeze({ kind: 'member' as const, id });
+            senders.add(from);
+            try { return plugin.get('a2a').send({ ...input, from }); }
+            finally { senders.delete(from); }
+          },
+        };
+      },
       receiver: (id) => registered.get(id)?.receive,
-      isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender,
+      isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender || senders.has(sender),
       ownerAliases: () => [...registered].filter(([, one]) => one.ownerAlias).map(([id]) => id),
       ownsSender: (plugin, id) => registered.get(id)?.plugin === plugin,
-      register(plugin, { namespace, receive, needsHandling, ownerAlias, external, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest, topics }) {
+      register(plugin, { namespace, receive, needsHandling, ownerAlias, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest, topics, ...unknown }) {
+        // The host always supplies identity and adapter. Unsupported declarations must never silently grant local access.
+        const unsupported = Object.keys(unknown).filter((key) => !['id', 'kind', 'adapter'].includes(key));
+        if (unsupported.length) throw new ArgsError('未知的本机成员字段 ' + unsupported.join(', '));
         const owner = ctx.runtime.ownerOf(plugin);
         if (namespace !== undefined && !/^[\p{L}\p{N}._-]+$/u.test(namespace)) throw new Error('插件成员 namespace 需要使用字母、数字、点、下划线或连字符');
-        if (external === true && ownerAlias === true) throw new Error('机主自己的私聊（ownerAlias）不能同时是外部成员（external）');
         const id = namespace === undefined ? owner.name : owner.name + ':' + namespace;
         if (registered.has(id) || id === OWNER_ID || find(id)) throw new Error(`成员编号已存在：${id}`);
         validateAppearance({ avatarPath: declaredAvatar, color });
@@ -475,7 +576,7 @@ export function membersPlugin(home: Home): Plugin {
         const identity: Identity = {
           name: name.trim(), handle, ...(color !== undefined && { color }), ...(avatarPath && { avatarPath }),
           ...(persona === true && { persona }), ...(resolvedIcon && { icon: resolvedIcon }), ...(suggest === false && { suggest }),
-          ...(needsHandling === true && { needsHandling }), ...(external === true && { external: true as const }), ...onlyIn(topics),
+          ...(needsHandling === true && { needsHandling }), ...onlyIn(topics),
         };
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
         const sender = Object.freeze({ kind: 'member' as const, id });
@@ -539,7 +640,7 @@ export function membersPlugin(home: Home): Plugin {
       for (const href of addresses) {
         const match = /^member[-/]([^/?]+)$/.exec(href);
         if (!match) continue;
-        const member = get(match[1]!);
+        const member = get(match[1]!) ?? service.resolveExternal(match[1]!);
         if (member?.name) labels[href] = member.name;
       }
       return labels;
@@ -575,10 +676,30 @@ export function membersPlugin(home: Home): Plugin {
     const pushed = ctx.get('push').collection<MemberRow>('members', { list: memberRows, key: (member) => member.id });
     ctx.on('members.changed', () => pushed.sync());
     ctx.on('adapter.changed', () => pushed.sync());
+    const roster = ctx.get('push').scoped('members.participants', { list: participants });
+    ctx.on('members.changed', () => roster.sync());
+    ctx.on('adapter.changed', () => roster.sync());
+    ctx.on('topic.updated', ({ topic }) => roster.sync((id) => id === topic.id));
+    ctx.on('participants.changed', ({ topicId }) => {
+      roster.sync(topicId ? (id) => id === topicId : undefined);
+      if (!topicId) ctx.get('push').send('participants.changed', {});
+    });
     ctx.provide('members', service);
 
     const entry = ctx.get('entry');
     ctx.effect(entry.group('members', '成员、适配器、宿主所属人的 @ 名、人设和共同规则'));
+    ctx.effect(entry.op({
+      name: 'members.participants', about: '列出本主题的参与者及接收能力。',
+      input: object({ id: { type: 'string' } }, ['id']),
+      http: ['GET', '/api/topics/:id/recipients'], agent: true, topic: 'id',
+      run: ({ id }) => roster.read(id),
+    }));
+    ctx.effect(entry.op({
+      name: 'members.resolve_external', about: '查询历史消息中外部参与者的显示资料。',
+      input: object({ ids: { ...array({ type: 'string' }), maxItems: 100 } }, ['ids']),
+      http: ['POST', '/api/members/resolve'],
+      run: ({ ids }) => [...new Set(ids)].flatMap((id) => service.resolveExternal(id) ?? []),
+    }));
     const memberId = { type: 'string', member: true } as const;
     const memberLabel = (id: string) => {
       const member = service.get(id);

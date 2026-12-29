@@ -405,7 +405,7 @@ export function toolsPlugin(home: Home): Plugin {
       note('host', '宿主启动');
 
       const nameOf = (from: { kind: string; id: string }) =>
-        from.kind === 'member' ? (members.get(from.id)?.name ?? from.id) : from.kind === 'system' ? '系统' : from.id;
+        from.kind === 'member' ? (members.get(from.id)?.name ?? members.resolveExternal(from.id)?.name ?? from.id) : from.kind === 'system' ? '系统' : from.id;
       const terminalNote = (m: Message) => {
         if (!m.terminal) return '';
         const reason = m.terminal.reason?.slice(0, 300);
@@ -467,7 +467,7 @@ export function toolsPlugin(home: Home): Plugin {
           }).join('\n\n');
         },
       });
-      const calls = (sent: { targets: string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? id).join('、')}` : '');
+      const calls = (sent: { targets: string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? members.resolveExternal(id)?.name ?? id).join('、')}` : '');
       core({
         name: 'post_message', eager: true,
         description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。在本题需要等实际收件的客户端成员全部到终态再由你汇总或继续时，用 post_message(targets, gather: true)（普通行首 @ 与 post_to_topic 不会登记汇聚），确认原交办及其余默认范围项已答、已延后或允许静默后再输出 NO_REPLY；全部处理完后宿主会以一条完成回执统一唤醒你，逐人结果随回合输入送达。单纯知会可直接写在本轮正文。本轮默认回复范围都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，配置了深度上限且超出时返回错误。要发到别的主题，用 post_to_topic。',
@@ -504,10 +504,9 @@ export function toolsPlugin(home: Home): Plugin {
       const relayTargetsHint = (topicId: string) => {
         const topic = requireTopic(topics, topicId);
         const routing = topic.routing?.mode === 'fix'
-          ? topic.routing.target === 'topic' ? '固定只发进频道（fix: topic）' : `固定交给 @${members.get(topic.routing.target)?.handle ?? topic.routing.target}（fix）`
+          ? topic.routing.target === 'topic' ? '固定只发进频道（fix: topic）' : `固定交给 @${members.get(topic.routing.target)?.handle ?? members.resolveExternal(topic.routing.target)?.handle ?? topic.routing.target}（fix）`
           : '跟机主最近交谈的成员（recent）';
-        const open = [...members.list(), ...members.people()]
-          .filter((member) => members.canReceive(member.id) && a2a.worksIn(topicId, member.id)).map((member) => `@${member.handle}`);
+        const open = members.participants(topicId).filter((m) => m.canReceive).map((m) => m.handle ? '@' + m.handle : m.id);
         return `在别的主题开新楼必须用 targets 参数显式指定收件人（不从正文行首 @ 推断）。主题「${topic.title}」的投递策略是${routing}；能接收的成员：${open.join('、') || '（没有）'}。交回结果请带 replyTo。`;
       };
       ctx.effect(entry.op({
@@ -534,9 +533,12 @@ export function toolsPlugin(home: Home): Plugin {
             throw new HttpError(409, '目标仍在来源主题的子树内');
           }
           const memberId = caller.member?.id ?? OWNER_ID;
-          const handles = [...members.list(), ...members.people()].map((member) => ({ memberId: member.id, handle: member.handle }));
-          let targets = named?.map((ref) => members.requireId(ref.replace(/^@/, '')));
-          if (targets) a2a.checkTargets(topicId, targets);
+          let targets = named;
+          if (targets) {
+            const rows = members.participants(topicId);
+            targets = targets.map((ref) => members.requireId(ref, rows));
+            a2a.checkTargets(topicId, targets);
+          }
           // A member opening a new floor elsewhere must pass non-empty targets explicitly (no leading-@ inference).
           if (caller.member && replyTo === undefined && !targets?.length) {
             throw new ArgsError(relayTargetsHint(topicId));
@@ -554,7 +556,8 @@ export function toolsPlugin(home: Home): Plugin {
             const floor = selected[0]!.thread ?? selected[0]!.id;
             if (!caller.member && fromThread === undefined && selected.every((m) => (m.thread ?? m.id) === floor) && history.get(floor)) fromThread = floor;
             if (!targets) {
-              targets = findMentions(content, handles);
+              const handles = members.participants(topicId).flatMap((m) => m.handle ? [{ memberId: m.id, handle: m.handle }] : []);
+              targets = findMentions(content, handles, { onUnknown: (name) => { throw new ArgsError('无效的点名：' + name); } });
               a2a.checkTargets(topicId, targets);
             }
             const forwarded = selected.map((message) => {

@@ -14,7 +14,7 @@ import { blockedHandoffs } from './blocked-handoffs.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
 import { ljoin, ltext } from './i18n.ts';
-import { OWNER_ID } from './members.ts';
+import { admittedTo, OWNER_ID, resolveParticipant, type Participant, type ExternalChannelHandler } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
 import { messageGist, narrowVisibility, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, isStepPart, withExcerpts } from './parts.ts';
@@ -47,10 +47,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       topic_id TEXT NOT NULL, member_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (topic_id, member_id)
     );
     CREATE TABLE IF NOT EXISTS a2a_addressed (
-      topic_id TEXT NOT NULL, message_id TEXT NOT NULL, member_id TEXT NOT NULL, seq INTEGER NOT NULL, read_at INTEGER,
+      topic_id TEXT NOT NULL, message_id TEXT NOT NULL, member_id TEXT NOT NULL, seq INTEGER NOT NULL, read_at INTEGER, delivery_error TEXT,
       PRIMARY KEY (message_id, member_id)
     );
     CREATE INDEX IF NOT EXISTS a2a_addressed_unread ON a2a_addressed (member_id, topic_id) WHERE read_at IS NULL;
+    CREATE INDEX IF NOT EXISTS a2a_addressed_topic_unread ON a2a_addressed (topic_id, seq) WHERE read_at IS NULL;
     CREATE TABLE IF NOT EXISTS a2a_delivery_grants (
       credential TEXT PRIMARY KEY, topic_id TEXT NOT NULL, message_id TEXT NOT NULL,
       member_id TEXT NOT NULL, reply_id TEXT NOT NULL, UNIQUE (message_id, member_id)
@@ -96,7 +97,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const queuedRetry = (request: RetryRequest, viewerId: string): QueuedRetry => {
     const active = kernel.liveSlot(request.topicId, request.memberId);
-    return { ...request, waitingOnTurnId: active && visibleTo(kernel.visibilityOf(active), viewerId, members.isExternal) ? active.turnId : null };
+    return { ...request, waitingOnTurnId: active && visibleTo(kernel.visibilityOf(active), viewerId, members.isLocal) ? active.turnId : null };
   };
   const removeQueuedRetries = (discard: (request: RetryRequest) => boolean) => {
     const changed = new Set<string>();
@@ -118,20 +119,20 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return changed;
   };
 
-  /**
-   * Who may be handed what is said in a topic (the console offers by the same rule, `hlWorksHere`). A plugin member
-   * registered for some topics is in those alone, whatever a topic's own list says. That list names who works there,
-   * and a topic that names nobody has everyone.
-   */
-  const admittedTo = (topic?: RecipientTopic) => {
-    const only = topic?.members;
+  const worksIn = (topicId: string) => {
+    const topic = topics.get(topicId);
     return (id: string) => {
-      const registeredFor = members.get(id)?.topics;
-      if (registeredFor) return !!topic?.id && registeredFor.includes(topic.id);
-      return !only?.length || only.includes(id) || isPerson(id);
+      const local = members.get(id);
+      return local ? admittedTo(topic, local) : members.participants(topicId).some((p) => p.id === id);
     };
   };
-  const worksIn = (topicId: string) => admittedTo(topics.get(topicId));
+  // Use one roster for the entire routing decision, including the explicit and implicit paths.
+  const recipientsFor = (topic: RecipientTopic): Participant[] => topic.id ? members.participants(topic.id)
+    : [...members.list(), ...members.people()].filter((m) => admittedTo(topic, m)).map((m) => ({ ...m, canReceive: members.canReceive(m.id) }));
+  const canReceive = (rows: Participant[]) => {
+    const ids = new Set(rows.filter((p) => p.canReceive).map((p) => p.id));
+    return (id: string) => ids.has(id);
+  };
   const canWake = (topicId: string) => {
     const topic = topics.get(topicId);
     return !!topic && !topic.deletedAt && topic.archivedAt === null;
@@ -188,12 +189,14 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     kernel.recordDelivered(live, ids, read, ids.map((id) => depthOf(id)));
   };
 
-  const namedIn = (content: string, by: Sender, include?: (id: string) => boolean) => {
+  const namedIn = (rows: Participant[], content: string, by: Sender, onUnknown: (name: string) => void = (name) => {
+    throw new HttpError(400, '无法投递，当前主题没有这个点名：' + name);
+  }) => {
     const person = by.kind === 'member' && isPerson(by.id);
-    const handles = [...members.list(), ...members.people()]
-      .filter((m) => !include || include(m.id))
-      .map((m) => ({ memberId: m.id, handle: m.handle.toLowerCase() }));
-    return findMentions(content, handles, { markedOnly: person });
+    // Known but unavailable local names still take precedence and must not fall back to a fixed target.
+    const handles = [...members.list(), ...members.people(), ...rows.filter((m) => m.kind === 'external')]
+      .flatMap((m) => m.handle ? [{ memberId: m.id, handle: m.handle.toLowerCase() }] : []);
+    return findMentions(content, handles, { markedOnly: person, onUnknown }).filter((id) => id !== by.id);
   };
 
   function* recentContacts(topicId: string): Iterable<string> {
@@ -215,27 +218,33 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
    * Resolve a participant's mentions, reply and the topic's routing in that order. An incoming connector cannot answer
    * itself. `channel`: the topic is fixed to its channel, so an empty list is what was meant.
    */
-  const conversationTargets = (topic: Topic, from: Sender, content: string, answered: Message | undefined, quoted = false): { to: string[]; note?: string; channel?: true } => {
-    const here = admittedTo(topic);
+  const conversationTargets = (topic: Topic, rows: Participant[], from: Sender, content: string, answered: Message | undefined, quoted = false): { to: string[]; note?: string; channel?: true } => {
+    const receives = canReceive(rows);
     const connector = isPerson(from.id) ? undefined : from.id;
-    const available = (id: string) => id !== connector && usable(id) && here(id);
+    const available = (id: string) => id !== connector && receives(id);
     const unavailable = (id: string) => {
       const member = members.get(id);
+      const external = rows.find((m) => m.id === id && m.kind === 'external');
+      if (external) return external.name + ' 未声明接收消息';
       if (!member) return `成员 ${id} 已移除`;
       if (!member.enabled) return `${member.name} 已停用`;
       if (!members.acceptsDelivery(id)) return `${member.name} 未声明接收消息`;
       return `${member.name} 不在这个主题的成员名单里`;
     };
 
-    const mentioned = connector === undefined ? namedIn(content, from, (id) => id !== from.id) : [];
+    const mentioned = connector === undefined ? namedIn(rows, content, from) : [];
     let specified = mentioned;
     // The part a message carries may say who a direct reply to it goes to (the member a card was asked on behalf of).
     // A main-line quote keeps the ordinary routing.
     const answerTo = quoted ? undefined : answered?.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string');
     if (!specified.length && answerTo && answerTo !== from.id) specified = [answerTo];
-    if (!specified.length && answered?.from.kind === 'member'
-      && (members.get(answered.from.id)?.kind !== 'plugin' || members.acceptsDelivery(answered.from.id))) {
-      specified = answered.from.id === from.id ? answered.to.filter((id) => id !== connector) : [answered.from.id];
+    if (!specified.length && answered?.from.kind === 'member') {
+      const author = answered.from.id;
+      // Only an active, display-only author yields to topic routing. A missing recipient must stay unavailable.
+      const active = rows.find((p) => p.id === author);
+      const readOnly = active?.kind === 'external' ? !active.canReceive
+        : members.get(author)?.kind === 'plugin' && !members.acceptsDelivery(author);
+      if (!readOnly) specified = author === from.id ? answered.to.filter((id) => id !== connector) : [author];
     }
     if (specified.length) {
       const to = specified.filter(available);
@@ -265,13 +274,14 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (previous) return { to: [], note: `这个主题里之前交谈的 ${unavailable(previous)}，没有投递，请从 @ 菜单选择成员。` };
     if (configured) return { to: [], note: `默认回复成员 ${unavailable(configured)}，没有投递，请从 @ 菜单选择成员或在「成员」页更换默认回复成员。` };
 
-    const avail = members.list().filter((m) => available(m.id));
+    const avail = rows.filter((m) => m.kind !== 'person' && available(m.id));
     if (avail.length === 1) return { to: [avail[0]!.id] };
     const note = avail.length ? '没有设置默认成员，请从 @ 菜单选择成员，或在「成员」页设置默认成员。' : '没有可投递的成员。请先添加或启用成员。';
     return { to: [], note };
   };
 
-  const resolveTargets = (targets: string[] | undefined) => targets?.map((ref) => members.resolve(ref)?.id ?? ref);
+  const resolveTargets = (rows: Participant[], targets: string[] | undefined) =>
+    targets?.map((ref) => members.resolve(ref)?.id ?? resolveParticipant(rows, ref)?.id ?? ref);
   /**
    * Single default-target chain for unnamed handoffs (cross-topic relay and plan dispatch). A fixed topic: its fixed
    * member (none when fixed to the channel) -> optional fallback (e.g. sender), never the global default. Otherwise:
@@ -281,8 +291,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     topic: RecipientTopic,
     { fallback, visibility, kind }: { fallback?: string; visibility?: Message['visibility']; kind?: Member['kind'] } = {},
   ): string | undefined => {
-    const here = admittedTo(topic);
-    const eligible = (id: string) => usable(id) && here(id) && visibleTo(visibility, id, members.isExternal)
+    const rows = recipientsFor(topic);
+    const receives = canReceive(rows);
+    const eligible = (id: string) => receives(id) && visibleTo(visibility, id, members.isLocal)
       && !isPerson(id) && (!kind || members.get(id)?.kind === kind);
     // Fixed means no global default: the fixed member, else only the caller's own fallback (a sender keeping its work).
     if (topic.routing?.mode === 'fix') return [fixedMember(topic), fallback].find((id): id is string => !!id && eligible(id));
@@ -290,21 +301,20 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const picked = [globalDefault, fallback].find((id): id is string => !!id && eligible(id));
     if (picked) return picked;
     if (!globalDefault) {
-      const avail = members.list().filter((m) => eligible(m.id));
+      const avail = rows.filter((m) => eligible(m.id));
       if (avail.length === 1) return avail[0]!.id;
     }
     return undefined;
   };
-  const sendRecipients = (topic: RecipientTopic, { from, content, targets, requireRecipient }: NewTopicSend, visibility: Message['visibility'], handedOver: boolean,
+  const sendRecipients = (topic: RecipientTopic, rows: Participant[], { from, content, targets, requireRecipient }: NewTopicSend, visibility: Message['visibility'], handedOver: boolean,
     personRoute?: () => { to: string[]; note?: string; channel?: true }, crossReply?: { target?: string }, localFloor = false): { to: string[]; note?: string; channel?: true } => {
-    const here = admittedTo(topic);
     const sender = from.kind === 'member' ? from.id : undefined;
-    const available = (id: string) => usable(id) && here(id);
-    const eligible = (id: string) => available(id) && visibleTo(visibility, id, members.isExternal);
-    const route = personRoute?.() ?? { to: targets ?? namedIn(content, from, handedOver ? undefined : (id) => id !== sender && available(id)) };
+    const available = canReceive(rows);
+    const eligible = (id: string) => available(id) && visibleTo(visibility, id, members.isLocal);
+    const route = personRoute?.() ?? { to: targets ?? namedIn(rows, content, from) };
     // What is said on this host stays on it: a local floor does not take in anyone from outside.
-    const outsider = visibility === 'local' || localFloor ? route.to.find(members.isExternal) : undefined;
-    if (outsider) throw new HttpError(409, `这里仅本机可见，不能发给外部成员 ${members.get(outsider)?.name ?? outsider}。要对外说，请在主线另发。`);
+    const outsider = visibility === 'local' || localFloor ? route.to.find((id) => !members.isLocal(id)) : undefined;
+    if (outsider) throw new HttpError(409, `这里仅本机可见，不能发给外部成员 ${rows.find((p) => p.id === outsider)?.name ?? members.get(outsider)?.name ?? outsider}。要对外说，请在主线另发。`);
     const to = [...new Set(route.to)].filter(eligible);
     // A forward supplies the names from its new note, even when that list is empty. A cross-topic reply goes only
     // to who it answers and never falls back to a new-floor default (which may be an external contact or group).
@@ -350,12 +360,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const running: Pick<LiveTurn, 'memberId' | 'replyTo'>[] = [];
       const allowed = (id: string) => {
         const m = messages.stored(id);
-        return m && visibleInTurn(m.visibility, init.member.id, init.reply?.visibility, members.isExternal);
+        return m && visibleInTurn(m.visibility, init.member.id, init.reply?.visibility, members.isLocal);
       };
       for (const live of kernel.runningValues()) {
         if (live.topicId !== init.topicId || live.memberId === init.member.id || live.stopping) continue;
         if (live.origin === 'host' && live.dispatchedAt === undefined) continue;
-        if (!visibleInTurn(kernel.visibilityOf(live), init.member.id, init.reply?.visibility, members.isExternal)) continue;
+        if (!visibleInTurn(kernel.visibilityOf(live), init.member.id, init.reply?.visibility, members.isLocal)) continue;
         if ((live.thread && !allowed(live.thread)) || (live.replyTo && !allowed(live.replyTo))) continue;
         running.push({ memberId: live.memberId, replyTo: live.replyTo });
       }
@@ -393,7 +403,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const withdrawSuperseded = db.prepare('DELETE FROM a2a_addressed WHERE message_id = ? AND read_at IS NULL');
-  const handAgain = db.prepare('INSERT INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?) ON CONFLICT (message_id, member_id) DO UPDATE SET read_at = NULL');
+  const handAgain = db.prepare('INSERT INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?) ON CONFLICT (message_id, member_id) DO UPDATE SET read_at = NULL, delivery_error = NULL');
   const redeliver = (message: Message, to: string[]) => {
     for (const memberId of to) {
       if (waits.isResult(message, memberId)) continue;
@@ -405,15 +415,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const pending: A2A['pending'] = ({ topicId, memberId }) => {
     const columns = ['read_at IS NULL', topicId !== undefined && 'topic_id = ?', memberId !== undefined && 'member_id = ?'].filter(Boolean);
     const args = [topicId, memberId].filter((id): id is string => id !== undefined);
-    const rows = db.prepare(`SELECT topic_id AS topicId, message_id AS messageId, member_id AS memberId FROM a2a_addressed
-      WHERE ${columns.join(' AND ')} ORDER BY seq`).all(...args) as Omit<Receipt, 'failed'>[];
-    return rows.map((row) => {
+    const rows = db.prepare(`SELECT topic_id AS topicId, message_id AS messageId, member_id AS memberId, delivery_error AS error FROM a2a_addressed
+      WHERE ${columns.join(' AND ')} ORDER BY seq`).all(...args) as (Omit<Receipt, 'failed'> & { error: string | null })[];
+    return rows.map(({ error, ...row }) => {
+      if (error !== null) return { ...row, failed: { state: 'failed' as const, error } };
       const failed = stalled.get(key(row.topicId, row.memberId))?.get(row.messageId);
       return failed ? { ...row, failed } : row;
     });
   };
   const waiting = (topicId: string, memberId: string) => pending({ topicId, memberId })
-    .map(({ messageId }) => messages.stored(messageId)).filter((m): m is Message => !!m);
+    .filter(({ failed }) => !failed || !('error' in failed)).map(({ messageId }) => messages.stored(messageId)).filter((m): m is Message => !!m);
   // Rebuild only for pairs with outstanding receipts. This cache never decides whether an item was settled.
   const stalled = new Map<string, Map<string, StalledInput>>();
   const awaitingDelivery = (topicId: string, memberId: string) => {
@@ -440,7 +451,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     saveGrant.run(credential, topicId, id, memberId, newId('msg'));
     return credential;
   };
-  const deliveryVisible = (message: Message, memberId: string) => visibleTo(message.visibility, memberId, members.isExternal);
+  const deliveryVisible = (message: Message, memberId: string) => visibleTo(message.visibility, memberId, members.isLocal);
   const markDelivered = (message: Message, memberId: string) => {
     if (!read(memberId, [message.id]).length) return;
     setCursor(message.topicId, memberId, message.seq!);
@@ -490,7 +501,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const refAllowed = (id: string) => {
       if (!allowedRefs.has(id)) {
         const ref = messages.storedRouting(id);
-        allowedRefs.set(id, !!ref && visibleInTurn(ref.visibility, memberId, backgroundScope, members.isExternal));
+        allowedRefs.set(id, !!ref && visibleInTurn(ref.visibility, memberId, backgroundScope, members.isLocal));
       }
       return allowedRefs.get(id)!;
     };
@@ -513,7 +524,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         return [...withExcerpts(input, input.content)].length + 2;
       }, (id) => {
         const m = reader.get(id);
-        if (!m || m.topicId !== topicId || m.seq === null || !visibleInTurn(m.visibility, memberId, scope, members.isExternal)) return undefined;
+        if (!m || m.topicId !== topicId || m.seq === null || !visibleInTurn(m.visibility, memberId, scope, members.isLocal)) return undefined;
         if (m.seq > start) {
           // Never reclassify pending/directed work for this member or another recipient's operational notice as context.
           if (m.to.includes(memberId)) return undefined;
@@ -761,13 +772,77 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       });
     }
   };
+  // The addressed row is the only retry record. An accepted asynchronous hand-off (pending)
+  // belongs to the plugin just like a successful delivery. Neither should ever be invoked again.
+  const pendingExternal = db.prepare(`SELECT message_id, member_id FROM a2a_addressed
+    WHERE topic_id = ? AND read_at IS NULL AND delivery_error IS NULL AND instr(member_id, ':') > 0 ORDER BY seq, rowid`);
+  const settleExternal = db.prepare(`UPDATE a2a_addressed SET delivery_error = ?, read_at = ?
+    WHERE message_id = ? AND member_id = ? AND read_at IS NULL AND delivery_error IS NULL`);
+  const invoking = new Set<string>();
+  const deliverExternal = async (message: Message, handler: ExternalChannelHandler, targets: string[]) => {
+    const { id, topicId } = message;
+    const errors = new Map<string, string>();
+    try {
+      const result = await handler.invoke({ topicId, message, targets: [...targets] });
+      for (const failed of result?.failed ?? []) errors.set(failed.id, failed.error || '投递失败');
+    } catch (error) {
+      for (const target of targets) errors.set(target, errorText(error) || '投递失败');
+    }
+    if (kernel.isStopped()) return;
+    store.tx(() => {
+      for (const target of targets) {
+        const error = errors.get(target);
+        settleExternal.run(error ?? null, error ? null : Date.now(), id, target);
+      }
+    });
+    channelUpdated(topicId);
+  };
+  const dispatchExternal = (topicId: string, only?: ReadonlySet<string>, retryId?: string) => {
+    const pending = pendingExternal.all(topicId) as { message_id: string; member_id: string }[];
+    if (!pending.length) return;
+    const external = new Set(members.participants(topicId).filter((p) => p.kind === 'external' && p.canReceive).map((p) => p.id));
+    const groups = new Map<string, { message: Message; handler: ExternalChannelHandler; targets: string[] }>();
+    for (const { message_id: id, member_id: target } of pending) {
+      if ((retryId && id !== retryId) || (only && !only.has(target)) || members.get(target)) continue;
+      const group = key(id, target.slice(0, target.indexOf(':')));
+      if (invoking.has(group)) continue;
+      const handler = members.channelFor(target);
+      const current = groups.get(group);
+      const message = current?.message ?? messages.stored(id);
+      if (!message || !handler || !external.has(target) || !deliveryVisible(message, target)) {
+        settleExternal.run('通道或收件人不可用', null, id, target);
+        continue;
+      }
+      if (current) current.targets.push(target);
+      else groups.set(group, { message, handler, targets: [target] });
+    }
+    for (const [group, { message, handler, targets }] of groups) {
+      invoking.add(group);
+      void deliverExternal(message, handler, targets)
+        .catch((error) => ctx.runtime.onError('external delivery', error))
+        .finally(() => invoking.delete(group));
+    }
+  };
+  const retryExternal = (topicId: string, messageId: string) => {
+    const message = messages.forMember(OWNER_ID).get(messageId);
+    if (!message || message.topicId !== topicId) throw new HttpError(404, '没有这条消息');
+    if (kernel.isStopped() || held || !canWake(topicId)) throw new HttpError(409, '当前不能重试投递');
+    const retried = db.prepare(`UPDATE a2a_addressed SET delivery_error = NULL
+      WHERE message_id = ? AND read_at IS NULL AND delivery_error IS NOT NULL RETURNING member_id`).all(messageId);
+    if (!retried.length) throw new HttpError(409, '没有需要重试的外部投递');
+    dispatchExternal(topicId, new Set(retried.map((row) => String(row.member_id))), messageId);
+    channelUpdated(topicId);
+    return { targets: retried.map((row) => String(row.member_id)) };
+  };
   type DispatchTarget = () => void | Promise<unknown>;
   const dispatchTarget = (topicId: string, member: Member): DispatchTarget | undefined => {
     const receive = members.receiver(member.id);
     if (receive) return () => dispatchMessages(topicId, member.id, receive);
-    if (member.adapter) return () => dispatchTurn(topicId, member);
+    if (member.kind === 'agent') return () => dispatchTurn(topicId, member);
   };
   const wakeOnce = async (topicId: string, only?: ReadonlySet<string>) => {
+    if (kernel.isStopped() || held || !canWake(topicId)) return;
+    dispatchExternal(topicId, only);
     for (const member of members.list()) {
       if (kernel.isStopped() || held || !canWake(topicId)) return;
       if (only && !only.has(member.id)) continue;
@@ -783,7 +858,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   let held = false;
   let catchUpReady = false;
 
-  const everyone = () => [...members.list(), ...members.people()].filter((m) => m.enabled);
   const enqueueWake = (topicId: string, onlyMemberId?: string) => {
     const existing = dirty.get(topicId);
     if (!onlyMemberId || existing === 'all') {
@@ -830,7 +904,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const pendingTopics = db.prepare(`
     SELECT DISTINCT topic_id FROM a2a_addressed
-    WHERE read_at IS NULL AND member_id IN (SELECT value FROM json_each(?))
+    WHERE read_at IS NULL AND delivery_error IS NULL AND (member_id IN (SELECT value FROM json_each(?)) OR instr(member_id, ':') > 0)
   `);
   const wakeAll = () => {
     if (kernel.isStopped() || held) return;
@@ -861,24 +935,19 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     wake,
   });
 
-  /**
-   * What a message starts as when nobody chose: as public as what it answers, unless the topic has external members,
-   * this one is addressed exclusively to local members, and the topic keeps such talk local.
-   */
-  const startingVisibility = (topic: Topic, from: string, to: readonly string[], inherited: Message['visibility']): Message['visibility'] => {
-    if (!visibleTo(inherited) || topic.visibility !== 'local') return inherited;
-    if (!to.length || members.isExternal(from) || to.some(members.isExternal)) return inherited;
-    const here = admittedTo(topic);
-    return members.list().some((member) => member.external && here(member.id)) ? 'local' : inherited;
-  };
+  const startingVisibility = (topic: Topic, from: string, to: readonly string[], inherited: Message['visibility']): Message['visibility'] =>
+    visibleTo(inherited) && topic.visibility === 'local' && to.length && members.isLocal(from) && to.every(members.isLocal)
+      ? 'local' : inherited;
 
   const send = (input: SendInput, { returning, recordChange }: SendOptions & {
     returning?: { source: Message; replyId: string };
   } = {}): { message: Message; targets: string[] } => {
     const { topicId, from, replyTo, quote, attachments, fromTopic, fromThread, summary, visibility: requested } = input;
-    const given = resolveTargets(input.targets);
+    const rows = members.participants(topicId);
+    const given = resolveTargets(rows, input.targets);
     const sender = from.kind === 'member' ? members.get(from.id) : undefined;
-    const plugin = sender?.kind === 'plugin';
+    const outside = from.kind === 'member' && !sender;
+    const plugin = sender?.kind === 'plugin' || outside;
     if (plugin && !members.isRegisteredSender(from)) throw new HttpError(403, '插件成员未登记或已经停用');
     const external = plugin || from.kind === 'system';
     const explicitOnly = plugin || (from.kind === 'system' && input.parts?.some((part) => part.type === 'excerpt'));
@@ -907,7 +976,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         }
       }
     }
-    const incoming = plugin && sender.needsHandling === true;
+    const incoming = plugin && sender?.needsHandling === true;
     const { agent, source, live } = outgoingTurn(from, fromTopic, topicId);
     if (source && fromThread !== undefined) {
       const head = messages.stored(fromThread);
@@ -919,7 +988,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       : from.kind === 'system' ? messages.stored(replyTo)
         : messages.forMember(from.id).get(replyTo)
           ?? (!source && live && (live.delivered.includes(replyTo) || kernel.hasIndependentClaim(live, replyTo)) ? messages.stored(replyTo) : undefined));
-    const conversational = isConversationalSender(from);
+    const conversational = outside || isConversationalSender(from);
     const threadable = input.threadable ?? (conversational ? undefined : false);
     // The destination parent fixes placement. The floor root bounds both the message and its receipt.
     const boundary = source && answered?.thread ? messages.storedRouting(answered.thread) : answered;
@@ -933,17 +1002,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const floorScope = floor ? messages.storedRouting(floor)?.visibility : undefined;
     const localFloor = !quote && (floorScope === 'local' || answered?.visibility === 'local');
     const audience = returning ? returning.source.visibility : requested ?? (visibleTo(liveScope) ? answered?.visibility ?? liveScope : liveScope);
-    if (localFloor && requested !== undefined && (visibleTo(requested) || (Array.isArray(requested) && requested.some(members.isExternal)))) {
+    if (localFloor && requested !== undefined && (visibleTo(requested) || (Array.isArray(requested) && !requested.every(members.isLocal)))) {
       throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
     }
     const boundaryScope = (source || plugin) && !visibleTo(boundary?.visibility) ? boundary?.visibility : undefined;
     let scoped = from.kind === 'system' && answered
-      ? narrowVisibility([audience, answered.visibility, floorScope], members.isExternal)
-      : boundaryScope !== undefined ? narrowVisibility([boundaryScope, audience], members.isExternal) : audience;
+      ? narrowVisibility([audience, answered.visibility, floorScope], members.isLocal)
+      : boundaryScope !== undefined ? narrowVisibility([boundaryScope, audience], members.isLocal) : audience;
     // A local floor stays local: nothing said on it may be public or reach an external member.
     if (localFloor) {
       if (visibleTo(scoped)) throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
-      if (Array.isArray(scoped)) scoped = scoped.filter((id) => !members.isExternal(id));
+      if (Array.isArray(scoped)) scoped = scoped.filter(members.isLocal);
     }
     const person = sender?.kind === 'person';
     // Replies from an IM carry a parsed list, even when it is empty. A plugin can acknowledge a
@@ -956,15 +1025,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const crossReply = source && answered
       ? { target: answerTargets.length > 1 ? undefined : answerTargets[0] ?? (answered.from.kind === 'member' ? answered.from.id : undefined) }
       : undefined;
-    const { to, note: routingNote, channel } = sendRecipients(topic, { ...input, targets }, scoped, !!source,
-      findNext ? () => conversationTargets(topic, from, content, answered, quote !== undefined) : undefined,
+    const { to, note: routingNote, channel } = sendRecipients(topic, rows, { ...input, targets }, scoped, !!source,
+      findNext ? () => conversationTargets(topic, rows, from, content, answered, quote !== undefined) : undefined,
       crossReply, localFloor);
     const explicitTo = [...to];
     if (agent && !source && !quote && given === undefined && !to.length && content.trim()
       && answersOwner(from.id, answered ? [answered.id] : [], floor, scoped, parts)) {
       to.push(OWNER_ID);
     }
-    const visibility = requested === undefined && !returning && from.kind === 'member' ? startingVisibility(topic, from.id, explicitTo, scoped) : scoped;
+    let visibility = requested === undefined && !returning && from.kind === 'member' ? startingVisibility(topic, from.id, explicitTo, scoped) : scoped;
     const note = routingNote ?? (person && !to.length && given?.length !== 0 && !channel ? '没有可投递的成员。请先添加成员，或从 @ 菜单选择成员。' : undefined);
     // An unquoted message counts from the turn running in the topic the agent says it in.
     const relayDepth = agent || returning ? handOver(live, to, replyTo) : undefined;
@@ -980,6 +1049,19 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         blocked: to, delivered: [], content, visibility, depth: relayDepth.depth,
       }, liveScope);
       throw depthError(id);
+    }
+    // A relay may quote several sources. The forward and its receipt must stay inside every audience,
+    // including the originating turn. A depth rejection above already records these bounds on its own fact.
+    if (input.sourceIds?.length) {
+      const history = messages.forMember(from.id);
+      const scopes = input.sourceIds.map((id) => {
+        const m = history.get(id);
+        if (!source || m?.topicId !== source.id) throw new HttpError(404, '来源主题里找不到这条消息');
+        return m.visibility;
+      });
+      visibility = narrowVisibility([visibility, liveScope, ...scopes], members.isLocal);
+      if (to.some((id) => !visibleTo(visibility, id, members.isLocal)))
+        throw new HttpError(409, '转发目标不可见来源消息');
     }
     if (person && topic.autoTitle && topic.title === '新主题') {
       // Only an accepted message can name the topic.
@@ -1045,7 +1127,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (relay) {
       const ref: Extract<Part, { type: 'reference' }> = {
         type: 'reference', dir: 'out', address: address.message(topicId, message.id), title: topic.title,
-        recipients: to.map((id) => members.get(id)?.name ?? id), summary: relayBrief(content, summary),
+        recipients: to.map((id) => rows.find((p) => p.id === id)?.name ?? id), summary: relayBrief(content, summary),
       };
       if (carrier) {
         kernel.reviseReply(carrier.topicId, carrier.memberId, carrier.turnId, (parts) => [...parts, ref]);
@@ -1054,7 +1136,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         if (relay.sourceFloor) {
           const head = messages.stored(relay.sourceFloor, { includeDeleted: true });
           const visibleOrigin = head && (visibleTo(head.visibility) || sameVisibility(head.visibility, visibility)
-            || (Array.isArray(visibility) && visibility.every((id) => visibleTo(head.visibility, id, members.isExternal))));
+            || (Array.isArray(visibility) && visibility.every((id) => visibleTo(head.visibility, id, members.isLocal))));
           const origin = visibleOrigin ? sourceFloorRef(relay.topic.id, relay.sourceFloor, receiptParts) : undefined;
           if (origin) receiptParts.push(origin);
         }
@@ -1089,7 +1171,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     visibility: Message['visibility'],
     parts?: readonly Part[],
   ): boolean => {
-    if (!visibleTo(visibility, OWNER_ID)) return false;
+    if (!visibleTo(visibility, OWNER_ID, members.isLocal)) return false;
     if (parts?.some((part) => part.type === 'card' && part.state === 'pending')) return false;
     const answered = answeredIds.map((id) => messages.stored(id)).filter((m): m is Message => !!m);
     if (answered.some((m) => m.from.kind === 'member' && m.from.id === OWNER_ID)) return true;
@@ -1107,28 +1189,30 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
       // except the writers of failed replies: two members that fail do not go on telling each other. A message a
       // plugin sent on a member's behalf (`answerTo`, e.g. a card inviting signers) is awaited by that member.
-      const here = worksIn(live.topicId);
+      const rows = members.participants(live.topicId);
+      const receives = canReceive(rows);
       const awaiting = (m: Message) => m.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string')
         ?? (m.from.kind === 'member' ? m.from.id : undefined);
       const asked = () => [...new Set(live.unclaimed.map((id) => messages.stored(id)).flatMap((m) => {
         const id = m && m.status !== 'failed' ? awaiting(m) : undefined;
         return id ? [id] : [];
       }))]
-        .filter((id) => id !== live.memberId && !isPerson(id) && usable(id) && here(id));
+        .filter((id) => id !== live.memberId && !isPerson(id) && usable(id) && receives(id));
       const canRelay = outcome === 'completed' && text && !fullyClaimed && !live.followUpOf;
-      let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
-        (id) => id !== live.memberId && usable(id) && here(id)) : [];
-      to = to.filter((id) => visibleTo(visibility, id, members.isExternal));
+      let note: string | undefined;
+      let to = outcome === 'failed' ? asked() : canRelay ? namedIn(rows, text, { kind: 'member', id: live.memberId },
+        (name) => { note = '无法投递，当前主题没有这个点名：' + name; }) : [];
+      to = to.filter((id) => receives(id) && visibleTo(visibility, id, members.isLocal));
       const topic = !previous && canRelay ? topics.get(live.topicId) : undefined;
       const nextVisibility = topic ? startingVisibility(topic, live.memberId, to, visibility) : visibility;
-      if (canRelay && !to.length && answersOwner(live.memberId, live.read, live.thread, nextVisibility, live.parts)) {
+      if (canRelay && !note && !to.length && answersOwner(live.memberId, live.read, live.thread, nextVisibility, live.parts)) {
         to = [OWNER_ID];
       }
       const handover = handOver(live, to, live.replyTo);
       const tooDeep = handover.tooDeep;
       const intended = to;
       if (tooDeep) to = to.filter(isPerson);
-      return { to, tooDeep, depth: handover.depth, authority: authorityFor(live, live.memberId), canRelay: !!canRelay, intended, previous, visibility: nextVisibility };
+      return { to, note, tooDeep, depth: handover.depth, authority: authorityFor(live, live.memberId), canRelay: !!canRelay, intended, previous, visibility: nextVisibility };
     },
     takeOverFailure(live, { error, relay }) {
       if (!continuations.size) return false;
@@ -1204,7 +1288,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const outstanding = db.prepare(`SELECT topic_id, member_id, json_group_array(message_id) AS ids
       FROM a2a_addressed WHERE read_at IS NULL GROUP BY topic_id, member_id`);
     for (const row of outstanding.all() as { topic_id: string; member_id: string; ids: string }[]) {
-      if (isPerson(row.member_id)) continue;
+      if (members.get(row.member_id)?.kind !== 'agent') continue;
       const { failed } = kernel.failedInputs(row.topic_id, row.member_id, new Set(JSON.parse(row.ids)));
       if (failed.size) stalled.set(key(row.topic_id, row.member_id), failed);
     }
@@ -1299,7 +1383,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       rosters.set(topic.id, topic.members);
       const closed = topic.deletedAt !== null || topic.archivedAt !== null;
       if (!closed && previous === topic.members) return;
-      const admits = admittedTo(topic);
+      const admits = worksIn(topic.id);
       const changed = removeQueuedRetries((request) => request.topicId === topic.id && (closed || !admits(request.memberId)));
       if (changed.size) channelUpdated(topic.id);
       if (closed) {
@@ -1343,15 +1427,24 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   },
   checkNewTopicSend(input, lead) {
     const { agent, source, live } = outgoingTurn(input.from, input.fromTopic);
-    const { to } = sendRecipients({ routing: lead ? { mode: 'fix', target: lead } : undefined }, { ...input, targets: resolveTargets(input.targets) },
+    const topic: RecipientTopic = { routing: lead ? { mode: 'fix', target: lead } : undefined };
+    const rows = recipientsFor(topic);
+    const { to } = sendRecipients(topic, rows, { ...input, targets: resolveTargets(rows, input.targets) },
       input.visibility ?? (live ? kernel.visibilityOf(live) : undefined), !!source);
     if (agent && handOver(live, to).tooDeep) throw depthError();
   },
   send,
   checkTargets(topicId, targets) {
+    const rows = members.participants(topicId);
+    const receives = canReceive(rows);
     for (const id of targets) {
+      if (receives(id)) continue;
       const member = members.get(id);
-      if (!member) throw new Error(`成员已经不在了：${id}`);
+      if (!member) {
+        const participant = rows.find((m) => m.id === id);
+        if (participant) throw new Error('成员 ' + participant.name + ' 未声明接收消息');
+        throw new Error(`成员已经不在了：${id}`);
+      }
       if (!member.enabled) throw new Error(`成员 ${member.name} 停用了`);
       if (!members.canReceive(id)) throw new Error(`成员 ${member.name} 未声明接收消息`);
       if (!worksIn(topicId)(id)) throw new Error(`成员 ${member.name} 不在这个主题的成员里`);
@@ -1377,12 +1470,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     markDelivered(source, memberId);
     return message;
   },
-  unread: (topicId) => everyone().flatMap((m) => {
-    const live = kernel.liveSlot(topicId, m.id);
-    const postponed = live ? kernel.deferredOf(live) : undefined;
-    return awaitingDelivery(topicId, m.id).filter(({ id }) => !live?.unclaimed.includes(id)).map((message) => ({
-      messageId: message.id, memberId: m.id, from: message.from, ...(postponed?.has(message.id) ? { deferred: true } : {}),
-    }));
+  unread: (topicId) => pending({ topicId }).flatMap(({ memberId, messageId, failed }) => {
+    if (failed || members.get(memberId)?.enabled === false) return [];
+    const live = kernel.liveSlot(topicId, memberId);
+    if (live?.unclaimed.includes(messageId)) return [];
+    const message = messages.stored(messageId);
+    const deferred = live && kernel.deferredOf(live)?.has(messageId);
+    return message ? [{ memberId, messageId, from: message.from, ...(deferred ? { deferred: true } : {}) }] : [];
   }),
   unreadCount,
   unreadCounts,
@@ -1539,6 +1633,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     startWatchers,
     worksIn: (topicId: string, memberId: string) => worksIn(topicId)(memberId),
     recentContacts,
+    retryExternal,
     pending,
     advanceOwnerCursor(topicId: string) {
       const seq = messages.lastSeq(topicId);

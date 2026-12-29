@@ -146,7 +146,7 @@ export interface Messages extends MessageReader {
   /** Save the accumulated step count of a reply still being written; its parts live in the turn trace until closeReply. */
   checkpointReply(id: string, steps?: StepSummary): void;
   /** Close a reply: store what was produced and give it its position. */
-  closeReply(id: string, result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; to?: string[]; visibility?: Message['visibility']; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
+  closeReply(id: string, result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; note?: string; to?: string[]; visibility?: Message['visibility']; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
   /** Remove an unfinished reply that never had a channel position. */
   discardReply(id: string): void;
   /** Record a completed turn on a message it already published at that message's original position. */
@@ -318,20 +318,20 @@ type Tombstone = { op: 'delete'; id: string; by: string; at: number };
 export function visibleTo(
   visibility: Message['visibility'],
   memberId?: string | null,
-  isExternal: (id: string) => boolean = () => false,
+  isLocal: (id: string) => boolean = (id) => id === OWNER_ID,
 ): boolean {
   if (visibility === undefined || visibility === 'all') return true;
   if (memberId == null) return false;
-  return visibility === 'local' ? !isExternal(memberId) : visibility.includes(memberId);
+  return visibility === 'local' ? isLocal(memberId) : visibility.includes(memberId);
 }
 
 /** Narrow several visibility scopes to the audience that satisfies every one of them. */
 export function narrowVisibility(
   scopes: readonly Message['visibility'][],
-  isExternal: (id: string) => boolean = () => false,
+  isLocal: (id: string) => boolean = (id) => id === OWNER_ID,
 ): Message['visibility'] {
   const list = scopes.find((scope): scope is string[] => Array.isArray(scope));
-  if (list) return list.filter((id) => scopes.every((scope) => visibleTo(scope, id, isExternal)));
+  if (list) return list.filter((id) => scopes.every((scope) => visibleTo(scope, id, isLocal)));
   return scopes.includes('local') ? 'local' : undefined;
 }
 
@@ -351,10 +351,10 @@ export function visibleInTurn(
   messageVisibility: Message['visibility'],
   memberId: string,
   turnVisibility?: Message['visibility'],
-  isExternal: (id: string) => boolean = () => false,
+  isLocal: (id: string) => boolean = (id) => id === OWNER_ID,
 ): boolean {
-  if (!visibleTo(messageVisibility, memberId, isExternal)) return false;
-  if (Array.isArray(turnVisibility)) return turnVisibility.every((id) => visibleTo(messageVisibility, id, isExternal));
+  if (!visibleTo(messageVisibility, memberId, isLocal)) return false;
+  if (Array.isArray(turnVisibility)) return turnVisibility.every((id) => visibleTo(messageVisibility, id, isLocal));
   // A local turn is read by every local member: a list could reach one it does not name.
   if (turnVisibility === 'local') return !Array.isArray(messageVisibility);
   return visibleTo(messageVisibility, null);
@@ -389,9 +389,9 @@ export const messagesPlugin: Plugin = {
     const push = ctx.get('push');
     const members = ctx.get('members');
     const { db } = store;
-    // Not deterministic: `'local'` follows who is external on this host.
+    // Not deterministic: `'local'` is checked against current host identities.
     db.function('message_visible', (route, memberId) =>
-      Number(visibleTo(routing(route as string).visibility, memberId as string | null, members.isExternal)));
+      Number(visibleTo(routing(route as string).visibility, memberId as string | null, members.isLocal)));
     const COLUMNS = ['id', 'topic_id', 'seq', 'from_kind', 'from_id', 'to_members', 'reply_to', 'root', 'threadable', 'attachments', 'content', 'parts', 'steps', 'status', 'turn_id', 'retry_of', 'note', 'terminal_reason', 'read_ids', 'created_at', 'deleted_at', 'deleted_by'];
     const PARTS_COLUMNS = ['message_id', 'topic_id', 'type', 'state'];
     const PART_INDEXES = ['message_parts_message', 'message_parts_lookup'];
@@ -777,7 +777,7 @@ export const messagesPlugin: Plugin = {
         const tail = floorPage(topicId, memberId, root, Number.MAX_SAFE_INTEGER, 20);
         if (tail[0]?.floorEarlier && !tail.some((m) => m.id === root)) {
           const head = stored(root);
-          if (head && visibleTo(head.visibility, memberId, members.isExternal)) page.push(head);
+          if (head && visibleTo(head.visibility, memberId, members.isLocal)) page.push(head);
         }
         page.push(...tail);
       }
@@ -799,13 +799,13 @@ export const messagesPlugin: Plugin = {
         let count = 0;
         for (const row of floorAudiences.iterate(topicId, root)) {
           const audience = routing(row.to_members as string).visibility;
-          if (memberId === null ? visibleTo(audience) : visibleInTurn(audience, memberId, scope, members.isExternal)) count++;
+          if (memberId === null ? visibleTo(audience) : visibleInTurn(audience, memberId, scope, members.isLocal)) count++;
         }
         return count;
       },
       get(id, opts) {
         const message = stored(id, opts);
-        return message && visibleTo(message.visibility, memberId, members.isExternal) ? message : undefined;
+        return message && visibleTo(message.visibility, memberId, members.isLocal) ? message : undefined;
       },
       locate(topicId, messageId) {
         const message = this.get(messageId, { includeDeleted: true });
@@ -906,7 +906,7 @@ export const messagesPlugin: Plugin = {
       const branch = rows.map(read);
       if (branch.some((m) => m.id === replyTo)) throw new HttpError(400, '回复链不能成环');
       if (batch.some((m) => m.seq === null || m.status === 'processing')) throw new HttpError(400, '这条回复还在进行中，请先停止再移动');
-      if (target && branch.some((m) => !visibleInTurn(target.visibility, by, m.visibility, members.isExternal)))
+      if (target && branch.some((m) => !visibleInTurn(target.visibility, by, m.visibility, members.isLocal)))
         throw new HttpError(400, '目标消息的可见范围不能窄于移动的消息');
       const root = target ? target.thread ?? target.id : null;
       const previous = new Map(branch.map((m) => [m.id, m]));
@@ -1091,15 +1091,15 @@ export const messagesPlugin: Plugin = {
         const normalized = normalizeSteps(steps);
         saveReplySteps.run(normalized ? JSON.stringify(normalized) : null, id);
       },
-      closeReply(id, { content, parts, steps, status, to, visibility, reason, read = [] }, settle) {
+      closeReply(id, { content, parts, steps, status, note, to, visibility, reason, read = [] }, settle) {
         const open = stored(id);
         if (!open) throw new Error(`no such message: ${id}`);
         const nextVisibility = visibility !== undefined ? visibility : open.visibility;
         const publishedAt = open.seq === null ? Math.max(open.createdAt, Date.now()) : open.createdAt;
         const packed = packParts(parts, steps);
         const message = store.tx(() => {
-          db.prepare('UPDATE messages SET seq = ?, to_members = ?, content = ?, parts = ?, steps = ?, status = ?, terminal_reason = ?, read_ids = ?, created_at = ? WHERE id = ?')
-            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, nextVisibility), content, packed.parts, packed.steps, status, reason ?? null, JSON.stringify(read), publishedAt, id);
+          db.prepare('UPDATE messages SET seq = ?, to_members = ?, content = ?, parts = ?, steps = ?, status = ?, note = ?, terminal_reason = ?, read_ids = ?, created_at = ? WHERE id = ?')
+            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, nextVisibility), content, packed.parts, packed.steps, status, note ?? open.note, reason ?? null, JSON.stringify(read), publishedAt, id);
           const message = stored(id)!;
           settle?.(message);
           if (open.seq === null) appended(message);
@@ -1148,14 +1148,14 @@ export const messagesPlugin: Plugin = {
           const picked: Message[] = [];
           for (const row of stmt.iterate({ $reader: memberId }, ...args) as Iterable<Row>) {
             const m = read(row);
-            if (!visibleInTurn(m.visibility, memberId, visibility, members.isExternal)) continue;
+            if (!visibleInTurn(m.visibility, memberId, visibility, members.isLocal)) continue;
             picked.push(m);
             if (picked.length >= latest) break;
           }
           return picked.reverse();
         }
         return (stmt.all({ $reader: memberId }, ...args) as Row[]).map(read)
-          .filter((m) => visibleInTurn(m.visibility, memberId, visibility, members.isExternal));
+          .filter((m) => visibleInTurn(m.visibility, memberId, visibility, members.isLocal));
       },
       floorBefore(topicId, before, memberId, floor, visibility) {
         const reader = visibility === undefined || visibility === 'all' ? null : memberId;
@@ -1165,7 +1165,7 @@ export const messagesPlugin: Plugin = {
         if (floor !== null) args.push(floor);
         const rows = db.prepare(`SELECT * FROM messages INDEXED BY ${index} WHERE topic_id = ? AND seq IS NOT NULL AND seq < ? AND deleted_at IS NULL
           AND (status IS NULL OR status = 'completed') AND ${visibleExpr('?')} ${scope} ORDER BY seq`).all(...args) as Row[];
-        return rows.map(read).filter((m) => visibleInTurn(m.visibility, memberId, visibility, members.isExternal));
+        return rows.map(read).filter((m) => visibleInTurn(m.visibility, memberId, visibility, members.isLocal));
       },
       repliers(topicId) {
         return (selectRepliers.all(topicId) as Row[]).map((row) => row.from_id as string);
@@ -1238,7 +1238,7 @@ export const messagesPlugin: Plugin = {
         if (!topic || topic.deletedAt !== null) continue;
         const message = history.get(match[2]!);
         if (message?.topicId !== topic.id) continue;
-        const sender = message.from.kind === 'member' ? members.get(message.from.id)?.name : message.from.id;
+        const sender = message.from.kind === 'member' ? members.get(message.from.id)?.name ?? members.resolveExternal(message.from.id)?.name : message.from.id;
         labels[address] = referenceExcerpt(messageGist(message)) || [sender, topic.title].filter(Boolean).join(' · ');
       }
       return labels;

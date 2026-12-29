@@ -706,13 +706,48 @@ const HL_MEMBERS = hlResource('members', { read: function () { return hlFetch('G
 HL_MEMBERS.on(function (list, change) {
   HL.members = list;
   if (change.op === 'replace' && !HL.ready) return;   /* the first read: the page is drawn once everything shared is in */
+  hlIdentitiesChanged();
+});
+function hlIdentitiesChanged() {
   HL_MEMBERS_VER++;
   if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
   hlRunTouchAll();
   hlStreamTouchAll();
   hlMdInvalidate();
   hlDrawSoon();
+}
+const HL_RECIPIENTS = hlResource('members.participants', {
+  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/recipients'); },
 });
+HL_RECIPIENTS.hold(function (id) { return HL.topic?.id === id; });
+HL_RECIPIENTS.on(function (rows, change, id, before) {
+  if (hlSameValue(rows, before || [])) return;
+  hlIdentitiesChanged();
+});
+// Only resolve IDs actually displayed. The shared resource coalesces a render's lookups and remembers misses.
+const HL_EXTERNAL = hlResource('members.external', {
+  readIds: async function (ids) {
+    const rows = [];
+    for (let i = 0; i < ids.length; i += 100) {
+      rows.push(...await hlFetch('POST', '/api/members/resolve', { ids: ids.slice(i, i + 100) }));
+    }
+    return rows;
+  },
+});
+HL_EXTERNAL.on(hlIdentitiesChanged);
+HL_EVENTS.listen('participants.changed', function () {
+  HL_EXTERNAL.refresh().then(hlIdentitiesChanged, hlFail);
+});
+function hlExternal(id, topicId) {
+  if (!id) return;
+  topicId ??= S.dialog?.kind === 'hlForward' ? HU.forward?.targetTopic : S.dialog?.kind === 'hlTopicSet' ? HU.topicSet?.id : HL.topic?.id;
+  const active = topicId && HL_RECIPIENTS.ready(topicId) && HL_RECIPIENTS.get(id, topicId);
+  if (active?.kind === 'external') return active;
+  if (!id.includes(':')) return;
+  const found = HL_EXTERNAL.get(id);
+  if (!found) HL_EXTERNAL.ensure([id]).catch(hlFail);
+  return found;
+}
 const HL_TRASH_KEEP = 'topics.trashKeepDays';
 function hlConfigGroup(scope) { return HLP.config?.groups?.find(function (group) { return group.scope === scope; }) || null; }
 function hlRegistrationGroup(group, registration) {
@@ -1396,6 +1431,7 @@ function hlActivateTopic(t, draft, localView) {
   HU.composeLocal = false;
   S.thread = t.id;
   HL.topic = t;
+  HL_RECIPIENTS.load(t.id).catch(hlFail);
   const warm = HL_TOPIC_CACHE.get(t.id) === t;
   t.visit = new AbortController();
   t.floorReads = new Set();

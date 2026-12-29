@@ -79,7 +79,16 @@ VM.hlForward = function () {
 CHANGES.hlForwardTopic = function (e) {
   const f = hlForwardKeep(); if (!f) return;
   f.targetTopic = e.target.value || '';
-  f.targets = f.targetTopic ? hlForwardDefaultTargets(f.targetTopic) : [];
+  const dest = f.targetTopic;
+  f.targets = [];
+  if (dest && !HL_RECIPIENTS.ready(dest)) {
+    const initial = f.targets;
+    HL_RECIPIENTS.load(dest).then(function () {
+      if (HU.forward !== f || f.targetTopic !== dest || f.targets !== initial || f.targets.length) return;
+      f.targets = hlForwardDefaultTargets(dest);
+      render(true);
+    }, hlFail);
+  } else if (dest) f.targets = hlForwardDefaultTargets(dest);
   if (S.dialog) S.dialog.error = '';
   render(true);
 };

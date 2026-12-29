@@ -29,7 +29,7 @@ function hlReceived(topic, turn, live, key, byMsgId) {
   let sub = '';
   if (firstMsg) {
     const who = firstMsg.from?.kind !== 'member' ? firstMsg.from?.id
-      : firstMsg.from.id === 'owner' ? HL.owner.name : (hlMember(firstMsg.from.id) || {}).name || firstMsg.from.id;
+      : hlIdentity(firstMsg.from.id, topic.id)?.name || firstMsg.from.id;
     const body = hlLine(firstMsg.gist || firstMsg.content || '', 80);
     const head = [who, body].filter(Boolean).join(tc('hl.common.colon'));
     sub = ids.length > 1 ? tc('hl.msg.receivedSummaryMore', head, ids.length) : head;
@@ -50,7 +50,7 @@ function hlReceived(topic, turn, live, key, byMsgId) {
   return { key: key, kind: 'context', icon: 'inbox', title: tc('hl.msg.received'), sub: sub, text: lines.join('\n') };
 }
 function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, currentSessionId, backKey) {
-  const t = HL.topic, name = function (f) { return f.kind !== 'member' ? f.id : f.id === 'owner' ? HL.owner.name : (hlMember(f.id) || {}).name || f.id; };
+  const t = HL.topic, name = function (f) { return f.kind !== 'member' ? f.id : hlIdentity(f.id, t.id)?.name || f.id; };
   const records = hlTurnRecords(t), byReply = new Map(all.map(function (x) { return [x.m.id, x]; })), byMsgId = new Map((t.messages || []).map(function (m) { return [m.id, m]; })), represented = new Set(), replies = new Set();
   const entries = [];
   for (const turn of Object.values(records)) {

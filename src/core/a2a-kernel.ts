@@ -637,6 +637,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       saveTurnParts(live.topicId, live.turnId, finalTurnParts);
       message = messages.closeReply(live.messageId, {
         content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
+        note: effectiveRelay.note,
         to: previous ? [...new Set([...previous.to, ...effectiveRelay.to])] : effectiveRelay.to,
         ...(effectiveRelay.visibility !== visibility ? { visibility: effectiveRelay.visibility } : {}),
         read: outcome === 'completed' ? live.read : [], reason: error,

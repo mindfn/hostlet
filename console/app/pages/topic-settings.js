@@ -101,6 +101,7 @@ function hlTsTargetFits(topicId, who, memberList) {
   if (!who) return false;
   if (who === 'topic') return true;
   const m = hlMember(who);
+  if (!m) return hlFixedMember(hlTopic(topicId)) === who || hlRecipients(topicId).some(function (p) { return p.id === who; });
   if (!m?.canReceive) return false;
   return m.topics ? m.topics.includes(topicId) : !memberList.length || memberList.includes(who);
 }
@@ -180,13 +181,16 @@ VM.hlTopicSet = function () {
   const parents = [['', tc('hl.chat.parentRoot')]].concat(hlTopicCatalog().filter(function (x) { return x.archivedAt == null && x.id !== t.id && hlTopicPath(x.id).every(function (a) { return a.id !== t.id; }); }).map(function (x) { return [x.id, hlTopicPath(x.id).map(function (a) { return a.title; }).join(' › ')]; }));
   const pool = hlRecipients().map(function (m) { return m.id; });
   // A plugin member registered for this topic is in it whatever the list says: nothing to choose there, but it can be fixed.
-  const registered = hlRecipients(t.id).filter(function (m) { return m.topics; }).map(function (m) { return m.id; });
+  const registered = hlRecipients(t.id).filter(function (m) { return m.topics || m.kind === 'external'; }).map(function (m) { return m.id; });
   const defaults = (s.members.length ? pool.filter(function (id) { return s.members.indexOf(id) >= 0; }) : pool).concat(registered);
+  // Preserve an offline fixed URI when saving unrelated settings.
+  const fixed = hlFixedMember(t);
+  if (fixed && !hlMember(fixed) && !defaults.includes(fixed)) defaults.push(fixed);
   const routingMode = s.routingMode === 'fix' ? 'fix' : 'recent';
   const routingFix = routingMode === 'fix';
   const routingTarget = routingFix ? (s.routingTarget === 'topic' || defaults.indexOf(s.routingTarget) >= 0 ? s.routingTarget : 'topic') : '';
   const routingMember = routingFix && routingTarget !== 'topic' ? routingTarget : '';
-  const hasExternal = hlTopicHasExternal(t.id, s.members);
+  const hasExternal = hlTopicHasExternal(t.id) || t.visibility === 'local';
   const visibility = s.visibility === 'local' ? 'local' : 'all';
   return {
     topicId: t.id, open: S.dialog?.kind === 'hlTopicSet',
@@ -242,6 +246,7 @@ A.hlTopicSet = function (d) {
     const open = HL.topic;
     return hlTopicCatalogRead().then(function () { if (HL.topic === open) return A.hlTopicSet({ id: id, tab: d && d.tab }); }, hlFail);
   }
+  HL_RECIPIENTS.load(id).catch(hlFail);
   const isOpen = id === HL.topic?.id;
   const cachedCaps = isOpen ? hlTopicCaps(id) : null;
   const members = (t.members || []).slice();

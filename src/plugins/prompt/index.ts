@@ -85,7 +85,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const readText = (file: string) => existsSync(file) ? readFileSync(file, 'utf8') : '';
       const readPrompt = (file: string) => readText(file).trim();
       const nameOf = (message: Pick<Message, 'from'>, lang: Lang = currentLang()) =>
-        message.from.kind === 'member' ? (members.get(message.from.id)?.name ?? message.from.id)
+        message.from.kind === 'member' ? (members.get(message.from.id)?.name ?? members.resolveExternal(message.from.id)?.name ?? message.from.id)
             : message.from.kind === 'system' ? (lang === 'en' ? 'System' : '系统') : message.from.id;
       const sent = new Map<string, SummarySnapshot>();
       const carried = new Map<string, {
@@ -301,7 +301,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const reader = history.forMember(member.id);
         const referenceMessage = (id: string) => {
           const m = reader.get(id, { includeDeleted: true });
-          return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility, members.isExternal) ? m : undefined;
+          return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility, members.isLocal) ? m : undefined;
         };
         const preview = (m: Message) => {
           const type = m.parts.find((p) => p.type !== 'text')?.type;
@@ -325,7 +325,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           ? ` (${[m.id, ...(m.thread ? [`in floor of ${named(m.thread)}`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`replying to ${named(m.replyTo)}`] : [])].join(', ')})`
           : `（${[m.id, ...(m.thread ? [`在 ${named(m.thread)} 那一楼里`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`回复 ${named(m.replyTo)}`] : [])].join('，')}）`;
         const anchor = (m: Message, full = false) => {
-          const recipients = m.to.map((id) => members.get(id)?.name ?? id);
+          const recipients = m.to.map((id) => members.get(id)?.name ?? members.resolveExternal(id)?.name ?? id);
           const location = [m.id, `#${m.seq}`, m.thread ?? (en ? 'main line' : '主线')];
           if (m.replyTo) location.push(`↩ ${m.replyTo}`);
           const gist = m.deletedAt === undefined ? full ? said(m) : preview(m) : (en ? '(deleted)' : '（已删除）');

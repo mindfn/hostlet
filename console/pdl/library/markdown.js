@@ -38,7 +38,7 @@ function mdMentions(s) {
     const names = WHO_DATA.members().map(function (m) { return m.handle; }).filter(Boolean).sort(function (a, b) { return b.length - a.length; });
     if (names.length) {
       const aliases = names.map(function (name) { return h(name).replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'); });
-      const at = new RegExp('(?<![\\w@])(?:' + aliases.join('|') + ')(?![\\w-])', 'gi');
+      const at = new RegExp('(?<![\\w@])(?:' + aliases.join('|') + ')(?![\\w(-])', 'gi');
       s = s.replace(at, function (handle) {
         const w = WHO_DATA.handleWho(mdUnesc(handle)), c = w && whoInfo(w).color;
         return w ? '<span class="mention"' + (c ? ' style="--mention-c:' + c + '"' : '') + '>' + handle + '</span>' : handle;
