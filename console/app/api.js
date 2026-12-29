@@ -722,7 +722,7 @@ function hlIdentitiesChanged() {
   hlDrawSoon();
 }
 const HL_RECIPIENTS = hlResource('members.participants', {
-  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/recipients'); },
+  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/recipients'); },
 });
 HL_RECIPIENTS.hold(function (id) { return HL.topic?.id === id; });
 HL_RECIPIENTS.on(function (rows, change, id, before) {
@@ -1457,7 +1457,7 @@ async function hlRefreshEmptyDraft(t, signal) {
   const slot = t.draft, seq = hlDraftWriteSeq.get(t.id);
   if (slot.edit || hlDraftBusy(t.id)) return;
   try {
-    const raw = await hlFetch('GET', '/api/topics/' + t.id + '/draft', undefined, signal);
+    const raw = await hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/draft', undefined, signal);
     if (signal.aborted || HL.topic !== t || t.draft !== slot || slot.edit || hlDraftBusy(t.id) || hlDraftWriteSeq.get(t.id) !== seq) return;
     if (!raw || raw.revision <= slot.revision) return;
     hlInstallDraft(t, raw);

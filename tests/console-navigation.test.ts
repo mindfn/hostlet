@@ -26,7 +26,7 @@ const scripts = scriptPaths.map((path) => new Script(read(path), { filename: pat
 
 /** Run the console's navigation with its real page declarations, without mounting the views. */
 /** `early`: library files the page loads before the console app (index.html order), for code that registers on load. */
-function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), early: string[] = []) {
+function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), early: string[] = [], liveRecipients = false) {
   const layers = new Map<string, object>();
   const heard: Array<[string, (event: unknown) => void]> = [];
   const addEventListener = (type: string, fn: (event: unknown) => void) => { heard.push([type, fn]); };
@@ -79,7 +79,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
   }
   run(`
     // The default fixture has only local participants. Routing tests supply topic-specific external rows.
-    HL_RECIPIENTS.define({ scoped: true, read: id => ${withTopicViews} ? HL.members.filter(hlWorksHere(id)) : [] });
+    if (!${liveRecipients}) HL_RECIPIENTS.define({ scoped: true, read: id => ${withTopicViews} ? HL.members.filter(hlWorksHere(id)) : [] });
     function fixtureTopicAt(index) { return [...HL.topics.values()][index]; }
     function fixtureTopicPages() {
       const topics = [...HL.topics.values()];
@@ -14414,6 +14414,7 @@ test('files of a topic on another host show what it opens at the time, and ask f
       ENGINE_PARTS.tabVisible = () => [];
       globalThis.__roots = ${JSON.stringify(roots)}; globalThis.__asked = [];
       hlFetch = async (_method, url) => {
+        if (url.endsWith('/ops')) return { ops: ['files.roots', 'files.list', 'files.read'], reachable: true };
         if (url.endsWith('/roots')) return __roots.slice();
         if (url.includes('/files?')) {
           const query = new URLSearchParams(url.slice(url.indexOf('?') + 1)), root = query.get('root'), dir = query.get('dir') || '';
@@ -14425,6 +14426,7 @@ test('files of a topic on another host show what it opens at the time, and ask f
       };
       render = () => {};
     `);
+    await run("HL_TOPIC_OPS.load('share:f1/topic/top_far')");
     run(`store.set('reading-file:share:f1/topic/top_far', ${JSON.stringify(last)})`);
     mountConsolePlugin(nav, 'works');
     run("hlMainReset('share:f1/topic/top_far'); hlPanelApplyTopic('share:f1/topic/top_far');");
@@ -26473,8 +26475,7 @@ test('relative time uses lightweight data-tick updates with zero 60s full-page s
 });
 
 /* What a page asks of the host about a topic on another host, answered from `ops` (undefined: not answered yet). */
-function heldTopic(ops?: { ops: string[] | null; reachable: boolean }) {
-  const nav = consoleNav(true);
+function heldTopic(ops?: { ops: string[] | null; reachable: boolean }, nav = consoleNav(true)) {
   nav.load('pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js');
   nav.run(`
     globalThis.asked = [];
@@ -26493,6 +26494,22 @@ function heldTopic(ops?: { ops: string[] | null; reachable: boolean }) {
   `);
   return nav;
 }
+
+test('the remote recipient endpoint takes a single encoded topic and a chat-only grant never fetches works or roots', async () => {
+  const nav = heldTopic({ ops: ['channel.messages', 'channel.send'], reachable: true }, consoleNav(true, new Map(), [], true));
+  const { run } = nav;
+  await run("Promise.all([HL_TOPIC_OPS.load(HL.topic.id), HL_RECIPIENTS.load(HL.topic.id)])");
+  mountConsolePlugin(nav, 'works');
+  run("VM['plugin:works/hlWorksOverview']()");
+  await flushConsolePromises();
+  const paths = () => JSON.parse(String(run('JSON.stringify(asked.map((r) => r[1]))'))) as string[];
+  assert.ok(paths().includes('/api/topics/share%3Af1%2Ftopic%2Ftop_far/recipients'));
+  assert.deepEqual(paths().filter((path) => /\/(works|roots)$/.test(path)), []);
+  corePush(nav, 'topic.ops', { op: 'replace', scope: 'share:f1/topic/top_far', items: [{ ops: ['channel.messages', 'works.list'], reachable: true }] });
+  run("VM['plugin:works/hlWorksOverview']()");
+  await flushConsolePromises();
+  assert.ok(paths().includes('/api/topics/share%3Af1%2Ftopic%2Ftop_far/works'));
+});
 
 test('one answer says what can be done on a topic, and why not', async () => {
   const nav = heldTopic({ ops: ['channel.send'], reachable: true });

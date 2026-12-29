@@ -16,7 +16,7 @@ export default function (ui) {
   overview.hold(function (id) { return id === ui.topic()?.id && ui.shown('overview'); });
   overview.on(function (_items, _change, id) { if (id === ui.topic()?.id) ui.render('hlWorksOverview'); });
   function overviewItems(id) {
-    if (!id) return null;
+    if (!id || ui.away(id) && ui.cant(id, 'works.list')) return null;
     const items = overview.list(id);
     return overview.ready(id) ? items : null;
   }
@@ -366,7 +366,7 @@ export default function (ui) {
   }
 
   function fetchRoots(topicId) {
-    if (!topicId) return Promise.resolve([]);
+    if (!topicId || ui.away(topicId) && ui.cant(topicId, 'files.roots')) return Promise.resolve([]);
     if (filesState.topic !== topicId) resetTopic(topicId);
     return roots.load(topicId).then(function () {
       const list = roots.list(topicId);
