@@ -25,19 +25,35 @@ export function createBrowserPool({
   shell,
   here,
   smoke = false,
+  zh = false,
   onDownloadTelemetry,
+  onStateChange,
+  onFocusTopicTab,
 }) {
   let bridge = null;
   let parkWindow = null;
-  let standaloneWindow = null;
-  let standaloneToolbar = null;
   let standaloneTabId = null;
+  let dockedTabId = null;
+  let dockedBounds = null;
+  let dockOpSeq = 0;
+  let activeConsoleTopicId = null;
+  let stateRevision = 0;
+  let stateTimer = null;
+  let stateImmediatePending = false;
+  let lastAgentActivityTs = 0;
+
+  function nextAgentActivityTs() {
+    lastAgentActivityTs = Math.max(Date.now(), lastAgentActivityTs + 1);
+    return lastAgentActivityTs;
+  }
 
   let nextTabId = 1;
   let nextSessionId = 1;
 
   /** tabId -> entry (ONLY shell-registered built-in browser views/popups; NEVER mainWindow). */
   const entries = new Map();
+  /** tabId -> { window, toolbar, toolbarView, handingOff } for standalone / popped-out BaseWindows. */
+  const detachedWindows = new Map();
   /** WebContents -> tabId */
   const wcToTabId = new WeakMap();
   /** browserContextId ('ephemeral-...') -> { partition, topicId, ownerId, session } */
@@ -46,6 +62,154 @@ export function createBrowserPool({
   const wiredSessions = new WeakSet();
   /** Last active Agent tab per topic (consumed by Step 3 workbench focus tracking). */
   const activeAgentTabs = new Map();
+
+  function safeUrl(wc) {
+    try { return wc.isDestroyed() ? '' : String(wc.getURL?.() ?? ''); }
+    catch { return ''; }
+  }
+
+  function safeTitle(wc) {
+    try { return wc.isDestroyed() ? '' : String(wc.getTitle?.() ?? ''); }
+    catch { return ''; }
+  }
+
+  function serializeTab(entry) {
+    const wc = entry.wc;
+    return {
+      tabId: entry.tabId,
+      topicId: entry.topicId ?? null,
+      url: safeUrl(wc),
+      title: safeTitle(wc),
+      loading: Boolean(!wc.isDestroyed() && wc.isLoading?.()),
+      canGoBack: Boolean(!wc.isDestroyed() && wc.navigationHistory?.canGoBack?.()),
+      canGoForward: Boolean(!wc.isDestroyed() && wc.navigationHistory?.canGoForward?.()),
+      origin: entry.origin,
+      adoptedByHuman: Boolean(entry.adoptedByHuman),
+      ephemeral: Boolean(entry.ephemeral),
+      mode: entry.mode,
+      isPopup: Boolean(entry.popupWin),
+      popupOf: entry.popupOf ?? null,
+      popupVisible: Boolean(entry.popupWin && !entry.popupWin.isDestroyed() && entry.popupWin.isVisible?.()),
+      devToolsOpen: Boolean(entry.devToolsOpen),
+      activeAgent: Boolean(entry.topicId && activeAgentTabs.get(entry.topicId) === entry.tabId),
+      lastAgentActivityAt: entry.lastAgentActivityAt || 0,
+    };
+  }
+
+  function getStateSnapshot() {
+    const tabs = [];
+    for (const entry of entries.values()) {
+      if ((!entry.view && !entry.popupWin) || entry.wc.isDestroyed()) continue;
+      tabs.push(serializeTab(entry));
+    }
+    return {
+      revision: stateRevision,
+      dockedTabId,
+      activeAgentTabs: Object.fromEntries(activeAgentTabs),
+      tabs,
+    };
+  }
+
+  function flushState() {
+    if (stateTimer) {
+      clearTimeout(stateTimer);
+      stateTimer = null;
+    }
+    stateImmediatePending = false;
+    stateRevision++;
+    onStateChange?.(getStateSnapshot());
+  }
+
+  function emitState(immediate = false) {
+    if (!onStateChange) return;
+    if (immediate) {
+      if (stateTimer) {
+        clearTimeout(stateTimer);
+        stateTimer = null;
+      }
+      if (stateImmediatePending) return;
+      stateImmediatePending = true;
+      queueMicrotask(() => {
+        if (!stateImmediatePending) return;
+        flushState();
+      });
+      return;
+    }
+    if (stateImmediatePending || stateTimer) return;
+    stateTimer = setTimeout(flushState, 24);
+    stateTimer.unref?.();
+  }
+
+  function pushDetachedToolbarState(tabId) {
+    const rec = detachedWindows.get(tabId);
+    const entry = entries.get(tabId);
+    if (!rec || !entry || rec.toolbar.isDestroyed() || entry.wc.isDestroyed()) return;
+    const contents = entry.wc;
+    rec.toolbar.send('browser:state', {
+      url: safeUrl(contents),
+      title: safeTitle(contents),
+      loading: Boolean(contents.isLoading?.()),
+      back: Boolean(contents.navigationHistory?.canGoBack?.()),
+      forward: Boolean(contents.navigationHistory?.canGoForward?.()),
+      hasTopic: Boolean(entry.topicId),
+      canDock: Boolean(entry.topicId || activeConsoleTopicId),
+      devToolsOpen: Boolean(entry.devToolsOpen),
+      ephemeral: Boolean(entry.ephemeral),
+      zh: Boolean(zh),
+    });
+  }
+
+  function refreshAllDetachedToolbars() {
+    for (const tabId of detachedWindows.keys()) pushDetachedToolbarState(tabId);
+  }
+
+  function closeDetachedWindowOnly(tabId) {
+    const rec = detachedWindows.get(tabId);
+    if (!rec) return false;
+    rec.handingOff = true;
+    detachedWindows.delete(tabId);
+    if (standaloneTabId === tabId) standaloneTabId = null;
+    const entry = entries.get(tabId);
+    if (entry?.view && !rec.window.isDestroyed()) {
+      try { rec.window.contentView.removeChildView(entry.view); } catch {}
+      if (entry.containerWindow === rec.window) entry.containerWindow = null;
+    }
+    if (!rec.toolbar.isDestroyed()) {
+      try { rec.toolbar.close(); } catch {}
+    }
+    if (!rec.window.isDestroyed()) {
+      try { rec.window.close(); } catch {}
+    }
+    return true;
+  }
+
+  function normalizeBounds(bounds, hostWindow) {
+    const content = hostWindow?.getContentBounds?.() ?? { width: 1280, height: 800 };
+    const maxW = Math.max(0, Math.round(Number(content.width) || 0));
+    const maxH = Math.max(0, Math.round(Number(content.height) || 0));
+    const rawX = Number(bounds?.x);
+    const rawY = Number(bounds?.y);
+    const rawW = Number(bounds?.width);
+    const rawH = Number(bounds?.height);
+    if (![rawX, rawY, rawW, rawH].every(Number.isFinite)) return null;
+    const x = Math.max(0, Math.min(maxW, Math.round(rawX)));
+    const y = Math.max(0, Math.min(maxH, Math.round(rawY)));
+    const width = Math.max(0, Math.min(maxW - x, Math.round(rawW)));
+    const height = Math.max(0, Math.min(maxH - y, Math.round(rawH)));
+    return { x, y, width, height };
+  }
+
+  function normalizeUserUrl(raw) {
+    const text = String(raw ?? '').trim();
+    if (!text) return null;
+    if (text === 'about:blank') return 'about:blank';
+    let candidate = text;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+      const local = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(candidate);
+      candidate = (local ? 'http://' : 'https://') + candidate;
+    }
+    return isWebUrl(candidate) ? candidate : null;
+  }
 
   function ensureParkWindow() {
     if (parkWindow && !parkWindow.isDestroyed()) return parkWindow;
@@ -153,6 +317,10 @@ export function createBrowserPool({
     if (!entry.view) return;
     const park = ensureParkWindow();
     removeFromContainer(entry);
+    if (dockedTabId === entry.tabId) {
+      dockedTabId = null;
+      dockedBounds = null;
+    }
     park.contentView.addChildView(entry.view);
     entry.containerWindow = park;
     entry.view.setBounds({ x: 0, y: 0, width: 1280, height: 800 });
@@ -190,8 +358,10 @@ export function createBrowserPool({
     const noteHumanInput = () => {
       if (entry.mode === 'parked') return;
       entry.lastHumanInputAt = Date.now();
+      const wasAdopted = entry.adoptedByHuman;
       // Ephemeral (isolatedContext: true) tabs are NEVER adopted for persistent retention.
       if (!entry.ephemeral) entry.adoptedByHuman = true;
+      if (entry.adoptedByHuman !== wasAdopted) emitState();
     };
 
     // Electron delivers keyboard events on `before-input-event` and mouse events on `before-mouse-event`.
@@ -250,21 +420,57 @@ export function createBrowserPool({
         containerWindow: null,
         pendingCdpInputs: [],
         lastHumanInputAt: 0,
+        lastAgentActivityAt: entry.origin === 'agent' ? nextAgentActivityTs() : 0,
+        devToolsOpen: false,
         debuggerWired: false,
         attachPromise: null,
         attachGeneration: 0,
       };
       entries.set(popupEntry.tabId, popupEntry);
       wireWebContents(popupEntry);
+      emitState(true);
       if (popupEntry.topicId && bridge?.hasAutoAttachForTopic?.(popupEntry.topicId)) {
         void attachTab(popupEntry).catch(() => {});
       }
     });
 
+    if (entry.view || entry.popupWin) {
+      const onNavEvent = () => {
+        if (entry.view) pushDetachedToolbarState(entry.tabId);
+        emitState();
+      };
+      for (const evt of ['did-navigate', 'did-navigate-in-page', 'page-title-updated', 'did-start-loading', 'did-stop-loading']) {
+        wc.on(evt, onNavEvent);
+      }
+      wc.on('devtools-opened', () => {
+        entry.devToolsOpen = true;
+        if (entry.view) pushDetachedToolbarState(entry.tabId);
+        emitState(true);
+      });
+      wc.on('devtools-closed', () => {
+        entry.devToolsOpen = false;
+        if (entry.view) pushDetachedToolbarState(entry.tabId);
+        emitState(true);
+      });
+    }
+    if (entry.popupWin) {
+      entry.popupWin.on?.('show', () => emitState(true));
+      entry.popupWin.on?.('hide', () => emitState(true));
+    }
+
     wc.once('destroyed', () => {
       detachEntry(entry);
+      if (dockedTabId === entry.tabId) {
+        dockedTabId = null;
+        dockedBounds = null;
+      }
+      if (entry.topicId && activeAgentTabs.get(entry.topicId) === entry.tabId) {
+        activeAgentTabs.delete(entry.topicId);
+      }
       entries.delete(entry.tabId);
       if (standaloneTabId === entry.tabId) standaloneTabId = null;
+      if (detachedWindows.has(entry.tabId)) closeDetachedWindowOnly(entry.tabId);
+      emitState(true);
     });
   }
 
@@ -361,6 +567,8 @@ export function createBrowserPool({
       containerWindow: null,
       pendingCdpInputs: [],
       lastHumanInputAt: 0,
+      lastAgentActivityAt: origin === 'agent' ? nextAgentActivityTs() : 0,
+      devToolsOpen: false,
       debuggerWired: false,
       attachPromise: null,
       attachGeneration: 0,
@@ -371,12 +579,22 @@ export function createBrowserPool({
     if (mode === 'parked') parkEntry(entry);
     // Always call loadURL (even for about:blank) so Electron 45 initializes a renderer/frame tree immediately.
     void entry.wc.loadURL(url || 'about:blank').catch(() => {});
+    if (origin === 'agent' && topicId) activeAgentTabs.set(topicId, entry.tabId);
+    emitState(true);
     return entry;
   }
 
   function closeTab(entry) {
     if (!entry) return;
+    if (detachedWindows.has(entry.tabId)) closeDetachedWindowOnly(entry.tabId);
     removeFromContainer(entry);
+    if (dockedTabId === entry.tabId) {
+      dockedTabId = null;
+      dockedBounds = null;
+    }
+    if (entry.topicId && activeAgentTabs.get(entry.topicId) === entry.tabId) {
+      activeAgentTabs.delete(entry.topicId);
+    }
     detachEntry(entry);
     entries.delete(entry.tabId);
     if (entry.popupWin && !entry.popupWin.isDestroyed()) {
@@ -385,6 +603,7 @@ export function createBrowserPool({
       try { if (entry.wc.debugger.isAttached()) entry.wc.debugger.detach(); } catch {}
       entry.wc.close();
     }
+    emitState(true);
   }
 
   function closeAgentTabsForTopic(topicId) {
@@ -469,138 +688,405 @@ export function createBrowserPool({
     return ctx.session;
   }
 
+  function attachEntryToDetachedWindow(entry) {
+    if (!entry?.view || entry.wc.isDestroyed()) return null;
+    const existing = detachedWindows.get(entry.tabId);
+    if (existing && !existing.window.isDestroyed()) {
+      if (!smoke) {
+        existing.window.show();
+        existing.window.focus();
+      }
+      return existing;
+    }
+    if (dockedTabId === entry.tabId) {
+      dockedTabId = null;
+      dockedBounds = null;
+    }
+    removeFromContainer(entry);
+    const isWin = process.platform === 'win32';
+    const win = new BaseWindow({
+      width: 1280,
+      height: 860,
+      title: safeTitle(entry.wc) || 'Hostlet',
+      show: !smoke,
+      ...(smoke && isWin ? { x: 0, y: 0, skipTaskbar: true, focusable: false, opacity: 0 } : {}),
+    });
+    const toolbarView = new WebContentsView({
+      webPreferences: {
+        preload: join(here, 'browser', 'toolbar-preload.cjs'),
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+      },
+    });
+    const rec = { window: win, toolbar: toolbarView.webContents, toolbarView, handingOff: false };
+    detachedWindows.set(entry.tabId, rec);
+    win.contentView.addChildView(toolbarView);
+    win.contentView.addChildView(entry.view);
+    entry.containerWindow = win;
+    entry.mode = 'window';
+    const BAR = 44;
+    const layout = () => {
+      if (win.isDestroyed()) return;
+      const { width, height } = win.getContentBounds();
+      toolbarView.setBounds({ x: 0, y: 0, width, height: BAR });
+      entry.view.setBounds({ x: 0, y: BAR, width, height: Math.max(0, height - BAR) });
+    };
+    layout();
+    win.on('resize', layout);
+    toolbarView.webContents.on('did-finish-load', () => pushDetachedToolbarState(entry.tabId));
+    win.on('closed', () => {
+      const current = detachedWindows.get(entry.tabId);
+      if (current === rec) detachedWindows.delete(entry.tabId);
+      if (standaloneTabId === entry.tabId && !rec.handingOff) standaloneTabId = null;
+      if (!toolbarView.webContents.isDestroyed()) {
+        try { toolbarView.webContents.close(); } catch {}
+      }
+      if (!rec.handingOff) {
+        closeTab(entry);
+      }
+    });
+    void toolbarView.webContents.loadFile(join(here, 'browser', 'toolbar.html'));
+    if (smoke && isWin) {
+      win.setIgnoreMouseEvents?.(true);
+      win.showInactive?.();
+    } else if (!smoke) {
+      win.show();
+      win.focus();
+    }
+    emitState(true);
+    return rec;
+  }
+
   /**
-   * Standalone human built-in browser window (preserved cleanly until Step 3 embeds into ws.preview).
-   * Registered with topicId: null so it is strictly invisible to all Agents.
+   * Standalone non-topic built-in browser window (opened from non-topic pages like Settings/Kanban).
+   * Registered with topicId: null so it is strictly invisible to all Agents until explicitly moved into a topic.
    */
   function openStandaloneView(address) {
-    if (!isWebUrl(address)) return;
-    if (!standaloneWindow || standaloneWindow.isDestroyed()) {
-      const isWin = process.platform === 'win32';
-      standaloneWindow = new BaseWindow({
-        width: 1280,
-        height: 860,
-        title: 'Hostlet',
-        show: !smoke,
-        ...(smoke && isWin ? { x: 0, y: 0, skipTaskbar: true, focusable: false, opacity: 0 } : {}),
-      });
-      const toolbar = new WebContentsView({
-        webPreferences: {
-          preload: join(here, 'browser', 'toolbar-preload.cjs'),
-          contextIsolation: true,
-          sandbox: true,
-          nodeIntegration: false,
-        },
-      });
-      const entry = createTab({ url: 'about:blank', topicId: null, origin: 'human', mode: 'window' });
-      standaloneTabId = entry.tabId;
-      standaloneToolbar = toolbar.webContents;
-      standaloneWindow.contentView.addChildView(toolbar);
-      standaloneWindow.contentView.addChildView(entry.view);
-      entry.containerWindow = standaloneWindow;
-      const BAR = 44;
-      const layout = () => {
-        if (!standaloneWindow || standaloneWindow.isDestroyed()) return;
-        const { width, height } = standaloneWindow.getContentBounds();
-        toolbar.setBounds({ x: 0, y: 0, width, height: BAR });
-        entry.view.setBounds({ x: 0, y: BAR, width, height: Math.max(0, height - BAR) });
-      };
-      layout();
-      standaloneWindow.on('resize', layout);
-      const contents = entry.wc;
-      const pushState = () => {
-        if (toolbar.webContents.isDestroyed() || contents.isDestroyed()) return;
-        toolbar.webContents.send('browser:state', {
-          url: contents.getURL(),
-          title: contents.getTitle(),
-          loading: contents.isLoading(),
-          back: contents.navigationHistory.canGoBack(),
-          forward: contents.navigationHistory.canGoForward(),
-        });
-      };
-      for (const evt of ['did-navigate', 'did-navigate-in-page', 'page-title-updated', 'did-start-loading', 'did-stop-loading']) {
-        contents.on(evt, pushState);
+    const targetUrl = normalizeUserUrl(address);
+    if (!targetUrl) return null;
+    const existingEntry = standaloneTabId != null ? entries.get(standaloneTabId) : null;
+    const existingRec = existingEntry ? detachedWindows.get(existingEntry.tabId) : null;
+    if (existingEntry && existingRec && !existingRec.window.isDestroyed() && !existingEntry.wc.isDestroyed()) {
+      existingEntry.lastHumanInputAt = Date.now();
+      void existingEntry.wc.loadURL(targetUrl).catch(() => {});
+      if (!smoke) {
+        existingRec.window.show();
+        existingRec.window.focus();
       }
-      standaloneWindow.on('closed', () => {
-        if (!toolbar.webContents.isDestroyed()) toolbar.webContents.close();
-        closeTab(entry);
-        standaloneWindow = null;
-        standaloneToolbar = null;
-        standaloneTabId = null;
-      });
-      void toolbar.webContents.loadFile(join(here, 'browser', 'toolbar.html'));
-      void contents.loadURL(address);
-      if (smoke && isWin) {
-        standaloneWindow.setIgnoreMouseEvents?.(true);
-        standaloneWindow.showInactive?.();
+      emitState();
+      return { ok: true, tabId: existingEntry.tabId, mode: 'window' };
+    }
+    const entry = createTab({ url: targetUrl, topicId: null, origin: 'human', mode: 'window' });
+    standaloneTabId = entry.tabId;
+    attachEntryToDetachedWindow(entry);
+    return { ok: true, tabId: entry.tabId, mode: 'window' };
+  }
+
+  function popOutTab(tabId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false, error: 'Unknown tab' };
+    if (entry.popupWin) {
+      if (entry.popupWin.isDestroyed()) return { ok: false, error: 'Popup closed' };
+      markHumanInteraction(entry.tabId);
+      if (!smoke) {
+        entry.popupWin.show?.();
+        entry.popupWin.focus?.();
       }
+      emitState(true);
+      return { ok: true, tabId: entry.tabId, mode: 'popup', visible: Boolean(entry.popupWin.isVisible?.() ?? !smoke) };
+    }
+    if (!entry.view) return { ok: false, error: 'Unknown tab' };
+    dockOpSeq++;
+    markHumanInteraction(entry.tabId);
+    attachEntryToDetachedWindow(entry);
+    pushDetachedToolbarState(entry.tabId);
+    return { ok: true, tabId: entry.tabId, mode: 'window' };
+  }
+
+  function dockBackTab(tabId, targetTopicId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry?.view || entry.wc.isDestroyed()) return { ok: false, error: 'Unknown tab' };
+    const nextTopic = typeof targetTopicId === 'string' && targetTopicId ? targetTopicId : null;
+    if (!entry.topicId && nextTopic) {
+      entry.topicId = nextTopic;
+      if (!entry.ephemeral) entry.adoptedByHuman = true;
+      if (bridge?.hasAutoAttachForTopic?.(entry.topicId)) {
+        void attachTab(entry).catch(() => {});
+      }
+    }
+    if (!entry.topicId) return { ok: false, error: 'No target topic' };
+    closeDetachedWindowOnly(entry.tabId);
+    parkEntry(entry);
+    emitState(true);
+    onFocusTopicTab?.({ topicId: entry.topicId, tabId: entry.tabId });
+    return { ok: true, tabId: entry.tabId, topicId: entry.topicId, mode: 'parked' };
+  }
+
+  function openTab({ url = 'about:blank', topicId = null } = {}) {
+    const targetUrl = normalizeUserUrl(url);
+    if (!targetUrl) return { ok: false, error: 'Blocked or invalid URL' };
+    const normalizedTopic = typeof topicId === 'string' && topicId ? topicId : null;
+    if (!normalizedTopic) return openStandaloneView(targetUrl);
+    const entry = createTab({ url: targetUrl, topicId: normalizedTopic, origin: 'human', mode: 'parked' });
+    if (bridge?.hasAutoAttachForTopic?.(normalizedTopic)) {
+      void attachTab(entry).catch(() => {});
+    }
+    return { ok: true, tabId: entry.tabId, topicId: normalizedTopic, mode: 'parked' };
+  }
+
+  function navigateTab(tabId, rawUrl) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false, error: 'Unknown tab' };
+    const targetUrl = normalizeUserUrl(rawUrl);
+    if (!targetUrl) return { ok: false, error: 'Blocked or invalid URL' };
+    markHumanInteraction(entry.tabId);
+    void entry.wc.loadURL(targetUrl).catch(() => {});
+    return { ok: true, tabId: entry.tabId, url: targetUrl };
+  }
+
+  function goBackTab(tabId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false };
+    markHumanInteraction(entry.tabId);
+    entry.wc.navigationHistory?.goBack?.();
+    return { ok: true };
+  }
+
+  function goForwardTab(tabId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false };
+    markHumanInteraction(entry.tabId);
+    entry.wc.navigationHistory?.goForward?.();
+    return { ok: true };
+  }
+
+  function reloadTab(tabId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false };
+    markHumanInteraction(entry.tabId);
+    if (entry.wc.isLoading?.()) entry.wc.stop?.();
+    else entry.wc.reload?.();
+    return { ok: true };
+  }
+
+  function openInNormalTab(tabId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false, error: 'Unknown tab' };
+    const currentUrl = safeUrl(entry.wc);
+    const url = isWebUrl(currentUrl) ? currentUrl : 'about:blank';
+    const created = createTab({ url, topicId: entry.topicId ?? null, origin: 'human', mode: 'parked' });
+    if (created.topicId && bridge?.hasAutoAttachForTopic?.(created.topicId)) {
+      void attachTab(created).catch(() => {});
+    }
+    return { ok: true, tabId: created.tabId, topicId: created.topicId, mode: 'parked' };
+  }
+
+  function toggleDevTools(tabId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false };
+    if (entry.wc.isDevToolsOpened?.()) {
+      entry.wc.closeDevTools?.();
+      entry.devToolsOpen = false;
     } else {
-      const entry = standaloneTabId != null ? entries.get(standaloneTabId) : null;
-      if (entry && !entry.wc.isDestroyed()) {
-        entry.lastHumanInputAt = Date.now();
-        void entry.wc.loadURL(address);
+      entry.wc.openDevTools?.({ mode: 'detach' });
+      entry.devToolsOpen = true;
+    }
+    pushDetachedToolbarState(entry.tabId);
+    emitState(true);
+    return { ok: true, open: entry.devToolsOpen };
+  }
+
+  function openTabExternal(tabId) {
+    const entry = entries.get(Number(tabId));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false };
+    const url = safeUrl(entry.wc);
+    if (!isWebUrl(url)) return { ok: false };
+    void shell.openExternal(url);
+    return { ok: true };
+  }
+
+  function dockTab(tabId, hostWindow, bounds) {
+    const entry = entries.get(Number(tabId));
+    if (!entry?.view || entry.wc.isDestroyed() || !hostWindow || hostWindow.isDestroyed()) {
+      return { ok: false, error: 'Cannot dock tab' };
+    }
+    if (!entry.topicId) {
+      return { ok: false, error: 'Cannot dock non-topic tab without adopting into a topic' };
+    }
+    if (entry.mode === 'window') {
+      return { ok: false, error: 'Tab is popped out in a standalone window' };
+    }
+    const clamped = normalizeBounds(bounds, hostWindow);
+    if (!clamped) return { ok: false, error: 'Invalid bounds' };
+    dockOpSeq++;
+    if (dockedTabId != null && dockedTabId !== entry.tabId) {
+      const prev = entries.get(dockedTabId);
+      if (prev && prev.mode === 'docked') parkEntry(prev);
+    }
+    if (entry.containerWindow !== hostWindow) {
+      removeFromContainer(entry);
+      hostWindow.contentView.addChildView(entry.view);
+      entry.containerWindow = hostWindow;
+    }
+    entry.view.setBounds(clamped);
+    const changed = entry.mode !== 'docked' || dockedTabId !== entry.tabId;
+    entry.mode = 'docked';
+    dockedTabId = entry.tabId;
+    dockedBounds = clamped;
+    if (changed) emitState(true);
+    return { ok: true, tabId: entry.tabId, bounds: clamped };
+  }
+
+  function setDockedBounds(tabId, hostWindow, bounds) {
+    const entry = entries.get(Number(tabId));
+    if (!entry?.view || entry.wc.isDestroyed() || !hostWindow || hostWindow.isDestroyed()) {
+      return { ok: false };
+    }
+    if (dockedTabId !== entry.tabId || entry.containerWindow !== hostWindow || entry.mode !== 'docked') {
+      return dockTab(entry.tabId, hostWindow, bounds);
+    }
+    const clamped = normalizeBounds(bounds, hostWindow);
+    if (!clamped) return { ok: false };
+    if (
+      dockedBounds
+      && dockedBounds.x === clamped.x
+      && dockedBounds.y === clamped.y
+      && dockedBounds.width === clamped.width
+      && dockedBounds.height === clamped.height
+    ) {
+      return { ok: true, tabId: entry.tabId, bounds: clamped };
+    }
+    entry.view.setBounds(clamped);
+    dockedBounds = clamped;
+    return { ok: true, tabId: entry.tabId, bounds: clamped };
+  }
+
+  function parkDockedTab(tabId = null) {
+    dockOpSeq++;
+    const targetId = tabId != null ? Number(tabId) : dockedTabId;
+    if (targetId == null) return { ok: true, parked: false };
+    const entry = entries.get(targetId);
+    if (!entry || entry.mode !== 'docked') return { ok: true, parked: false };
+    parkEntry(entry);
+    emitState(true);
+    return { ok: true, parked: true, tabId: targetId };
+  }
+
+  async function freezeDockedTab(tabId = null) {
+    const targetId = tabId != null ? Number(tabId) : dockedTabId;
+    const target = targetId != null ? entries.get(targetId) : null;
+    if (!target || target.mode !== 'docked' || target.wc.isDestroyed()) {
+      return { ok: true, image: null };
+    }
+    const mySeq = ++dockOpSeq;
+    let image = null;
+    try {
+      if (typeof target.wc.capturePage === 'function') {
+        const img = await Promise.race([
+          target.wc.capturePage(),
+          new Promise((resolve) => setTimeout(() => resolve(null), 250)),
+        ]);
+        if (img && (typeof img.isEmpty !== 'function' || !img.isEmpty())) {
+          const dataUrl = img.toDataURL?.();
+          if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) image = dataUrl;
+        }
       }
+    } catch {
+      image = null;
     }
-    if (!smoke) {
-      standaloneWindow.show();
-      standaloneWindow.focus();
+    if (dockOpSeq !== mySeq) {
+      return { ok: true, tabId: target.tabId, image: null, superseded: true };
     }
+    if (!target.wc.isDestroyed() && target.mode === 'docked') {
+      parkEntry(target);
+      emitState(true);
+    }
+    return { ok: true, tabId: target.tabId, image };
+  }
+
+  function recordAgentActivity(entry, { activate = false } = {}) {
+    if (!entry || !entry.topicId || entry.wc.isDestroyed()) return;
+    const prevActive = activeAgentTabs.get(entry.topicId);
+    entry.lastAgentActivityAt = nextAgentActivityTs();
+    if (activate) activeAgentTabs.set(entry.topicId, entry.tabId);
+    const activeChanged = activate && prevActive !== entry.tabId;
+    emitState(activeChanged);
+  }
+
+  function setActiveConsoleTopic(topicId) {
+    const next = typeof topicId === 'string' && topicId ? topicId : null;
+    if (next === activeConsoleTopicId) return { ok: true, topicId: next };
+    activeConsoleTopicId = next;
+    refreshAllDetachedToolbars();
+    return { ok: true, topicId: next };
   }
 
   function handleToolbarCommand(sender, command, value) {
-    if (!standaloneToolbar || sender !== standaloneToolbar) return;
-    const entry = standaloneTabId != null ? entries.get(standaloneTabId) : null;
-    if (!entry || entry.wc.isDestroyed()) return;
-    const contents = entry.wc;
-    entry.lastHumanInputAt = Date.now();
-    if (command === 'back') contents.navigationHistory.goBack();
-    else if (command === 'forward') contents.navigationHistory.goForward();
-    else if (command === 'reload') {
-      if (contents.isLoading()) contents.stop();
-      else contents.reload();
-    } else if (command === 'go') {
-      const text = String(value ?? '').trim();
-      const address = /^[a-z]+:\/\//i.test(text) ? text : `https://${text}`;
-      if (isWebUrl(address)) void contents.loadURL(address);
-    } else if (command === 'external' && isWebUrl(contents.getURL())) {
-      void shell.openExternal(contents.getURL());
+    let targetTabId = null;
+    for (const [tabId, rec] of detachedWindows.entries()) {
+      if (rec.toolbar === sender) {
+        targetTabId = tabId;
+        break;
+      }
     }
+    if (targetTabId == null) return;
+    const entry = entries.get(targetTabId);
+    if (!entry || entry.wc.isDestroyed()) return;
+    if (command === 'back') goBackTab(targetTabId);
+    else if (command === 'forward') goForwardTab(targetTabId);
+    else if (command === 'reload') reloadTab(targetTabId);
+    else if (command === 'go') navigateTab(targetTabId, value);
+    else if (command === 'external') openTabExternal(targetTabId);
+    else if (command === 'devtools') toggleDevTools(targetTabId);
+    else if (command === 'dock') dockBackTab(targetTabId, entry.topicId || activeConsoleTopicId);
   }
 
   function getStandaloneRefs() {
     const entry = standaloneTabId != null ? entries.get(standaloneTabId) : null;
-    return { window: standaloneWindow, page: entry?.wc ?? null, toolbar: standaloneToolbar };
+    const rec = entry ? detachedWindows.get(entry.tabId) : null;
+    return { window: rec?.window ?? null, page: entry?.wc ?? null, toolbar: rec?.toolbar ?? null };
   }
 
   function markHumanInteraction(tabId) {
-    const entry = entries.get(tabId);
+    const entry = entries.get(Number(tabId));
     if (!entry) return false;
     entry.lastHumanInputAt = Date.now();
+    const wasAdopted = entry.adoptedByHuman;
     if (!entry.ephemeral) entry.adoptedByHuman = true;
+    if (entry.adoptedByHuman !== wasAdopted) emitState();
     return true;
   }
 
   function attachViewToHostWindow(tabId, hostWindow, bounds = { x: 0, y: 0, width: 1280, height: 800 }, mode = 'docked') {
-    const entry = entries.get(tabId);
+    if (mode === 'docked') return dockTab(tabId, hostWindow, bounds).ok;
+    const entry = entries.get(Number(tabId));
     if (!entry?.view || !hostWindow || hostWindow.isDestroyed()) return false;
     removeFromContainer(entry);
     hostWindow.contentView.addChildView(entry.view);
     entry.containerWindow = hostWindow;
     entry.view.setBounds(bounds);
     entry.mode = mode;
+    emitState(true);
     return true;
   }
 
   function parkTab(tabId) {
-    const entry = entries.get(tabId);
+    const entry = entries.get(Number(tabId));
     if (!entry?.view) return false;
     parkEntry(entry);
+    emitState(true);
     return true;
   }
 
   function dispose() {
+    if (stateTimer) {
+      clearTimeout(stateTimer);
+      stateTimer = null;
+    }
+    stateImmediatePending = false;
     for (const ctxId of [...ephemerals.keys()]) disposeSingleEphemeral(ctxId);
-    if (standaloneWindow && !standaloneWindow.isDestroyed()) standaloneWindow.close();
+    for (const tabId of [...detachedWindows.keys()]) closeDetachedWindowOnly(tabId);
     for (const entry of [...entries.values()]) closeTab(entry);
     if (parkWindow && !parkWindow.isDestroyed()) parkWindow.destroy();
     parkWindow = null;
@@ -648,8 +1134,9 @@ export function createBrowserPool({
     closeTab,
     closeAgentTabsForTopic,
     activateTab(entry) {
-      if (entry?.topicId) activeAgentTabs.set(entry.topicId, entry.tabId);
+      if (entry?.topicId) recordAgentActivity(entry, { activate: true });
     },
+    recordAgentActivity,
     createEphemeralContext,
     disposeEphemeralContext,
     disposeEphemeralsForTopic,
@@ -687,17 +1174,34 @@ export function createBrowserPool({
     setActiveAgentTab(topicId, tabId) {
       if (tabId == null) activeAgentTabs.delete(topicId);
       else activeAgentTabs.set(topicId, tabId);
+      emitState(true);
     },
     getActiveAgentTab(topicId) {
       return activeAgentTabs.get(topicId) ?? null;
     },
+    getStateSnapshot,
+    setActiveConsoleTopic,
     openStandaloneView,
+    openTab,
+    navigateTab,
+    goBackTab,
+    goForwardTab,
+    reloadTab,
+    popOutTab,
+    dockBackTab,
+    openInNormalTab,
+    toggleDevTools,
+    openTabExternal,
+    dockTab,
+    setDockedBounds,
+    parkDockedTab,
+    freezeDockedTab,
     handleToolbarCommand,
     getStandaloneRefs,
     markHumanInteraction,
     attachViewToHostWindow,
     parkTab,
-    getEntry(tabId) { return entries.get(tabId) ?? null; },
+    getEntry(tabId) { return entries.get(Number(tabId)) ?? null; },
     dispose,
   };
 }

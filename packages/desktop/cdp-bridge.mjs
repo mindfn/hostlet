@@ -283,7 +283,7 @@ export function createCdpBridge({
       }
 
       case 'Target.createTarget': {
-        const url = params.url ?? 'about:blank';
+        const url = typeof params.url === 'string' && params.url.trim() ? params.url : 'about:blank';
         const browserContextId = params.browserContextId ?? null;
         if (browserContextId) {
           // Verify ephemeral context belongs to this session's bound topicId.
@@ -296,6 +296,8 @@ export function createCdpBridge({
           origin: 'agent',
           mode: 'parked',
         });
+        if (pool.recordAgentActivity) pool.recordAgentActivity(entry, { activate: true });
+        else await pool.activateTab?.(entry);
         state.pendingAttachCount++;
         try {
           await pool.attachTab(entry);
@@ -404,6 +406,16 @@ export function createCdpBridge({
     // Runtime.executionContextCreated (Playwright attaches its Runtime listener inside getFrameTree.then).
     if (method === 'Runtime.enable' && state.frameTreePending?.has(sessionId)) {
       await state.frameTreePending.get(sessionId);
+    }
+
+    if (method === 'Page.bringToFront' && !childSessionId) {
+      if (pool.recordAgentActivity) pool.recordAgentActivity(entry, { activate: true });
+      else await pool.activateTab?.(entry);
+      return {};
+    }
+
+    if (method === 'Page.navigate' || method === 'Page.reload' || method.startsWith('Input.') || method === 'Runtime.evaluate' || method === 'Page.captureScreenshot') {
+      pool.recordAgentActivity?.(entry, { activate: method === 'Page.navigate' });
     }
 
     return await pool.sendTabCommand(entry, method, forwardedParams, childSessionId);

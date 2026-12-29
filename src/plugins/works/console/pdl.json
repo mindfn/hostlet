@@ -441,6 +441,59 @@
       "vm": "plugin:works/hlPreview",
       "blocks": [
         {
+          "type": "tabs",
+          "when": "$.showDesktopTabs",
+          "label": "t:wsWorks.browserTabs",
+          "from": "$.desktopTabs",
+          "item": {
+            "key": "@tabId"
+          },
+          "selected": "@selected",
+          "act": "plugin:works/hlPreviewSelectTab",
+          "args": {
+            "tabId": "@tabId"
+          },
+          "tip": "@tip",
+          "parts": [
+            {
+              "dot": "run",
+              "when": "@agentDot"
+            },
+            {
+              "icon": "eyeoff",
+              "size": "xs",
+              "when": "@ephemeral"
+            },
+            {
+              "icon": "ext",
+              "size": "xs",
+              "when": "@poppedOut"
+            },
+            {
+              "text": "@label"
+            }
+          ],
+          "close": {
+            "type": "button",
+            "iconOnly": true,
+            "size": "xs",
+            "icon": "close",
+            "label": "t:common.close",
+            "act": "plugin:works/hlPreviewCloseTab",
+            "args": {
+              "tabId": "@tabId"
+            }
+          },
+          "after": {
+            "type": "button",
+            "iconOnly": true,
+            "size": "xs",
+            "icon": "plus",
+            "label": "t:hl.preview.newTab",
+            "act": "plugin:works/hlPreviewNew"
+          }
+        },
+        {
           "type": "toolbar",
           "items": [
             {
@@ -495,6 +548,29 @@
             {
               "type": "button",
               "iconOnly": true,
+              "icon": "panel",
+              "label": "t:wsWorks.popOut",
+              "act": "plugin:works/hlPreviewPopOut",
+              "args": {
+                "tabId": "$.activeTabId"
+              },
+              "when": "$.canPopOut"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "code",
+              "label": "t:wsWorks.devTools",
+              "act": "plugin:works/hlPreviewDevTools",
+              "args": {
+                "tabId": "$.activeTabId"
+              },
+              "pressed": "$.devToolsOpen",
+              "when": "$.canDevTools"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
               "icon": "ext",
               "label": "t:hl.pdl.s059",
               "act": "plugin:works/hlPreviewExternal",
@@ -519,14 +595,88 @@
               "iconOnly": true,
               "icon": "plus",
               "label": "t:hl.preview.newTab",
-              "act": "plugin:works/hlPreviewNew"
+              "act": "plugin:works/hlPreviewNew",
+              "when": "!$.showDesktopTabs"
             }
+          ]
+        },
+        {
+          "type": "notice",
+          "tone": "info",
+          "text": "t:wsWorks.pendingPopupNotice",
+          "when": "$.hasPendingPopup",
+          "action": {
+            "type": "button",
+            "label": "t:wsWorks.openPopup",
+            "act": "plugin:works/hlPreviewPopOut",
+            "args": {
+              "tabId": "$.pendingPopupTabId"
+            }
+          }
+        },
+        {
+          "type": "notice",
+          "tone": "info",
+          "text": "t:wsWorks.ephemeralNotice",
+          "when": "$.isEphemeral",
+          "action": {
+            "type": "button",
+            "label": "t:wsWorks.openInNormalTab",
+            "act": "plugin:works/hlPreviewOpenNormal",
+            "args": {
+              "tabId": "$.activeTabId"
+            }
+          }
+        },
+        {
+          "type": "empty",
+          "text": "t:wsWorks.popupNotice",
+          "when": "$.isPopup",
+          "action": {
+            "type": "button",
+            "label": "t:wsWorks.openPopup",
+            "act": "plugin:works/hlPreviewPopOut",
+            "args": {
+              "tabId": "$.activeTabId"
+            }
+          }
+        },
+        {
+          "type": "empty",
+          "text": "t:wsWorks.poppedOutNotice",
+          "when": "$.isPoppedOut",
+          "action": {
+            "type": "button",
+            "label": "t:wsWorks.dockBack",
+            "act": "plugin:works/hlPreviewDockBack",
+            "args": {
+              "tabId": "$.activeTabId"
+            }
+          }
+        },
+        {
+          "type": "empty",
+          "text": "t:wsWorks.desktopEmpty",
+          "when": [
+            "$.desktop",
+            "!$.nativeViewport",
+            "!$.isPoppedOut",
+            "!$.isPopup"
           ]
         },
         {
           "type": "empty",
           "text": "t:hl.pdl.s066",
-          "when": "!$.src"
+          "when": [
+            "!$.desktop",
+            "!$.src"
+          ]
+        },
+        {
+          "type": "component",
+          "use": "nativeViewport",
+          "props": "$.nativeViewport",
+          "when": "$.nativeViewport"
         },
         {
           "type": "frame",
@@ -537,7 +687,10 @@
           "on": {
             "message": "pluginFrameMessage"
           },
-          "when": "$.src"
+          "when": [
+            "$.src",
+            "!$.nativeViewport"
+          ]
         }
       ]
     }
@@ -555,6 +708,32 @@
             "id": "hl.works.overview"
           }
         ]
+      }
+    },
+    {
+      "id": "composer-browser",
+      "anchor": "composer.run.capsules",
+      "at": "inside",
+      "priority": 25,
+      "node": {
+        "vm": "plugin:works/hlBrowserCapsule",
+        "from": "$.items",
+        "item": {
+          "key": "@key",
+          "who": "@who",
+          "live": "@live",
+          "state": [
+            {
+              "text": "@label"
+            }
+          ],
+          "tip": "@tip",
+          "open": [
+            {
+              "act": "plugin:works/hlPreviewSpectate"
+            }
+          ]
+        }
       }
     }
   ],
@@ -575,7 +754,21 @@
       "updatedBy": "最近修改者 {0}",
       "registeredBy": "登记者 {0}",
       "byTurn": "{0}（回合推定）",
-      "unknownAuthor": "未确认"
+      "unknownAuthor": "未确认",
+      "browserTabs": "浏览器标签页",
+      "popOut": "弹出独立窗口",
+      "dockBack": "移回工作台",
+      "devTools": "开发者工具",
+      "ephemeralNotice": "临时无痕标签（随 Agent 会话结束自动关闭，不保留登录态）",
+      "openInNormalTab": "在普通标签打开",
+      "pendingPopupNotice": "本主题有后台登录或认证弹窗等待处理（已保持与原页关联，未自动抢占焦点）。",
+      "popupNotice": "此标签页为独立登录/认证弹窗（保留与原页的 opener 关联），点击下方按钮显示原弹窗完成操作。",
+      "openPopup": "打开原弹窗",
+      "poppedOutNotice": "此标签页已在独立窗口打开，登录态与调试连接保持同步。",
+      "desktopEmpty": "输入网址或本机开发服务地址（如 https://example.com 或 http://localhost:5173），然后按回车。",
+      "browserName": "浏览器",
+      "browserActive": "活动中",
+      "browserActiveTip": "Agent 正在本主题内置浏览器中操作，点击打开工作台围观"
     },
     "en": {
       "works": "Works",
@@ -592,7 +785,21 @@
       "updatedBy": "Last changed by {0}",
       "registeredBy": "Registered by {0}",
       "byTurn": "{0} (inferred from the turn)",
-      "unknownAuthor": "unconfirmed"
+      "unknownAuthor": "unconfirmed",
+      "browserTabs": "Browser tabs",
+      "popOut": "Pop out to window",
+      "dockBack": "Dock to workbench",
+      "devTools": "DevTools",
+      "ephemeralNotice": "Temporary incognito tab (auto-closed with the Agent session; not persisted)",
+      "openInNormalTab": "Open in normal tab",
+      "pendingPopupNotice": "A background login or auth popup in this topic is ready for you (opener preserved; created without stealing focus).",
+      "popupNotice": "This tab is a standalone login/auth popup with its original window.opener preserved. Click below to show it.",
+      "openPopup": "Open popup window",
+      "poppedOutNotice": "This tab is open in a standalone window; session state and CDP remain active.",
+      "desktopEmpty": "Enter a web URL or local dev server address (e.g. https://example.com or http://localhost:5173), then press Enter.",
+      "browserName": "Browser",
+      "browserActive": "Active",
+      "browserActiveTip": "An Agent is browsing in this topic's built-in browser; click to watch in the workbench"
     }
   }
 }

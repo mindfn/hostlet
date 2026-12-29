@@ -119,3 +119,256 @@ PDL_COMPONENTS.documentTools = function (target) {
   const frame = target?.frame, key = h(frame ?? target);
   return '<div data-island="document-tools:' + key + '" ' + (frame ? 'data-document-frame' : 'data-document-tools') + '="' + key + '"></div>';
 };
+
+/* 原生桌面视口槽位（桌面壳 WebContentsView）：
+   严格绑定 PDL 视图的可见、尺寸、销毁与弹层生命周期（dock / setBounds / 17ms capturePage 冻结帧 / park）。
+   采图失败或为空时自动退回纯色占位（var(--bg-group)），绝不让原生视图遮挡模态窗或菜单。 */
+PDL_COMPONENTS.nativeViewport = function (p) {
+  if (!p || p.tabId == null) return '';
+  const tabId = Number(p.tabId);
+  if (!Number.isFinite(tabId)) return '';
+  const key = h(String(p.key || ('nv:' + tabId)));
+  const label = p.title ? ' aria-label="' + h(String(p.title)) + '"' : '';
+  return '<div class="vw-widget tall vw-native-slot" data-island="native-viewport:' + key + '" data-native-viewport="' + h(String(tabId)) + '" data-native-key="' + key + '" role="region"' + label + '></div>';
+};
+
+(function () {
+  function desktopBrowser() {
+    if (typeof window === 'undefined' || window.top !== window) return null;
+    const d = window.hostletDesktop;
+    return d && typeof d === 'object' && d.browser && typeof d.browser.dock === 'function' ? d.browser : null;
+  }
+
+  const nativeState = {
+    el: null,
+    tabId: null,
+    mode: 'idle', /* 'idle' | 'live' | 'frozen' */
+    boundsKey: '',
+    seq: 0,
+    ro: null,
+    wired: false,
+    shellDockedTabId: null,
+  };
+
+  function overlayActive() {
+    if (document.documentElement?.hasAttribute?.('data-pops')) return true;
+    if (typeof S !== 'undefined' && Array.isArray(S.popOrder) && S.popOrder.length > 0) return true;
+    const scrim = document.getElementById?.('scrim');
+    if (scrim?.classList?.contains?.('on')) return true;
+    if (typeof document.querySelector === 'function') {
+      try { if (document.querySelector(':popover-open')) return true; } catch (_) {}
+      if (document.querySelector('.resize-handle[data-resizing]')) return true;
+    }
+    return false;
+  }
+
+  function findVisibleSlot() {
+    if (document.hidden || typeof document.querySelectorAll !== 'function') return null;
+    const slots = document.querySelectorAll('[data-native-viewport]');
+    for (let i = 0; i < slots.length; i++) {
+      const el = slots[i];
+      if (!el.isConnected || el.closest?.('[inert], .layer-covered')) continue;
+      const rect = el.getBoundingClientRect?.();
+      if (!rect || rect.width < 2 || rect.height < 2) continue;
+      const tabId = Number(el.dataset.nativeViewport);
+      if (!Number.isFinite(tabId)) continue;
+      return {
+        el,
+        tabId,
+        bounds: {
+          x: Math.max(0, Math.round(rect.left)),
+          y: Math.max(0, Math.round(rect.top)),
+          width: Math.max(0, Math.round(rect.width)),
+          height: Math.max(0, Math.round(rect.height)),
+        },
+      };
+    }
+    return null;
+  }
+
+  function clearFreezeImage(el) {
+    if (!el || typeof el.querySelector !== 'function') return;
+    const img = el.querySelector('img.vw-native-freeze');
+    if (img) img.remove();
+    el.removeAttribute?.('data-frozen');
+  }
+
+  function setFreezeImage(el, dataUrl) {
+    if (!el || !el.isConnected) return;
+    el.setAttribute?.('data-frozen', 'true');
+    if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/') && typeof document.createElement === 'function') {
+      let img = el.querySelector?.('img.vw-native-freeze');
+      if (!img) {
+        img = document.createElement('img');
+        img.className = 'vw-native-freeze';
+        img.alt = '';
+        img.draggable = false;
+        el.appendChild(img);
+      }
+      if (img.src !== dataUrl) img.src = dataUrl;
+    } else {
+      const img = el.querySelector?.('img.vw-native-freeze');
+      if (img) img.remove();
+    }
+  }
+
+  function observeSlot(el) {
+    if (nativeState.el === el) return;
+    if (nativeState.el) clearFreezeImage(nativeState.el);
+    if (nativeState.ro) { try { nativeState.ro.disconnect(); } catch (_) {} nativeState.ro = null; }
+    nativeState.el = el;
+    if (el && typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(function () { nativeViewportSync(false); });
+      if (typeof ro?.observe === 'function') {
+        nativeState.ro = ro;
+        ro.observe(el);
+      }
+    }
+  }
+
+  function ensureDesktopListeners(api) {
+    if (nativeState.wired) return;
+    nativeState.wired = true;
+    if (typeof api.onState === 'function') {
+      api.onState(function (snapshot) {
+        const nextDocked = snapshot && snapshot.dockedTabId != null ? Number(snapshot.dockedTabId) : null;
+        nativeState.shellDockedTabId = nextDocked;
+        if (snapshot && snapshot.windowVisible === false) {
+          if (nativeState.mode === 'live') {
+            nativeState.mode = 'idle';
+            nativeState.boundsKey = '';
+          }
+          return;
+        }
+        const tabInfo = Array.isArray(snapshot?.tabs)
+          ? snapshot.tabs.find(function (t) { return Number(t.tabId) === nativeState.tabId; })
+          : null;
+        if (nativeState.el && nativeState.tabId != null && tabInfo && tabInfo.mode === 'parked' && nextDocked !== nativeState.tabId && !overlayActive()) {
+          nativeState.mode = 'idle';
+          nativeState.boundsKey = '';
+          queueMicrotask(function () { nativeViewportSync(true); });
+        }
+      });
+    }
+    if (typeof MutationObserver === 'function' && document.documentElement) {
+      const rootObs = new MutationObserver(function () { nativeViewportSync(false); });
+      if (typeof rootObs?.observe === 'function') rootObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-pops'] });
+      let scrimEl = null;
+      let scrimObs = null;
+      const watchScrim = function () {
+        const next = document.getElementById?.('scrim') || null;
+        if (next === scrimEl) return;
+        if (scrimObs) { try { scrimObs.disconnect(); } catch (_) {} scrimObs = null; }
+        scrimEl = next;
+        if (scrimEl) {
+          const obs = new MutationObserver(function () { nativeViewportSync(false); });
+          if (typeof obs?.observe === 'function') {
+            scrimObs = obs;
+            scrimObs.observe(scrimEl, { attributes: true, attributeFilter: ['class'] });
+          }
+        }
+      };
+      watchScrim();
+      onRender(watchScrim);
+    }
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('pointerdown', function (e) {
+        if (e.target?.closest?.('[data-resize]')) queueMicrotask(function () { nativeViewportSync(false); });
+      }, true);
+      /* Native Popover API (e.g. lifted capsules via showPopover/hidePopover) does not mutate data-pops or re-render the page.
+         Both beforetoggle and toggle are non-bubbling, so listen in capture phase on document. */
+      document.addEventListener('beforetoggle', function () {
+        queueMicrotask(function () { nativeViewportSync(false); });
+      }, true);
+      document.addEventListener('toggle', function () {
+        nativeViewportSync(false);
+      }, true);
+    }
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      const afterResize = function () { queueMicrotask(function () { nativeViewportSync(false); }); };
+      window.addEventListener('pointerup', afterResize, true);
+      window.addEventListener('pointercancel', afterResize, true);
+    }
+  }
+
+  function nativeViewportSync(force) {
+    const api = desktopBrowser();
+    if (!api) return;
+    ensureDesktopListeners(api);
+
+    const found = findVisibleSlot();
+    if (!found) {
+      if (nativeState.tabId != null || nativeState.mode !== 'idle') {
+        const prevTab = nativeState.tabId;
+        nativeState.seq++;
+        nativeState.mode = 'idle';
+        nativeState.tabId = null;
+        nativeState.boundsKey = '';
+        observeSlot(null);
+        void Promise.resolve(api.park({ tabId: prevTab })).catch(function () {});
+      }
+      return;
+    }
+
+    const { el, tabId, bounds } = found;
+    observeSlot(el);
+    const key = bounds.x + ',' + bounds.y + ',' + bounds.width + ',' + bounds.height;
+    const obscured = overlayActive();
+
+    if (obscured) {
+      if (nativeState.mode === 'frozen' && nativeState.tabId === tabId) return;
+      const seq = ++nativeState.seq;
+      const prevMode = nativeState.mode;
+      const prevTab = nativeState.tabId;
+      nativeState.mode = 'frozen';
+      nativeState.tabId = tabId;
+      nativeState.boundsKey = '';
+      if (prevMode === 'live' && prevTab === tabId && typeof api.freeze === 'function') {
+        setFreezeImage(el, null);
+        void Promise.resolve(api.freeze({ tabId })).then(function (res) {
+          if (nativeState.seq !== seq || nativeState.mode !== 'frozen' || nativeState.el !== el) return;
+          setFreezeImage(el, res?.image || null);
+        }, function () {
+          if (nativeState.seq === seq && nativeState.mode === 'frozen' && nativeState.el === el) setFreezeImage(el, null);
+        });
+      } else {
+        setFreezeImage(el, null);
+        void Promise.resolve(api.park({ tabId: prevTab ?? tabId })).catch(function () {});
+      }
+      return;
+    }
+
+    /* Live mode: clear any freeze frame and dock or update bounds. */
+    clearFreezeImage(el);
+    const needDock = force || nativeState.mode !== 'live' || nativeState.tabId !== tabId || nativeState.shellDockedTabId !== tabId;
+    if (needDock) {
+      const seq = ++nativeState.seq;
+      nativeState.mode = 'live';
+      nativeState.tabId = tabId;
+      nativeState.boundsKey = key;
+      void Promise.resolve(api.dock({ tabId, bounds })).then(function (res) {
+        if (nativeState.seq !== seq) return;
+        if (res?.ok) nativeState.shellDockedTabId = tabId;
+      }, function () {});
+      return;
+    }
+    if (nativeState.boundsKey !== key) {
+      nativeState.boundsKey = key;
+      void Promise.resolve(api.setBounds({ tabId, bounds })).catch(function () {});
+    }
+  }
+
+  onRender(function () { nativeViewportSync(false); });
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', function () { nativeViewportSync(true); });
+  }
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', function () { nativeViewportSync(false); });
+    window.addEventListener('focus', function () { nativeViewportSync(true); });
+    window.addEventListener('pagehide', function () {
+      const api = desktopBrowser();
+      if (api && nativeState.tabId != null) void Promise.resolve(api.park({ tabId: nativeState.tabId })).catch(function () {});
+    });
+  }
+  ENGINE_PARTS.nativeViewportSync = nativeViewportSync;
+})();

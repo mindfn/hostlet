@@ -16,8 +16,14 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   allows one short-lived request for the clipboard image. The shell returns PNG or JPEG bytes. On macOS it can
   convert a TIFF accompanying a file URL to PNG with AppKit, passing the image through pipes.
 - **Built-in browser.** With the host on the shell's socket, Settings → External link browser offers “Built-in browser”.
-  Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
-  which keeps logins and never shares the console's. No response header is changed.
+  Topic links (`localhost` dev servers and external URLs when “Built-in browser” is chosen) open inside the topic's
+  workbench `ws.preview` panel as native `WebContentsView` tabs in `persist:browser` (which keeps logins and never
+  shares the console's `defaultSession`), with lossless pop-out / dock-back to standalone windows, 17 ms `capturePage()`
+  freeze-frame protection when modals/menus open (falling back to a solid placeholder if capture fails), and detached
+  DevTools. Non-topic links open in a standalone window (`topicId: null`, invisible to Agents until explicitly moved
+  into a topic workbench). Preload IPC under `window.hostletDesktop.browser` is registered exclusively on `mainWindow`
+  and verifies `senderFrame === mainWindow.webContents.mainFrame && isHostPage(url) && pathname === '/'`. No response
+  header is changed.
   `browser-pool.mjs`, `cdp-bridge.mjs` and `cdp-policy.mjs` also expose a private-socket (`<userData>/run/browser.sock`,
   falling back to a short `0700` tmpdir path when the UTF-8 path reaches 100 bytes) / Windows named-pipe
   (`\\.\pipe\hostlet-browser-<32hex>`) CDP bridge gated by a separate 32-byte per-start key, per-connection `topicId`

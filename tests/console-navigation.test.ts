@@ -5646,17 +5646,31 @@ test('on the desktop shell a link goes to its built-in browser only when the hos
     window.top = window;
     navigator.userActivation = { isActive: true };
     window.open = (url) => opens.push(['tab', url]);
-    window.hostletDesktop = { openView: async (url) => { opens.push(['view', url]); } };
+    window.hostletDesktop = {
+      browser: {
+        open: async (opts) => { opens.push(['standalone', opts.url, opts.topicId]); return { ok: true, tabId: 1 }; },
+      },
+    };
     let answer = { open: 'builtin' };
     globalThis.fetch = async (path, {method, body}) => { opens.push([method, path, JSON.parse(body).url]); return {ok: true, json: async () => answer}; };
     globalThis.setAnswer = (next) => { answer = next; };
   `);
   assert.equal(nav.run('webLocalConsole()'), true);
-  await nav.run("webOpenExternal(new URL('https://example.invalid/a'))");
-  await nav.run("setAnswer({ ok: true }); webOpenExternal(new URL('https://example.invalid/b'))");
+  // Outside a topic (no active chat topic): opens standalone non-topic window (topicId: null).
+  await nav.run("(async () => { S.route = 'system'; HL.topic = null; await webOpenExternal(new URL('https://example.invalid/a')); })()");
+  // Inside a topic with works provider: routes into the topic workbench browser.
+  await nav.run(`(async () => {
+    S.route = 'chat'; HL.topic = { id: 'top_demo' };
+    hlResourceProvider = () => ({ openBuiltinUrl: (url) => { opens.push(['topic-workbench', url]); return true; } });
+    await webOpenExternal(new URL('https://example.invalid/topic'));
+  })()`);
+  // When host does not say builtin (e.g. system Chrome): desktop shell does nothing.
+  await nav.run("(async () => { setAnswer({ ok: true }); await webOpenExternal(new URL('https://example.invalid/b')); })()");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(opens)')), [
     ['POST', '/api/console/browser/open', 'https://example.invalid/a'],
-    ['view', 'https://example.invalid/a'],
+    ['standalone', 'https://example.invalid/a', null],
+    ['POST', '/api/console/browser/open', 'https://example.invalid/topic'],
+    ['topic-workbench', 'https://example.invalid/topic'],
     ['POST', '/api/console/browser/open', 'https://example.invalid/b'],
   ]);
 });
@@ -27968,4 +27982,407 @@ test('topic options use the sidebar target, keep pending choices and block a sta
   assert.equal(nav.run('VM.hlTopicSet().tags'), 'red blue ');
   assert.equal(nav.run('VM.hlTopicSet().optionGroups[0].form.rows[0].value'), '2');
   assert.equal(nav.run("calls.filter(([method])=>method==='PATCH').length"), 1);
+});
+
+test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/capsule, nativeViewport freeze-frame, and preserves web fallback', async () => {
+  // Part A: Desktop mode with mocked window.hostletDesktop.browser
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/capsules.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js', 'pdl/library/blocks.js', 'pdl/library/frames.js');
+  nav.run(`
+    location.hostname = 'app';
+    window.top = window;
+    const calls = [];
+    const stateListeners = [];
+    const focusListeners = [];
+    let nextTab = 10;
+    let snap = { revision: 1, dockedTabId: null, activeAgentTabs: {}, tabs: [] };
+    globalThis.__calls = calls;
+    globalThis.__pushState = (next) => { snap = next; for (const fn of [...stateListeners]) fn(snap); };
+    globalThis.__pushFocus = (payload) => { for (const fn of [...focusListeners]) fn(payload); };
+    window.hostletDesktop = {
+      browser: {
+        getState: async () => snap,
+        onState: (fn) => { stateListeners.push(fn); return () => { const i = stateListeners.indexOf(fn); if (i >= 0) stateListeners.splice(i, 1); }; },
+        onFocusRequest: (fn) => { focusListeners.push(fn); return () => { const i = focusListeners.indexOf(fn); if (i >= 0) focusListeners.splice(i, 1); }; },
+        open: async (opts) => { calls.push(['open', opts]); const id = nextTab++; return { ok: true, tabId: id }; },
+        navigate: async (opts) => { calls.push(['navigate', opts]); return { ok: true }; },
+        back: async (opts) => { calls.push(['back', opts]); return { ok: true }; },
+        forward: async (opts) => { calls.push(['forward', opts]); return { ok: true }; },
+        reload: async (opts) => { calls.push(['reload', opts]); return { ok: true }; },
+        close: async (opts) => { calls.push(['close', opts]); return { ok: true }; },
+        dock: async (opts) => { calls.push(['dock', opts]); return { ok: true }; },
+        setBounds: async (opts) => { calls.push(['setBounds', opts]); return { ok: true }; },
+        park: async (opts) => { calls.push(['park', opts]); return { ok: true }; },
+        freeze: async (opts) => { calls.push(['freeze', opts]); return { ok: true, image: 'data:image/png;base64,QUJD' }; },
+        popOut: async (opts) => { calls.push(['popOut', opts]); return { ok: true }; },
+        dockBack: async (opts) => { calls.push(['dockBack', opts]); return { ok: true }; },
+        openInNormalTab: async (opts) => { calls.push(['openInNormalTab', opts]); const id = nextTab++; return { ok: true, tabId: id }; },
+        toggleDevTools: async (opts) => { calls.push(['toggleDevTools', opts]); return { ok: true }; },
+        openExternal: async (opts) => { calls.push(['openExternal', opts]); return { ok: true }; },
+        setActiveTopic: async (opts) => { calls.push(['setActiveTopic', opts]); return { ok: true }; },
+      },
+    };
+    fixtureTopics([{ id: 'top_a', title: 'Alpha', tags: [] }, { id: 'top_b', title: 'Beta', tags: [] }]);
+    HL.topic = { id: 'top_a', messages: [], live: {} };
+    S.route = 'chat';
+    navTabs('panel').open = false;
+  `);
+  mountConsolePlugin(nav, 'works');
+  await flushConsolePromises();
+
+  // 1. Agent opens a tab in top_a while workbench is CLOSED -> must NOT force-open preview; lights up BOTH badge & composer capsule!
+  nav.run(`__pushState({
+    revision: 2, dockedTabId: null, activeAgentTabs: { top_a: 1 },
+    tabs: [{ tabId: 1, topicId: 'top_a', url: 'https://a.example/', title: 'Agent A', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 1000 }],
+  })`);
+  assert.equal(nav.run('hlViewOpen("preview")'), false, 'must not force-open workbench while closed');
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), true, 'workbench preview tab badge lights up');
+  const cap1 = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlBrowserCapsule']())") as string);
+  assert.equal(cap1.items.length, 1);
+  assert.equal(cap1.items[0].live, 'streaming');
+  assert.equal(cap1.items[0].who?.icon, 'globe');
+  const capHtml = nav.run("capsule(capWho({ who: VM['plugin:works/hlBrowserCapsule']().items[0].who, live: 'streaming' }, VM['plugin:works/hlBrowserCapsule']().items[0].label, '', false, 'm'))") as string;
+  assert.match(capHtml, /data-status="streaming"/);
+  assert.doesNotMatch(capHtml, /removed|已移除/);
+
+  // 2. Clicking the activity capsule (hlPreviewSpectate) opens ws.preview onto Agent tab 1, clears badge/capsule, and renders nativeViewport (no iframe).
+  nav.run("A['plugin:works/hlPreviewSpectate']()");
+  assert.equal(nav.run('hlViewOpen("preview")'), true);
+  const vm1 = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vm1.desktop, true);
+  assert.equal(vm1.activeTabId, 1);
+  assert.equal(vm1.nativeViewport.tabId, 1);
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), false, 'badge clears once preview is visible');
+  const html1 = nav.run("pdlViewOf('ws.preview', VM['plugin:works/hlPreview']())") as string;
+  assert.match(html1, /data-native-viewport="1"/);
+  assert.doesNotMatch(html1, /<iframe/);
+  assert.match(html1, /wpv-tabs/);
+
+  // 3. While watching unpinned, Agent opens tab 2 -> spectator automatically follows tab 2.
+  nav.run(`__pushState({
+    revision: 3, dockedTabId: 1, activeAgentTabs: { top_a: 2 },
+    tabs: [
+      { tabId: 1, topicId: 'top_a', url: 'https://a.example/', title: 'Agent A', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'docked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 1000 },
+      { tabId: 2, topicId: 'top_a', url: 'https://b.example/', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 2000 },
+    ],
+  })`);
+  const vm2 = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vm2.activeTabId, 2, 'unpinned spectator follows new active Agent tab');
+  assert.equal(vm2.isEphemeral, true, 'ephemeral notice & open-in-normal-tab action exposed');
+
+  // 3b. Unpinned user closes workbench (or switches to another panel) -> Agent switches back to tab 1 -> panel stays hidden & badge lights up -> reopening preview from workbench entry (A.wsTool) lands straight on Agent tab 1 and clears badge!
+  nav.run(`
+    navTabs('panel').open = false;
+    __pushState({
+      revision: 31, dockedTabId: null, activeAgentTabs: { top_a: 1 },
+      tabs: [
+        { tabId: 1, topicId: 'top_a', url: 'https://a.example/step2', title: 'Agent A', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 2500 },
+        { tabId: 2, topicId: 'top_a', url: 'https://b.example/', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 2000 },
+      ],
+    });
+  `);
+  assert.equal(nav.run('hlViewOpen("preview")'), false, 'background Agent tab switch must keep workbench closed');
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), true, 'preview workbench entry badge lights up while closed');
+  nav.run("A.wsTool({ k: 'preview' })");
+  assert.equal(nav.run('hlViewOpen("preview")'), true);
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 1, 'reopening unpinned preview from workbench entry must land on current active Agent tab 1');
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), false, 'badge clears after landing on current Agent tab');
+  // Switch back to tab 2 unpinned (Agent moves to tab 2 again) before step 4 tests manual pinning.
+  nav.run(`
+    __pushState({
+      revision: 32, dockedTabId: null, activeAgentTabs: { top_a: 2 },
+      tabs: [
+        { tabId: 1, topicId: 'top_a', url: 'https://a.example/step2', title: 'Agent A', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 2500 },
+        { tabId: 2, topicId: 'top_a', url: 'https://b.example/', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 2600 },
+      ],
+    });
+  `);
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 2);
+
+  // 4. User manually selects tab 1 -> pins focus; subsequent Agent activity on tab 2 must NOT steal screen and shows agentDot on tab 2, INCLUDING after closing and reopening preview from workbench entry!
+  nav.run("A['plugin:works/hlPreviewSelectTab']({ tabId: 1 })");
+  nav.run(`
+    navTabs('panel').open = false;
+    __pushState({
+      revision: 4, dockedTabId: 1, activeAgentTabs: { top_a: 2 },
+      tabs: [
+        { tabId: 1, topicId: 'top_a', url: 'https://a.example/', title: 'Human Pick', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: true, ephemeral: false, mode: 'docked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 1000 },
+        { tabId: 2, topicId: 'top_a', url: 'https://b.example/step2', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 3000 },
+      ],
+    });
+  `);
+  assert.equal(nav.run('hlViewOpen("preview")'), false, 'pinned hidden panel must stay hidden on background Agent activity');
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), true);
+  nav.run("A.wsTool({ k: 'preview' })");
+  const vmPinned = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmPinned.activeTabId, 1, 'pinned user selection must NOT be stolen by Agent activity even after closing and reopening preview');
+  assert.equal(vmPinned.desktopTabs.find((t: { tabId: number }) => t.tabId === 2).agentDot, true, 'inactive Agent tab shows live activity dot');
+
+  // 4b. Popped-out tab shows dock-back notice instead of nativeViewport; clicking open-in-normal-tab calls shell IPC.
+  nav.run(`__pushState({
+    revision: 5, dockedTabId: null, activeAgentTabs: { top_a: 2 },
+    tabs: [
+      { tabId: 1, topicId: 'top_a', url: 'https://a.example/', title: 'Human Pick', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: true, ephemeral: false, mode: 'window', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 1000 },
+      { tabId: 2, topicId: 'top_a', url: 'https://b.example/step2', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 3000 },
+    ],
+  })`);
+  const vmPopped = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmPopped.isPoppedOut, true);
+  assert.equal(vmPopped.nativeViewport, null);
+  nav.run("A['plugin:works/hlPreviewOpenNormal']({ tabId: 2 })");
+  await flushConsolePromises();
+  nav.run("A['plugin:works/hlPreviewGo']({ key: 'preview' }, { value: 'https://docs.example.com/guide' })");
+
+  // 5. Native viewport slot lifecycle (frames.js): live dock -> data-pops freeze with PNG -> restore dock -> hidden park!
+  await nav.run(`(async () => {
+    const slotEl = {
+      isConnected: true,
+      dataset: { nativeViewport: '1' },
+      closest: () => null,
+      getBoundingClientRect: () => ({ left: 500, top: 80, width: 640, height: 700 }),
+      attrs: {},
+      children: [],
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      querySelector(sel) { return sel === 'img.vw-native-freeze' ? this.children[0] || null : null; },
+      appendChild(node) { this.children.push(node); node.remove = () => { this.children = []; }; },
+    };
+    let hasPops = false;
+    let popoverOpen = false;
+    const docListeners = new Map();
+    const origDocAdd = document.addEventListener?.bind(document);
+    document.addEventListener = (type, fn, opts) => {
+      const cap = opts === true || (opts && opts.capture === true);
+      const list = docListeners.get(type) || [];
+      list.push({ fn, cap });
+      docListeners.set(type, list);
+      origDocAdd?.(type, fn, opts);
+    };
+    const fireDocCapture = (type, event = {}) => {
+      for (const l of docListeners.get(type) || []) {
+        if (l.cap) l.fn(event);
+      }
+    };
+    document.hidden = false;
+    document.documentElement = document.documentElement || {};
+    document.documentElement.hasAttribute = (k) => k === 'data-pops' && hasPops;
+    document.querySelector = (sel) => sel === ':popover-open' ? (popoverOpen ? { matches: () => true } : null) : null;
+    document.querySelectorAll = (sel) => sel === '[data-native-viewport]' ? [slotEl] : [];
+    document.createElement = (tag) => ({ tagName: tag.toUpperCase(), src: '', className: '', alt: '', draggable: false, remove() {} });
+
+    ENGINE_PARTS.nativeViewportSync(true);
+    await Promise.resolve();
+    // Open modal/menu overlay -> freeze with PNG!
+    hasPops = true;
+    ENGINE_PARTS.nativeViewportSync(false);
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.__frozenAttr = slotEl.attrs['data-frozen'];
+    globalThis.__frozenImg = slotEl.children[0]?.src || null;
+    // Close modal -> restore live dock and remove freeze image!
+    hasPops = false;
+    ENGINE_PARTS.nativeViewportSync(false);
+    await Promise.resolve();
+    globalThis.__restoredImg = slotEl.children[0]?.src || null;
+
+    // Native Popover API (e.g. lifted capsule showPopover/hidePopover) drives freeze & restore WITHOUT any page re-render!
+    const freezesBeforePop = __calls.filter((c) => c[0] === 'freeze').length;
+    const docksBeforePop = __calls.filter((c) => c[0] === 'dock').length;
+    popoverOpen = true;
+    fireDocCapture('toggle', { oldState: 'closed', newState: 'open' });
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.__popoverFreezes = __calls.filter((c) => c[0] === 'freeze').length - freezesBeforePop;
+    globalThis.__popoverFrozenImg = slotEl.children[0]?.src || null;
+    popoverOpen = false;
+    fireDocCapture('toggle', { oldState: 'open', newState: 'closed' });
+    await Promise.resolve();
+    globalThis.__popoverRestoreDocks = __calls.filter((c) => c[0] === 'dock').length - docksBeforePop;
+    globalThis.__popoverRestoredImg = slotEl.children[0]?.src || null;
+    // Also verify beforetoggle capture triggers microtask freeze before toggle arrives!
+    const freezesBeforeBT = __calls.filter((c) => c[0] === 'freeze').length;
+    fireDocCapture('beforetoggle', { oldState: 'closed', newState: 'open' });
+    popoverOpen = true;
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.__beforeToggleFreezes = __calls.filter((c) => c[0] === 'freeze').length - freezesBeforeBT;
+    popoverOpen = false;
+    fireDocCapture('toggle', { oldState: 'open', newState: 'closed' });
+    await Promise.resolve();
+
+    // Sub-17ms race: overlay opens (slow freeze in flight) then closes before freeze resolves -> must NOT paint stale PNG!
+    let releaseSlowFreeze;
+    const origFreeze = window.hostletDesktop.browser.freeze;
+    window.hostletDesktop.browser.freeze = () => new Promise((r) => { releaseSlowFreeze = () => r({ ok: true, image: 'data:image/png;base64,U1RBTEU=' }); });
+    hasPops = true;
+    ENGINE_PARTS.nativeViewportSync(false);
+    hasPops = false;
+    ENGINE_PARTS.nativeViewportSync(false);
+    releaseSlowFreeze();
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.__staleRaceImg = slotEl.children[0]?.src || null;
+    window.hostletDesktop.browser.freeze = origFreeze;
+    // Popped-out window push via onState must NOT accidentally re-dock!
+    const docksBeforePopPush = __calls.filter((c) => c[0] === 'dock').length;
+    __pushState({
+      revision: 6, dockedTabId: null, activeAgentTabs: { top_a: 2 },
+      tabs: [
+        { tabId: 1, topicId: 'top_a', url: 'https://a.example/', title: 'Human Pick', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: true, ephemeral: false, mode: 'window', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 1000 },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.__docksAfterPopPush = __calls.filter((c) => c[0] === 'dock').length - docksBeforePopPush;
+    // Slot disappears -> park!
+    document.querySelectorAll = () => [];
+    ENGINE_PARTS.nativeViewportSync(false);
+  })()`);
+  assert.equal(nav.run('__frozenAttr'), 'true');
+  assert.equal(nav.run('__frozenImg'), 'data:image/png;base64,QUJD');
+  assert.equal(nav.run('__restoredImg'), null);
+  assert.equal(nav.run('__popoverFreezes'), 1, 'native popover toggle open must trigger freeze without page re-render');
+  assert.equal(nav.run('__popoverFrozenImg'), 'data:image/png;base64,QUJD');
+  assert.equal(nav.run('__popoverRestoreDocks'), 1, 'native popover toggle close must restore live dock without page re-render');
+  assert.equal(nav.run('__popoverRestoredImg'), null);
+  assert.equal(nav.run('__beforeToggleFreezes'), 1, 'beforetoggle capture must freeze in microtask before paint');
+  assert.equal(nav.run('__staleRaceImg'), null, 'superseded async freeze must not paint stale PNG');
+  assert.equal(nav.run('__docksAfterPopPush'), 0, 'popped-out window state push must never trigger re-dock');
+
+  // 6. Focus handoff from detached window back to topic opens preview on requested tab.
+  nav.run(`__pushState({
+    revision: 7, dockedTabId: null, activeAgentTabs: {},
+    tabs: [
+      { tabId: 9, topicId: 'top_a', url: 'https://docked-back.example/', title: 'Docked Back', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+    ],
+  })`);
+  nav.run(`navTabs('panel').open = false; __pushFocus({ topicId: 'top_a', tabId: 9 });`);
+  assert.equal(nav.run('hlViewOpen("preview")'), true);
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 9);
+
+  // 7. Human manually selects a tab BEFORE any Agent activity exists -> pin MUST survive when Agent later opens/selects tabs!
+  nav.run(`
+    HL.topic = { id: 'top_b', messages: [], live: {} };
+    S.route = 'chat';
+    navTabs('panel').open = true;
+    __pushState({
+      revision: 8, dockedTabId: null, activeAgentTabs: {},
+      tabs: [
+        { tabId: 20, topicId: 'top_b', url: 'https://human1.example/', title: 'H1', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 21, topicId: 'top_b', url: 'https://human2.example/', title: 'H2', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+      ],
+    });
+    A['plugin:works/hlPreviewSelectTab']({ tabId: 20 });
+    // Now first Agent activity arrives in top_b (blank new tab 22): must NOT steal focus from human tab 20!
+    __pushState({
+      revision: 9, dockedTabId: null, activeAgentTabs: { top_b: 22 },
+      tabs: [
+        { tabId: 20, topicId: 'top_b', url: 'https://human1.example/', title: 'H1', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 21, topicId: 'top_b', url: 'https://human2.example/', title: 'H2', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 22, topicId: 'top_b', url: 'about:blank', title: '', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 4000 },
+      ],
+    });
+  `);
+  const vmPreAgentPin = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmPreAgentPin.activeTabId, 20, 'human manual selection before first Agent activity must stay pinned');
+  assert.equal(vmPreAgentPin.desktopTabs.find((t: { tabId: number }) => t.tabId === 22).agentDot, true);
+  // Clicking the active Agent tab 22 unpins -> subsequent Agent switch (e.g. Page.bringToFront to tab 23) auto-follows!
+  nav.run(`
+    A['plugin:works/hlPreviewSelectTab']({ tabId: 22 });
+    __pushState({
+      revision: 10, dockedTabId: null, activeAgentTabs: { top_b: 23 },
+      tabs: [
+        { tabId: 20, topicId: 'top_b', url: 'https://human1.example/', title: 'H1', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+        { tabId: 22, topicId: 'top_b', url: 'about:blank', title: '', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 4000 },
+        { tabId: 23, topicId: 'top_b', url: 'https://agent-selected.example/', title: 'Selected', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 5000 },
+      ],
+    });
+  `);
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 23, 'unpinned spectator follows Agent bringToFront/select');
+
+  // 8. Hidden background login popup appears in ws.preview notice + popup tab view and opens original popup via popOut!
+  nav.run(`
+    __pushState({
+      revision: 11, dockedTabId: null, activeAgentTabs: { top_b: 23 },
+      tabs: [
+        { tabId: 23, topicId: 'top_b', url: 'https://agent-selected.example/', title: 'App', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', isPopup: false, popupOf: null, popupVisible: false, devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 5000 },
+        { tabId: 24, topicId: 'top_b', url: 'https://idp.example/oauth', title: 'IdP Login', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'popup', isPopup: true, popupOf: 23, popupVisible: false, devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 5001 },
+      ],
+    });
+  `);
+  const vmParentWithPopup = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmParentWithPopup.hasPendingPopup, true);
+  assert.equal(vmParentWithPopup.pendingPopupTabId, 24);
+  nav.run("A['plugin:works/hlPreviewSelectTab']({ tabId: 24 })");
+  const vmPopupSelected = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(vmPopupSelected.isPopup, true);
+  assert.equal(vmPopupSelected.nativeViewport, null);
+  nav.run("A['plugin:works/hlPreviewPopOut']({ tabId: 24 })");
+  await flushConsolePromises();
+  assert.ok(JSON.parse(nav.run('JSON.stringify(__calls)') as string).some((c: [string, { tabId?: number }]) => c[0] === 'popOut' && c[1]?.tabId === 24));
+
+  // 9. External link clicked in Topic A keeps Topic A ownership even if user switches to Topic B before /api/console/browser/open returns (and does NOT pull UI back)!
+  await nav.run(`(async () => {
+    HL.topic = { id: 'top_a', messages: [], live: {} };
+    S.route = 'chat';
+    navTabs('panel').open = false;
+    globalThis.navigator = Object.assign({}, globalThis.navigator || {}, { userActivation: { isActive: true } });
+    let resolveFetch;
+    globalThis.fetch = () => new Promise((r) => {
+      resolveFetch = () => r({ ok: true, json: async () => ({ open: 'builtin' }) });
+    });
+    const opensBefore = __calls.filter((c) => c[0] === 'open').length;
+    const opening = webOpenExternal(new URL('https://secret-from-a.example/doc'));
+    // User immediately switches to Topic B before fetch returns!
+    HL.topic = { id: 'top_b', messages: [], live: {} };
+    navTabs('panel').open = false;
+    resolveFetch();
+    await opening;
+    await Promise.resolve();
+    const addedOpens = __calls.filter((c) => c[0] === 'open').slice(opensBefore);
+    globalThis.__raceOpen = addedOpens[0]?.[1] || null;
+    globalThis.__raceTopicAfter = HL.topic.id;
+    globalThis.__racePreviewOpenOnB = hlViewOpen('preview');
+
+    // Also clicking from System/Settings -> switching to Topic B before fetch returns -> standalone (topicId: null), NEVER Topic B!
+    go('system');
+    let resolveSettingsFetch;
+    globalThis.fetch = () => new Promise((r) => {
+      resolveSettingsFetch = () => r({ ok: true, json: async () => ({ open: 'builtin' }) });
+    });
+    const opensBeforeSettings = __calls.filter((c) => c[0] === 'open').length;
+    const openingFromSettings = webOpenExternal(new URL('https://from-settings.example/'));
+    go('chat');
+    HL.topic = { id: 'top_b', messages: [], live: {} };
+    resolveSettingsFetch();
+    await openingFromSettings;
+    await Promise.resolve();
+    globalThis.__settingsRaceOpen = __calls.filter((c) => c[0] === 'open').slice(opensBeforeSettings)[0]?.[1] || null;
+  })()`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__raceOpen)') as string), { url: 'https://secret-from-a.example/doc', topicId: 'top_a' }, 'link clicked in Topic A must stay bound to Topic A even after switching to B');
+  assert.equal(nav.run('__raceTopicAfter'), 'top_b', 'must not pull user back from Topic B');
+  assert.equal(nav.run('__racePreviewOpenOnB'), false, 'must not open preview on Topic B');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__settingsRaceOpen)') as string), { url: 'https://from-settings.example/', topicId: null }, 'link clicked in Settings must stay standalone even after switching to Topic B');
+
+  const ops = JSON.parse(nav.run('JSON.stringify(__calls.map(c => c[0]))') as string) as string[];
+  assert.ok(ops.includes('dock'));
+  assert.ok(ops.includes('freeze'));
+  assert.ok(ops.includes('park'));
+  assert.ok(ops.includes('openInNormalTab'));
+
+  // Part B: Non-desktop (Web/Remote) mode keeps original iframe preview zero-regression!
+  const webNav = consoleNav(true);
+  webNav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/frames.js');
+  webNav.run(`
+    location.hostname = 'host.example';
+    window.top = window;
+    fixtureTopics([{ id: 'top_w', title: 'Web', tags: [] }]);
+    HL.topic = { id: 'top_w', messages: [], live: {} };
+    S.route = 'chat';
+  `);
+  mountConsolePlugin(webNav, 'works');
+  await flushConsolePromises();
+  webNav.run("hlOpenPreview('http://localhost:5173/')");
+  const webVm = JSON.parse(webNav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
+  assert.equal(webVm.desktop, false);
+  assert.equal(webVm.src, 'http://localhost:5173/');
+  const webHtml = webNav.run("pdlViewOf('ws.preview', VM['plugin:works/hlPreview']())") as string;
+  assert.match(webHtml, /<iframe[\s\S]*src="http:\/\/localhost:5173\/"/);
+  assert.doesNotMatch(webHtml, /data-native-viewport/);
+  assert.deepEqual(JSON.parse(webNav.run("JSON.stringify(VM['plugin:works/hlBrowserCapsule']())") as string), { items: [] });
 });

@@ -36,11 +36,18 @@ async function webOpenExternal(url) {
     return;
   }
   if (!navigator.userActivation.isActive) return;
+  /* Capture the originating topic synchronously at click time so switching topics before fetch returns never leaks the tab into another topic. */
+  const originTopicId = typeof webBuiltinTopic === 'function' ? webBuiltinTopic() : null;
   const response = await fetch('/api/console/browser/open', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: url.href }),
   });
   const data = await response.json();
   if (!response.ok) throw Object.assign(new Error(data.error), { i18n: data.i18n });
-  /* The owner chose the built-in browser: the host leaves the opening to the shell. */
-  if (data && data.open === 'builtin' && webDesktop()) await webDesktop().openView(url.href);
+  /* The owner chose the built-in browser: open inside the originating topic's workbench (never a later-switched topic), else standalone window. */
+  if (data && data.open === 'builtin' && webDesktop()?.browser) {
+    const handled = originTopicId && typeof webOpenBuiltin === 'function'
+      ? await webOpenBuiltin(url.href, originTopicId)
+      : false;
+    if (!handled) await webDesktop().browser.open({ url: url.href, topicId: null });
+  }
 }
