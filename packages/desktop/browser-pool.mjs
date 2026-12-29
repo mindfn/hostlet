@@ -248,8 +248,18 @@ export function createBrowserPool({
     limitSessionPermissions(targetSession, SITE_PERMISSIONS);
 
     targetSession.webRequest.onBeforeRequest((details, callback) => {
-      if (isAllowedSubresourceUrl(details.url)) callback({});
-      else callback({ cancel: true });
+      if (isAllowedSubresourceUrl(details.url)) return callback({});
+      // Electron's detached DevTools frontend shares the inspected tab's session and loads bundled devtools:// assets
+      // from an internal remote/devtools WebContents (never registered in wcToTabId). Registered page tabs and
+      // WebContents-less background requests remain strictly blocked from devtools://.
+      const reqType = details.webContents?.getType?.();
+      const isDevToolsFrontend =
+        typeof details.url === 'string'
+        && (details.url.startsWith('devtools://devtools/') || details.url.startsWith('devtools://theme/'))
+        && Boolean(details.webContents)
+        && !wcToTabId.has(details.webContents)
+        && (reqType === 'remote' || reqType === 'devtools');
+      callback(isDevToolsFrontend ? {} : { cancel: true });
     });
 
     targetSession.on('will-download', (_event, item, webContents) => {
@@ -818,7 +828,7 @@ export function createBrowserPool({
     if (!entry.topicId) return { ok: false, error: 'No target topic' };
     closeDetachedWindowOnly(entry.tabId);
     parkEntry(entry);
-    emitState(true);
+    flushState();
     onFocusTopicTab?.({ topicId: entry.topicId, tabId: entry.tabId });
     return { ok: true, tabId: entry.tabId, topicId: entry.topicId, mode: 'parked' };
   }

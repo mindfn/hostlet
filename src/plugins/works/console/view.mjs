@@ -1056,6 +1056,20 @@ export default function (ui) {
     return ui.tc('hl.preview.newTab');
   }
 
+  function flushPendingDesktopFocus() {
+    const focus = pendingDesktopFocus;
+    if (!focus) return false;
+    if (ui.route().route !== 'chat' || ui.topic()?.id !== focus.topicId) return false;
+    if (!desktopTabsForTopic(focus.topicId).some(function (t) { return t.tabId === focus.tabId; })) return false;
+    pendingDesktopFocus = null;
+    pinHumanSelection(focus.topicId, focus.tabId);
+    previewVer.touch(PREVIEW_VIEW_ID);
+    desktopBrowserVer.touch('state');
+    if (ui.viewOpen(PREVIEW_VIEW_ID)) ui.render([]);
+    else ui.panel.openTab(PREVIEW_VIEW_ID, { from: null });
+    return true;
+  }
+
   function applyDesktopSnapshot(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return;
     desktopSnapshot = {
@@ -1064,6 +1078,7 @@ export default function (ui) {
       activeAgentTabs: snapshot.activeAgentTabs && typeof snapshot.activeAgentTabs === 'object' ? snapshot.activeAgentTabs : {},
       tabs: Array.isArray(snapshot.tabs) ? snapshot.tabs : [],
     };
+    if (flushPendingDesktopFocus()) return;
     const topicId = ui.topic()?.id;
     if (topicId) {
       const topicTabs = desktopTabsForTopic(topicId);
@@ -1080,6 +1095,7 @@ export default function (ui) {
   }
 
   function pinHumanSelection(topicId, tabId) {
+    pendingDesktopFocus = null;
     const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
     selectedTabByTopic.set(topicId, tabId);
     /* Selecting any tab other than the currently active Agent tab (including before any Agent activity exists) pins focus. */
@@ -1088,16 +1104,10 @@ export default function (ui) {
 
   function applyDesktopFocus({ topicId, tabId }) {
     if (!topicId || tabId == null) return;
-    pinHumanSelection(topicId, Number(tabId));
-    if (ui.topic()?.id === topicId && ui.route().route === 'chat') {
-      pendingDesktopFocus = null;
-      previewVer.touch(PREVIEW_VIEW_ID);
-      desktopBrowserVer.touch('state');
-      if (ui.viewOpen(PREVIEW_VIEW_ID)) ui.render([]);
-      else ui.panel.openTab(PREVIEW_VIEW_ID, { from: null });
-    } else {
-      pendingDesktopFocus = { topicId, tabId: Number(tabId) };
-      ui.openTopic(topicId);
+    pendingDesktopFocus = { topicId, tabId: Number(tabId) };
+    if (flushPendingDesktopFocus()) return;
+    if (ui.route().route !== 'chat' || ui.topic()?.id !== topicId) {
+      ui.openTopic(topicId, { after: flushPendingDesktopFocus });
     }
   }
 
@@ -1381,6 +1391,7 @@ export default function (ui) {
   actions.hlPreviewSpectate = function () {
     const current = ensureTopic();
     if (!current) return;
+    pendingDesktopFocus = null;
     const topicId = current.id;
     const topicTabs = desktopTabsForTopic(topicId);
     const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
@@ -1566,15 +1577,7 @@ export default function (ui) {
     if (nextId) {
       ensureTopic();
       fetchRoots(nextId).then(function () { ui.render('hlFiles'); }, function () {});
-      if (pendingDesktopFocus && pendingDesktopFocus.topicId === nextId) {
-        const focus = pendingDesktopFocus;
-        pendingDesktopFocus = null;
-        pinHumanSelection(nextId, focus.tabId);
-        previewVer.touch(PREVIEW_VIEW_ID);
-        desktopBrowserVer.touch('state');
-        if (ui.viewOpen(PREVIEW_VIEW_ID)) ui.render([]);
-        else ui.panel.openTab(PREVIEW_VIEW_ID, { from: null });
-      }
+      flushPendingDesktopFocus();
     } else {
       resetTopic(null);
     }

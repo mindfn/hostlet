@@ -57,7 +57,9 @@
 .wpv-tabs-strip { display: flex; align-items: center; gap: var(--sp-hair); flex: 0 1 auto; min-width: 0; }
 .wpv-tabs > .btn { flex: none; }
 /* from ws-code.css */ .wpv-tab { position: relative; display: inline-flex; align-items: center; flex: 0 0 auto; max-width: calc(40 * var(--unit)); height: var(--ctl-s); border-radius: var(--r-m) var(--r-m) 0 0; color: var(--fg-muted); }
-/* from ws-code.css */ .wpv-tab > button[role="tab"] { display: flex; align-items: center; gap: var(--sp-xs); flex: 1; min-width: 0; height: 100%; padding: 0 var(--sp-xl) 0 var(--sp-s); border: 0; background: none; color: inherit; font: inherit; font-size: var(--fs-s); text-align: left; white-space: nowrap; overflow: clip; text-overflow: ellipsis; cursor: pointer; }
+/* from ws-code.css */ .wpv-tab > button[role="tab"] { display: flex; align-items: center; gap: var(--sp-xs); flex: 1; min-width: 0; height: 100%; padding: 0 var(--sp-s); border: 0; background: none; color: inherit; font: inherit; font-size: var(--fs-s); text-align: left; white-space: nowrap; overflow: clip; text-overflow: ellipsis; cursor: pointer; }
+.wpv-tab:has(> .btn-icon) > button[role="tab"] { padding-right: var(--sp-xs); }
+.wpv-tab > button[role="tab"] > :not(.pdl-ellipsis) { flex: none; }
 /* from ws-items.css */ .tk-st { display: grid; place-items: center; width: var(--av-s); height: var(--av-s); padding: 0; border: 0; background: none; border-radius: 50%; cursor: pointer; }
 /* from ws-items.css */ .tk-g { width: var(--ic-s); height: var(--ic-s); border-radius: var(--r-full); box-shadow: inset 0 0 0 1.5px var(--fg-faint); }
 /* from ws-items.css */ .tk-st:hover .tk-g { box-shadow: inset 0 0 0 1.5px var(--accent-fg); }
@@ -310,7 +312,7 @@ form.search { margin: 0; }
 /* from ws-code.css */ .panel-body > :has(.tm), .panel-body > :has(.wpv), .panel-body > .vw-view > :is(.tm, .wpv) { flex: 1; min-height: 0; }
 /* from ws-code.css */ .wpv-tab.on { background: var(--bg-page); color: var(--fg-strong); }
 /* from ws-code.css */ .wpv-tab:not(.on):hover { color: var(--accent-fg); }
-/* from ws-code.css */ .wpv-tab > .btn-icon { flex: none; margin: 0 var(--sp-hair) 0 calc(-1 * var(--sp-xl)); opacity: 0; }   /* 关闭排在名字后面，叠进名字按钮留出的右边距（负外边距 = 声明过的叠放），不再绝对定位 */
+/* from ws-code.css */ .wpv-tab > .btn-icon { flex: none; margin: 0 var(--sp-hair) 0 0; opacity: 0; }   /* 关闭排在名字按钮右侧独立占位，不与文字重叠 */
 /* from ws-code.css */ .wpv-tab:hover > .btn-icon, .wpv-tab.on > .btn-icon, .wpv-tab:focus-within > .btn-icon { opacity: 1; }
 .chat-head .wpv-tabs { flex: 0 1 auto; padding: 0; }
 .chat-head .wpv-tab { border-radius: var(--r-m); }
