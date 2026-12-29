@@ -7,6 +7,7 @@ import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { HANDLED, HttpError, OperationReceiptError, operationErrorText } from '../src/core/entry.ts';
 import { check, httpArgs, memberInput, object, type Schema } from '../src/core/ops.ts';
 import type { Card } from '../src/sdk/contracts.ts';
+import type { Message, Topic } from '../src/core/types.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import { Phase, type InstanceContext, type TurnInput, type Work, type WorkOp } from 'hostlet/sdk';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
@@ -2869,6 +2870,67 @@ test('what is done to a topic a member does to the one it is in: the declaration
   await t.close();
 });
 
+test('topic creation validates custom ids and publishes the first delivery settings atomically', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  t.config.set('settings', 'a2a.defaultMember', bob.id);
+  const id = 'top_dmann';
+  const updates: { members?: string[]; routing?: Topic['routing'] }[] = [];
+  t.host.runtime._listen('topic.updated', (payload) => {
+    const { topic } = payload as Events['topic.updated'];
+    if (topic.id === id) updates.push({ members: topic.members, routing: topic.routing });
+  });
+  const post = (path: string, input: object) => fetch(`${t.host.url}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input),
+  });
+  const create = (input: object) => post('/api/topics', input);
+  for (const invalid of ['', 'topic_a', 'top_a_b', 'top_a/../b', 'top_A', 'top_a\n', `top_${'a'.repeat(125)}`]) {
+    assert.equal((await create({ id: invalid })).status, 400, JSON.stringify(invalid));
+  }
+  for (const routing of [{ mode: 'fix' }, { mode: 'fix', target: '@missing' }, { mode: 'other' }, null]) {
+    assert.equal((await create({ id, routing })).status, 400);
+    assert.equal(t.topics.get(id), undefined);
+    assert.equal(existsSync(join(t.home, 'topics', id)), false);
+  }
+  const generated = await create({ members: [], routing: { mode: 'recent' } });
+  assert.equal(generated.status, 200);
+  const automatic = await generated.json() as Topic;
+  assert.match(automatic.id, /^top_[0-9a-z]+$/);
+  assert.equal(automatic.members, undefined);
+  assert.equal(automatic.routing, undefined);
+
+  const input = { id, title: 'Chat with Ann', members: ['@ann', ann.id], routing: { mode: 'fix', target: '@ann' } };
+  const creation = await Promise.all([create(input), create(input)]);
+  assert.deepEqual(creation.map((res) => res.status).sort(), [200, 409]);
+  const topic = await creation.find((res) => res.ok)!.json() as Topic;
+  const policy = { members: [ann.id], routing: { mode: 'fix', target: ann.id } };
+  assert.equal(topic.id, id);
+  assert.deepEqual(updates, [policy]);
+  const saved = JSON.parse(readFileSync(join(topic.dir, 'topic.json'), 'utf8')) as Topic;
+  assert.deepEqual({ members: saved.members, routing: saved.routing }, policy);
+  const say = async (content: string) => {
+    const response = await post(`/api/topics/${id}/messages`, { content });
+    assert.equal(response.status, 200);
+    return (await response.json() as { message: Message }).message;
+  };
+  const sent = await say('!say hello');
+  assert.deepEqual(sent.to, [ann.id]);
+  const outside = await say(`${mention('bob')} hello`);
+  assert.deepEqual(outside.to, []);
+  assert.match(outside.note ?? '', /Bob 不在这个主题的成员名单里/);
+  await until(() => t.a2a.turns(id).some((turn) => turn.memberId === ann.id && turn.status === 'completed'), 'Ann to answer');
+  assert.equal(t.a2a.turns(id).some((turn) => turn.memberId === bob.id), false);
+
+  t.topics.archive(id);
+  assert.equal((await create(input)).status, 409);
+  t.topics.remove(id);
+  const trashed = await create(input);
+  assert.equal(trashed.status, 409);
+  assert.match((await trashed.json() as { error: string }).error, /已在垃圾桶/);
+});
+
 test('the tree of topics is the same operations for the console and for members; a member changes its own topic and those under it, and may put a topic anywhere', async () => {
   const firstSummaries = new Map<string, string>();
   const t = await testHost(undefined, [{
@@ -2917,7 +2979,7 @@ test('the tree of topics is the same operations for the console and for members;
   const listed = (await topicTool('tools/list')) as { name: string; inputSchema: { properties: object; required: string[] } }[];
   const topicTools = listed.filter((one) => one.name.startsWith('topic_') && one.name !== 'topic_read');
   assert.deepEqual(topicTools.map((one) => [one.name, Object.keys(one.inputSchema.properties).join(' '), one.inputSchema.required.join(' ')]), [
-    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'title parentId refs topicRefs tags summary', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members routing visibility view', ''],
+    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'id title parentId refs topicRefs tags summary members routing', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members routing visibility view', ''],
     ['topic_about', 'id', ''], ['topic_summary', 'text expectedVersion', 'text'],
   ]);
   assert.equal(await topicTool('topic_tree'), `${initialTree}\n- 新主题（${top.id}）\n- a（${a.id}）\n  - b（${b.id}） #t`);
@@ -2926,7 +2988,17 @@ test('the tree of topics is the same operations for the console and for members;
   assert.deepEqual([t.topics.summary(c.id), c.routing, t.topics.log(1)[0]!.by], ['第一份摘要', undefined, ann.id]);
   assert.equal(firstSummaries.get(c.id), '第一份摘要', 'the first notification has the summary supplied by the member');
   assert.match(await topicTool('topic_create', {}), /要给新主题一个标题/);
-  assert.match(await topicTool('topic_create', { title: 'top one', parentId: 'root' }), /^已开主题「top one」/);
+  assert.equal(await topicTool('topic_create', { title: 'top one', id: 'top_toolone', parentId: 'root', members: ['@ann', ann.id], routing: { mode: 'fix', target: 'topic' } }), '已开主题「top one」，编号 top_toolone。');
+  const toolTopic = t.topics.get('top_toolone')!;
+  assert.deepEqual([toolTopic.members, toolTopic.routing], [[ann.id], { mode: 'fix', target: 'topic' }]);
+  assert.match(await topicTool('topic_create', { title: 'invalid id', id: 'top_bad_id' }), /自定义主题编号/);
+  const openapi = await (await fetch(`${t.host.url}/api/openapi.json`)).json() as any;
+  const createInput = openapi.paths['/api/topics'].post.requestBody.content['application/json'].schema;
+  const toolInput = listed.find(({ name }) => name === 'topic_create')!.inputSchema;
+  assert.deepEqual(Object.keys(toolInput.properties), Object.keys(createInput.properties));
+  assert.deepEqual(createInput.required, []);
+  assert.deepEqual(createInput.properties.id, (toolInput.properties as { id: Schema }).id);
+  assert.deepEqual(createInput.properties.routing, (toolInput.properties as { routing: Schema }).routing);
   const bAboutText = await topicTool('topic_about');
   assert.match(bAboutText, new RegExp(`^主题：「a › b」（编号 ${b.id}）`));
   assert.match(bAboutText, new RegExp(`摘要版本：${t.topics.summaryVersion(b.id)}`));

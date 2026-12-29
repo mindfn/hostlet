@@ -68,6 +68,10 @@ export const draftSchema = object({
 
 type Editable = Pick<Topic, 'title' | 'parentId' | 'tags' | 'refs' | 'pinned' | 'caps' | 'view' | 'members' | 'routing' | 'visibility' | 'deletedAt' | 'archivedAt'>;
 type TopicPatch = Partial<Omit<Editable, 'deletedAt' | 'archivedAt' | 'refs'>> & { refs?: TopicRefInput[] };
+type TopicCreateInput = Partial<Pick<Topic, 'id' | 'title' | 'parentId' | 'tags' | 'members' | 'routing' | 'visibility'>> & {
+  refs?: TopicRefInput[];
+  summary?: string;
+};
 
 export interface DescribedTopicRef {
   topicId: string;
@@ -180,7 +184,7 @@ export interface Topics {
   refsOf(id: string): DirRef[];
   topicRefsOf(id: string): DescribedTopicRef[];
   referencedBy(id: string): DescribedTopicRef[];
-  create(input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; routing?: TopicRouting; visibility?: Topic['visibility']; summary?: string }, by?: string): Topic;
+  create(input: TopicCreateInput, by?: string): Topic;
   update(id: string, patch: TopicPatch, by?: string): Topic;
   updateWithChange(id: string, patch: TopicPatch, by?: string): { topic: Topic; change?: TreeChange };
   isArchived(id: string): boolean;
@@ -372,11 +376,17 @@ const UNTITLED = '新主题';
 const SYSTEM_TITLE = '系统';
 const SYSTEM_SUMMARY = '收纳系统运行与插件自动创建的主题。';
 const RECENT: TopicRouting = { mode: 'recent' };
+const TOPIC_ID_PATTERN = /^top_[0-9a-z]+$/;
+export const topicCreateIdSchema = {
+  type: 'string', pattern: TOPIC_ID_PATTERN.source, maxLength: 128,
+  description: '自定义主题编号，必须以 top_ 开头，后接小写英文字母或数字，最长 128 字符。省略时自动生成。',
+} as const;
 const TOPIC_PATCH_KEYS = ['title', 'parentId', 'tags', 'refs', 'pinned', 'caps', 'view', 'members', 'routing', 'visibility'] as const;
 const KEEP_DAYS = 'topics.trashKeepDays';
 export const SUMMARY_MAX_CHARS = 'topics.summaryMaxChars';
 const DAY = 86_400_000;
 const normalizeSummary = (text: string) => text.replace(/\r\n?/g, '\n').trim();
+const normalizeMembers = (members: string[] | null | undefined) => [...new Set((members ?? []).map(String))];
 const summaryVersionOf = (text: string) => createHash('sha256').update(normalizeSummary(text)).digest('hex').slice(0, 16);
 type SummaryAuthor = { version: string; by: string };
 const parseSummaryAuthor = (raw: unknown): SummaryAuthor | undefined => {
@@ -803,9 +813,18 @@ export function topicsPlugin(home: Home): Plugin {
       };
       const undoPlan = (id: string) => {
         const history = readLog();
-        const entry = history.find((change) => change.id === id);
+        const entryIndex = history.findIndex((change) => change.id === id);
+        const entry = history[entryIndex];
         if (!entry) throw new Error('没有这条改动记录');
         const topic = need(entry.topicId);
+        const covered = new Set(entry.affected ?? [entry.topicId]);
+        // Creation, unlike restoration, has no affected batch. A later creation ends the old topic's history.
+        for (let i = history.length - 1; i > entryIndex; i--) {
+          const later = history[i]!;
+          if (!later.affected && later.before.deletedAt != null && later.after.deletedAt === null && covered.has(later.topicId)) {
+            throw new HttpError(409, `主题编号已重新使用，不能撤销这条记录：${later.topicId}`);
+          }
+        }
         let affected = [topic];
         if (entry.after.deletedAt != null) {
           if (trashChanges.get(topic.id) !== id) {
@@ -824,14 +843,21 @@ export function topicsPlugin(home: Home): Plugin {
         return { entry, topic, affected, history };
       };
 
-      const createTopic = (input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; routing?: TopicRouting; visibility?: Topic['visibility']; summary?: string; pinned?: boolean; view?: TopicView | null }, by: string, ownership?: { plugin?: string; system?: boolean }) => {
-        const id = newId('top');
+      const createTopic = (input: TopicCreateInput & { pinned?: boolean; view?: TopicView | null }, by: string, ownership?: { plugin?: string; system?: boolean }) => {
+        if (input.id !== undefined && (typeof input.id !== 'string' || input.id.length > topicCreateIdSchema.maxLength || !TOPIC_ID_PATTERN.test(input.id))) {
+          throw new HttpError(400, topicCreateIdSchema.description);
+        }
+        const id = input.id ?? newId('top');
+        const existing = all.get(id);
+        if (existing) throw new HttpError(409, existing.deletedAt !== null ? `主题已在垃圾桶：${id}` : `主题编号已存在：${id}`);
         const now = Date.now();
         const title = input.title?.trim() ?? '';
         const refs = normalizeRefs(id, input.refs ?? [], []);
+        const members = normalizeMembers(input.members).filter(Boolean);
         const topic: Topic = {
           id, title: title || UNTITLED, ...(title ? {} : { autoTitle: true as const }), parentId: null, tags: input.tags ?? [], refs,
           pinned: input.pinned ?? false, caps: {}, view: input.view ? normalizeView(input.view) : null, dir: dirOf(id), createdAt: now, lastActiveAt: now, archivedAt: null, deletedAt: null,
+          ...(members.length ? { members } : {}),
           ...(input.routing && input.routing.mode !== 'recent' ? { routing: input.routing } : {}),
           ...(input.visibility === 'local' ? { visibility: input.visibility } : {}),
         };
@@ -840,14 +866,29 @@ export function topicsPlugin(home: Home): Plugin {
           fits(input.parentId, 1);
           topic.parentId = input.parentId;
         }
-        for (const sub of ['artifacts', 'tmp']) mkdirSync(join(topic.dir, sub), { recursive: true });
         const initialSummary = normalizeSummary(input.summary ?? '');
-        writeSummary(id, initialSummary);
-        if (initialSummary) summaryAuthors.set(id, { version: summaryVersionOf(initialSummary), by });
-        ownedTopic(topic, ownership);
-        save(topic);
+        try {
+          mkdirSync(topic.dir);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new HttpError(409, `主题目录已存在：${id}`);
+          throw error;
+        }
+        try {
+          for (const sub of ['artifacts', 'tmp']) mkdirSync(join(topic.dir, sub));
+          writeSummary(id, initialSummary);
+          if (initialSummary) summaryAuthors.set(id, { version: summaryVersionOf(initialSummary), by });
+          ownedTopic(topic, ownership);
+          save(topic);
+          record(id, { deletedAt: now }, { deletedAt: null }, by);
+        } catch (error) {
+          removePathSync(topic.dir, { recursive: true, force: true });
+          index.erase(id);
+          summaryAuthors.delete(id);
+          owners.delete(id);
+          systems.delete(id);
+          throw error;
+        }
         all.set(id, topic);
-        record(id, { deletedAt: now }, { deletedAt: null }, by);
         return announce(topic, { prior: null, ...(refs.some(isDirRef) ? { before: { refs: [] } } : {}) });
       };
       const topics: Topics = {
@@ -921,7 +962,7 @@ export function topicsPlugin(home: Home): Plugin {
           for (const key of TOPIC_PATCH_KEYS) if (Object.hasOwn(source, key)) picked[key] = source[key];
           const { refs, title: rawTitle, ...patch } = picked as TopicPatch;
           const title = rawTitle?.trim();
-          const who = patch.members !== undefined ? { members: [...new Set((patch.members ?? []).map(String))] } : {};
+          const who = patch.members !== undefined ? { members: normalizeMembers(patch.members) } : {};
           // Absent, null (an undone change) and `recent` are one routing; absent, null and `all` are one visibility.
           if (patch.routing !== undefined && JSON.stringify(patch.routing ?? RECENT) === JSON.stringify(topic.routing ?? RECENT)) delete patch.routing;
           if (patch.visibility !== undefined && (patch.visibility ?? 'all') === (topic.visibility ?? 'all')) delete patch.visibility;

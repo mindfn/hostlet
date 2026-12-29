@@ -4,10 +4,10 @@ import { HttpError, type Op } from './entry.ts';
 import { ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { stripMentionMarks } from './mentions.ts';
-import { array, object, type Schema } from './ops.ts';
+import { array, check, object, type Schema } from './ops.ts';
 import { blockText, topicText } from '../sdk/topic-text.ts';
 import { Phase } from '../sdk/hooks.ts';
-import { createTopicCapsContext, createTopicContext, draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, type TopicAbout, type TreeChange } from './topics.ts';
+import { createTopicCapsContext, createTopicContext, draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, topicCreateIdSchema, type TopicAbout, type TreeChange } from './topics.ts';
 import { dirRefSchema as dirRef, isDirRef, isTopicRef, TOPIC_TARGET, topicRefSchema as topicRef, topicSchema } from './types.ts';
 import type { Topic, TopicRef, TopicRefInput, TopicRouting, TopicView } from './types.ts';
 
@@ -28,6 +28,19 @@ const numberValue = { type: 'number' } as const;
 const booleanValue = { type: 'boolean' } as const;
 const fields = topicSchema.properties;
 const { archivedAt, view: topicView } = fields;
+const membersInput = {
+  ...array({ type: 'string', member: true }), description: '在这个主题里干活的成员。空数组表示所有成员。',
+} as const;
+const routingInput = {
+  oneOf: [
+    fields.routing.oneOf[0],
+    object({
+      mode: fields.routing.oneOf[1].properties.mode,
+      target: { type: 'string', description: `成员编号或 @ 名；填 ${TOPIC_TARGET} 是只发进频道、不叫醒谁` },
+    }, ['mode', 'target']),
+  ],
+  description: `机主在这里没点名、也不是回复时发给谁：{ mode: 'recent' } 跟最近交谈的成员（没有就交全局默认成员），{ mode: 'fix', target } 固定交给 target`,
+} as const;
 const editableTopic = {
   title: fields.title, parentId: fields.parentId, tags: fields.tags, refs: fields.refs, pinned: fields.pinned, caps: fields.caps,
   view: topicView,
@@ -128,6 +141,15 @@ export function topicOps(ctx: Ctx): void {
     return topic ? `「${topic.title}」（${id}）` : id;
   };
   const nameOf = (id: string) => ctx.get('members').get(id)?.name ?? id;
+  const resolveRouting = (routing: TopicRouting | undefined): TopicRouting | undefined => {
+    if (routing === undefined) return;
+    // Validate the selected branch of the tagged union before resolving its target.
+    const problem = check(routingInput.oneOf[routing?.mode === 'fix' ? 1 : 0], routing, 'routing');
+    if (problem) throw new HttpError(400, problem);
+    return routing.mode === 'fix' && routing.target !== TOPIC_TARGET
+      ? { mode: 'fix', target: ctx.get('members').requireId(routing.target) }
+      : routing;
+  };
   const parentOf = (value: string | null | undefined): string | null | undefined => (value === undefined ? undefined : value === null || value === ROOT || value === '' ? null : value);
   const cleanCapText = (value: string) => value.replace(/\s+/g, ' ').trim();
   const normalizeCapText = (value: string) => cleanCapText(value).normalize('NFKC');
@@ -367,16 +389,19 @@ export function topicOps(ctx: Ctx): void {
   op({
     name: 'topics.create', about: '开一个新主题。summary 是它的第一份摘要：它是干嘛的、要做成什么。',
     input: object({
+      id: topicCreateIdSchema,
       title: { type: 'string' }, parentId: { type: 'string', description: `放在哪个主题下面（主题编号）；填 ${ROOT} 是顶层` },
       refs: strings('它用到的、在别处的目录'), topicRefs: strings('它引用的其他主题编号'),
       tags: strings(), summary: { type: 'string', description: '主题的用途和期望交付，作为第一份摘要' },
+      members: membersInput, routing: routingInput,
     }),
     output: topicOutput, sdk: true,
     http: ['POST', '/api/topics'], agent: true, topic: 'parentId', reach: 'any', tool: tool('topic_create'),
-    run(args: { title?: string; parentId?: string; tags?: string[]; summary?: string } & RefLists, caller) {
+    run(args, caller) {
       // A person may start one from a sentence, with no title yet; a member opens one for something it can name.
       if (caller.member && !args.title?.trim()) throw new Error('要给新主题一个标题（title）');
       return topics.create({
+        id: args.id, members: args.members, routing: resolveRouting(args.routing),
         title: args.title, summary: args.summary, parentId: parentOf(args.parentId) ?? null, tags: args.tags, refs: refsFrom(args),
       }, caller.member?.id);
     },
@@ -397,14 +422,8 @@ export function topicOps(ctx: Ctx): void {
       id, title: { type: 'string' }, parentId: { type: ['string', 'null'], description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 或 null 是顶层` }, tags: strings(),
       refs: strings('整份替换这个主题自己引用的目录'), topicRefs: strings('整份替换这个主题自己引用的主题编号'),
       pinned: { type: 'boolean', description: '人在侧栏里把它置顶' },
-      members: { type: ['array', 'null'], items: { type: 'string', member: true }, description: '在这个主题里干活的成员。null 或空数组表示所有成员' },
-      routing: {
-        oneOf: [
-          object({ mode: { type: 'string', enum: ['recent'] } }, ['mode']),
-          object({ mode: { type: 'string', enum: ['fix'] }, target: { type: 'string', description: `成员编号或 @ 名；填 ${TOPIC_TARGET} 是只发进频道、不叫醒谁` } }, ['mode', 'target']),
-        ],
-        description: `机主在这里没点名、也不是回复时发给谁：{ mode: 'recent' } 跟最近交谈的成员（没有就交全局默认成员），{ mode: 'fix', target } 固定交给 target`,
-      },
+      members: { ...membersInput, type: ['array', 'null'], description: '在这个主题里干活的成员。null 或空数组表示所有成员' },
+      routing: routingInput,
       visibility: { type: 'string', enum: ['all', 'local'], description: '主题里有外部成员时，只发给本机成员的消息默认谁看得到：all 公开，local 仅本机' },
       view: {
         type: ['object', 'null'] as const,
@@ -435,7 +454,7 @@ export function topicOps(ctx: Ctx): void {
       const { topic, change } = topics.updateWithChange(found.id, {
         ...rest,
         ...(members !== undefined ? { members: members ?? [] } : {}),
-        ...(routing ? { routing: routing.mode === 'fix' && routing.target !== TOPIC_TARGET ? { mode: 'fix', target: ctx.get('members').requireId(routing.target) } : routing } : {}),
+        routing: resolveRouting(routing ?? undefined),
         ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),
         ...(refs || topicRefs ? { refs: refsFrom({ refs, topicRefs }, found.refs) } : {}),
       }, by);

@@ -1,10 +1,59 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { topicText } from '../src/sdk/topic-text.ts';
+import type { Topic } from '../src/core/types.ts';
 import type { TopicAbout } from '../src/core/topics.ts';
 import { mention, runTurnInit, testHost, until } from './helpers.ts';
+
+test('a requested topic id cannot overwrite an existing path and can be retried after an initialization failure', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const root = join(t.home, 'topics');
+  const occupied = join(root, 'top_occupied');
+  writeFileSync(occupied, 'keep me');
+  assert.throws(() => t.topics.create({ id: 'top_occupied' }), { status: 409 });
+  assert.equal(readFileSync(occupied, 'utf8'), 'keep me');
+
+  const log = join(root, 'tree-log.jsonl');
+  t.topics.create({ title: 'Ensure the tree log exists' });
+  renameSync(log, `${log}.bak`);
+  mkdirSync(log);
+  const id = 'top_retry';
+  try {
+    assert.throws(() => t.topics.create({ id, summary: 'incomplete' }));
+    assert.equal(t.topics.get(id), undefined);
+    assert.equal(t.topics.children(null).some((topic) => !topic || topic.id === id), false);
+    assert.equal(existsSync(join(root, id)), false);
+  } finally {
+    rmdirSync(log);
+    renameSync(`${log}.bak`, log);
+  }
+  const retried = t.topics.create({ id, members: [''], routing: { mode: 'recent' } });
+  const stored = JSON.parse(readFileSync(join(retried.dir, 'topic.json'), 'utf8')) as Topic;
+  assert.equal(stored.members, undefined);
+  assert.equal(stored.routing, undefined);
+});
+
+test('recreating a purged id closes the old tree changes but allows undo on the current topic', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const id = 'top_reused';
+  const original = t.topics.create({ id, title: 'Original' });
+  t.topics.update(id, { title: 'Edited original' });
+  const oldChanges = t.topics.log(2);
+  t.topics.remove(id);
+  assert.deepEqual(t.topics.purge(id), [id]);
+
+  const replacement = t.topics.create({ id, title: 'Replacement' });
+  assert.notEqual(replacement, original);
+  for (const change of oldChanges) assert.throws(() => t.topics.undo(change.id), { status: 409 });
+  assert.equal(t.topics.get(id)?.title, 'Replacement');
+  assert.equal(t.topics.get(id)?.deletedAt, null);
+  t.topics.undo(t.topics.log(1)[0]!.id);
+  assert.ok(t.topics.trash().some((row) => row.id === id));
+});
 
 test('a topic is a node of a tree with its own folder; moving it changes only its parent, and every change can be undone', async () => {
   const t = await testHost();
