@@ -2,9 +2,9 @@
 // for the Hostlet desktop built-in browser bridge. Kept free of Electron imports so it runs in
 // cross-platform unit tests as well as inside the desktop shell.
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, join, posix, resolve, sep } from 'node:path';
 
 export const PERSIST_BROWSER_PARTITION = 'persist:browser';
 export const MAX_UNIX_SOCKET_BYTES = 100; // macOS sockaddr_un.sun_path limit is 104 bytes
@@ -21,7 +21,6 @@ export const SITE_PERMISSIONS = Object.freeze(new Set([
 
 /** Exact root-session CDP methods handled locally by the bridge (never domain wildcards). */
 export const ROOT_COMMAND_ALLOWLIST = Object.freeze(new Set([
-  'Browser.cancelDownload',
   'Browser.getVersion',
   'Browser.setDownloadBehavior',
   'Storage.clearCookies',
@@ -131,8 +130,6 @@ export const TAB_COMMAND_ALLOWLIST = Object.freeze(new Set([
 
 /** Exact root-level CDP events emitted by the bridge to topic-bound connections. */
 export const ROOT_EVENT_ALLOWLIST = Object.freeze(new Set([
-  'Browser.downloadProgress',
-  'Browser.downloadWillBegin',
   'Target.attachedToTarget',
   'Target.detachedFromTarget',
 ]));
@@ -351,46 +348,6 @@ export function validatePathsInRoots(paths, roots) {
     checked.push(canonTarget);
   }
   return { ok: true, paths: checked };
-}
-
-export function sanitizeDownloadFilename(suggested) {
-  const raw = typeof suggested === 'string' ? suggested : '';
-  const leaf = raw.replace(/\\/g, '/').split('/').pop() ?? '';
-  let clean = leaf
-    .replace(/[\x00-\x1f\x7f]/g, '')
-    .replace(/[<>:"|?*]/g, '_')
-    .trim()
-    .replace(/^\.+|\.+$/g, '');
-  if (!clean || clean === '.' || clean === '..') clean = 'download';
-  if (clean.length > 180) {
-    const ext = extname(clean).slice(0, 24);
-    const stem = clean.slice(0, 180 - ext.length) || 'download';
-    clean = `${stem}${ext}`;
-  }
-  return clean;
-}
-
-/**
- * Compute a safe destination inside `<roots[0]>/tmp/browser/` for an unambiguously attributed
- * Agent download, ensuring no symlink or filename traversal can escape `roots[0]`.
- */
-export function resolveAgentDownloadPath(roots, suggestedFilename, { exists = existsSync } = {}) {
-  const rootCheck = validatePathsInRoots([], roots);
-  if (!rootCheck.ok) return rootCheck;
-  const topicRoot = canonicalPath(roots[0]);
-  const dir = join(topicRoot, 'tmp', 'browser');
-  const dirCheck = validatePathsInRoots([dir], [topicRoot]);
-  if (!dirCheck.ok) return { ok: false, error: 'Download directory resolves outside topic root' };
-  const safeName = sanitizeDownloadFilename(suggestedFilename);
-  const ext = extname(safeName);
-  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
-  let candidate = join(dir, safeName);
-  for (let i = 1; exists(candidate) && i < 10_000; i++) {
-    candidate = join(dir, `${stem}-${i}${ext}`);
-  }
-  const finalCheck = validatePathsInRoots([candidate], [topicRoot]);
-  if (!finalCheck.ok) return { ok: false, error: 'Download destination resolves outside topic root' };
-  return { ok: true, dir: dirCheck.paths[0], path: finalCheck.paths[0] };
 }
 
 function mapSameSiteToCdp(sameSite) {

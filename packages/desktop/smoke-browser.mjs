@@ -1,6 +1,6 @@
 // End-to-end Electron smoke checks for the desktop built-in browser pool and CDP bridge.
 // Runs inside `HOSTLET_DESKTOP_SMOKE=1` on both macOS and Windows CI runners.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -264,9 +264,9 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     const fileCount = await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("file").files.length', returnByValue: true }, sidA);
     out.uploadInsideRootsAllowed = fileCount?.result?.value === 1;
 
-    // 10. Causal download attribution:
+    // 10. Fail-closed download policy: ordinary page downloads NEVER auto-write into `<topicDir>`
+    // even while an active call lease exists (user-confirmation fallback), and `deny` cancels them.
     mark('downloads');
-    //   10a) Timer-driven background download during an active lease (no user gesture, no Page.navigate) -> MUST NOT auto-save (`unattributed-download`).
     const beforeTimerLen = downloadTelemetry.length;
     await clientA.cdp('Runtime.evaluate', { expression: 'setTimeout(() => document.getElementById("dl").click(), 10); true' }, sidA);
     for (let i = 0; i < 40; i++) {
@@ -274,33 +274,33 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
       await new Promise((r) => setTimeout(r, 100));
     }
     const timerRecord = downloadTelemetry.slice(beforeTimerLen).find((t) => t.action === 'user-confirmation');
-    out.timerDownloadNotAutoSaved = !!timerRecord && timerRecord.reason === 'unattributed-download';
 
-    //   10b) Causal Agent user-gesture action under active lease -> auto-saved in <topicADir>/tmp/browser.
-    const beforeDlLen = downloadTelemetry.length;
-    await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("dl").click(); true', userGesture: true }, sidA);
-    for (let i = 0; i < 60; i++) {
-      const done = clientA.events.find((e) => e.method === 'Browser.downloadProgress' && e.params?.state === 'completed');
-      if (done) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    const savedRecord = downloadTelemetry.slice(beforeDlLen).find((t) => t.action === 'agent-saved');
-    out.agentDownloadSaved = !!savedRecord && existsSync(savedRecord.savePath)
-      && readFileSync(savedRecord.savePath, 'utf8') === 'agent-download-body';
-
-    //   10c) Download with no active lease -> user confirmation (`no-active-call`).
-    await clientA.control('call.end', { callId: 'smoke-call-1' });
-    const beforeUnattributed = downloadTelemetry.length;
+    const beforeGestureLen = downloadTelemetry.length;
     await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("dl").click(); true', userGesture: true }, sidA);
     for (let i = 0; i < 40; i++) {
-      if (downloadTelemetry.length > beforeUnattributed) break;
+      if (downloadTelemetry.length > beforeGestureLen) break;
       await new Promise((r) => setTimeout(r, 100));
     }
-    const unattr = downloadTelemetry.slice(beforeUnattributed).find((t) => t.action === 'user-confirmation');
-    out.unattributedDownloadNotAutoSaved = !!unattr && unattr.reason === 'no-active-call';
+    const gestureRecord = downloadTelemetry.slice(beforeGestureLen).find((t) => t.action === 'user-confirmation');
 
-    // 11. Real mouse input (`before-mouse-event`) vs CDP input, human-contention download fallback,
-    // ephemeral non-adoptability, and auto-reap preservation.
+    await clientA.cdp('Browser.setDownloadBehavior', { behavior: 'deny' });
+    const beforeDenyLen = downloadTelemetry.length;
+    await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("dl").click(); true', userGesture: true }, sidA);
+    for (let i = 0; i < 40; i++) {
+      if (downloadTelemetry.length > beforeDenyLen) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const denyRecord = downloadTelemetry.slice(beforeDenyLen).find((t) => t.action === 'denied');
+    await clientA.cdp('Browser.setDownloadBehavior', { behavior: 'default' });
+    await clientA.control('call.end', { callId: 'smoke-call-1' });
+
+    out.downloadsNeverAutoWriteTopic = !!timerRecord && timerRecord.reason === 'no-reliable-attribution'
+      && !!gestureRecord && gestureRecord.reason === 'no-reliable-attribution'
+      && !!denyRecord && denyRecord.reason === 'download-denied'
+      && !existsSync(join(topicADir, 'tmp', 'browser'));
+
+    // 11. Real mouse input (`before-mouse-event`) vs CDP input, ephemeral non-adoptability,
+    // and auto-reap preservation.
     mark('mouse-and-reap');
     const isWin = process.platform === 'win32';
     const hostWin = new BaseWindow({
@@ -316,33 +316,20 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     try {
       const persistTabId = tabsA[0].tabId;
       pool.attachViewToHostWindow(persistTabId, hostWin, { x: 0, y: 0, width: 800, height: 600 }, 'docked');
-      // CDP mouse click on a docked tab must NOT mark adoptedByHuman or lastHumanInputAt.
+      // CDP mouse click on a docked tab must NOT mark adoptedByHuman.
       await clientA.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, sidA);
       await clientA.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, sidA);
       const afterCdpClick = (await clientA.control('listTabs')).find((t) => t.tabId === persistTabId);
       const cdpDidNotAdopt = afterCdpClick?.adoptedByHuman === false;
 
-      // Start an active Agent lease, then send a REAL Electron mouseDown to trigger `before-mouse-event`.
-      await clientA.control('call.begin', { callId: 'smoke-contention', tabId: persistTabId, roots: [topicADir] });
-      await new Promise((r) => setTimeout(r, 20));
+      // Send a REAL Electron mouseDown to trigger `before-mouse-event` -> marks adoptedByHuman = true.
       const persistEntry = pool.getEntry(persistTabId);
       persistEntry.wc.sendInputEvent({ type: 'mouseDown', x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 });
       persistEntry.wc.sendInputEvent({ type: 'mouseUp', x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 });
       await new Promise((r) => setTimeout(r, 100));
       const afterMouseClick = (await clientA.control('listTabs')).find((t) => t.tabId === persistTabId);
       const mouseAdopted = afterMouseClick?.adoptedByHuman === true;
-
-      // Trigger download during active lease after real human mouse input -> MUST hit human-contention (user confirmation, not auto-saved).
-      const beforeContentionLen = downloadTelemetry.length;
-      await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("dl").click(); true', userGesture: true }, sidA);
-      for (let i = 0; i < 40; i++) {
-        if (downloadTelemetry.length > beforeContentionLen) break;
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      const contentionRecord = downloadTelemetry.slice(beforeContentionLen).find((t) => t.action === 'user-confirmation');
-      await clientA.control('call.end', { callId: 'smoke-contention' });
-      out.mouseAdoptionAndContention = cdpDidNotAdopt && mouseAdopted
-        && !!contentionRecord && contentionRecord.reason === 'human-contention';
+      out.mouseAdoption = cdpDidNotAdopt && mouseAdopted;
 
       // Create an ephemeral tab, attach it to hostWin, send real mouseDown -> MUST stay adoptedByHuman === false.
       const eph = await clientA.cdp('Target.createBrowserContext');

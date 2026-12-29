@@ -2,14 +2,12 @@
 // Sole owner of the WebContentsView -> { tabId, partition, target, session, topicId, origin, adoptedByHuman }
 // registry, hidden parkWindow, persist:browser & ephemeral-* session security, popups and downloads.
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   isAllowedPageUrl,
   isAllowedSubresourceUrl,
   isWebUrl,
   PERSIST_BROWSER_PARTITION,
-  resolveAgentDownloadPath,
   SITE_PERMISSIONS,
 } from './cdp-policy.mjs';
 
@@ -37,7 +35,6 @@ export function createBrowserPool({
 
   let nextTabId = 1;
   let nextSessionId = 1;
-  let nextDownloadId = 1;
 
   /** tabId -> entry (ONLY shell-registered built-in browser views/popups; NEVER mainWindow). */
   const entries = new Map();
@@ -47,8 +44,6 @@ export function createBrowserPool({
   const ephemerals = new Map();
   /** Sessions already wired with SITE_PERMISSIONS + webRequest + will-download. */
   const wiredSessions = new WeakSet();
-  /** Active Agent-attributed downloads: guid -> { topicId, item } */
-  const activeDownloads = new Map();
   /** Last active Agent tab per topic (consumed by Step 3 workbench focus tracking). */
   const activeAgentTabs = new Map();
 
@@ -96,87 +91,21 @@ export function createBrowserPool({
     targetSession.on('will-download', (_event, item, webContents) => {
       const tabId = wcToTabId.get(webContents);
       const entry = tabId != null ? entries.get(tabId) : null;
-      const downloadInfo = {
-        url: item.getURL?.() ?? '',
-        urlChain: typeof item.getURLChain === 'function' ? item.getURLChain() : [],
-        hasUserGesture: typeof item.hasUserGesture === 'function' ? !!item.hasUserGesture() : false,
-      };
-      const attribution = bridge?.resolveDownloadAttribution(entry, downloadInfo) ?? { attributed: false, reason: 'no-bridge' };
-
-      if (!attribution.attributed) {
-        const telemetry = {
-          tabId: entry?.tabId ?? null,
-          topicId: entry?.topicId ?? null,
-          filename: item.getFilename(),
-          action: attribution.deny ? 'denied' : 'user-confirmation',
-          reason: attribution.reason,
-        };
-        onDownloadTelemetry?.(telemetry);
-        bridge?.recordDownloadTelemetry(telemetry);
-        if (attribution.deny || smoke) {
-          // Never auto-write into a topic folder; in headless smoke mode cancel so no OS dialog hangs CI.
-          item.cancel();
-        }
-        return;
-      }
-
-      const dest = resolveAgentDownloadPath(attribution.roots, item.getFilename());
-      if (!dest.ok) {
-        const telemetry = {
-          tabId: entry.tabId,
-          topicId: entry.topicId,
-          filename: item.getFilename(),
-          action: 'denied',
-          reason: dest.error,
-        };
-        onDownloadTelemetry?.(telemetry);
-        bridge?.recordDownloadTelemetry(telemetry);
-        item.cancel();
-        return;
-      }
-
-      mkdirSync(dest.dir, { recursive: true, mode: 0o700 });
-      try { chmodSync(dest.dir, 0o700); } catch {}
-      item.setSavePath(dest.path);
-
-      const guid = `hl-dl-${nextDownloadId++}`;
-      activeDownloads.set(guid, { topicId: entry.topicId, item });
+      const decision = bridge?.evaluateDownloadPolicy(entry) ?? { action: 'user-confirmation', reason: 'no-bridge' };
       const telemetry = {
-        tabId: entry.tabId,
-        topicId: entry.topicId,
+        tabId: entry?.tabId ?? null,
+        topicId: entry?.topicId ?? null,
         filename: item.getFilename(),
-        savePath: dest.path,
-        action: 'agent-saved',
-        callId: attribution.callId,
+        action: decision.action === 'deny' ? 'denied' : 'user-confirmation',
+        reason: decision.reason,
       };
       onDownloadTelemetry?.(telemetry);
       bridge?.recordDownloadTelemetry(telemetry);
-
-      bridge?.onDownloadEvent(entry.topicId, 'Browser.downloadWillBegin', {
-        frameId: entry.targetInfo?.targetId ?? '',
-        guid,
-        url: item.getURL(),
-        suggestedFilename: item.getFilename(),
-      });
-
-      item.on('updated', (_e, state) => {
-        bridge?.onDownloadEvent(entry.topicId, 'Browser.downloadProgress', {
-          guid,
-          totalBytes: item.getTotalBytes(),
-          receivedBytes: item.getReceivedBytes(),
-          state: state === 'interrupted' ? 'canceled' : 'inProgress',
-        });
-      });
-
-      item.once('done', (_e, state) => {
-        activeDownloads.delete(guid);
-        bridge?.onDownloadEvent(entry.topicId, 'Browser.downloadProgress', {
-          guid,
-          totalBytes: item.getTotalBytes(),
-          receivedBytes: item.getReceivedBytes(),
-          state: state === 'completed' ? 'completed' : 'canceled',
-        });
-      });
+      // Never auto-write ordinary page downloads into a topic folder without reliable per-download attribution.
+      // In headless smoke mode cancel so no OS Save dialog hangs CI; in desktop mode leave savePath unset for OS confirmation.
+      if (decision.action === 'deny' || smoke) {
+        item.cancel();
+      }
     });
 
     return targetSession;
@@ -306,8 +235,6 @@ export function createBrowserPool({
         containerWindow: null,
         pendingCdpInputs: [],
         lastHumanInputAt: 0,
-        lastAgentNavigation: null,
-        lastAgentGestureAction: null,
         debuggerWired: false,
       };
       entries.set(popupEntry.tabId, popupEntry);
@@ -402,8 +329,6 @@ export function createBrowserPool({
       containerWindow: null,
       pendingCdpInputs: [],
       lastHumanInputAt: 0,
-      lastAgentNavigation: null,
-      lastAgentGestureAction: null,
       debuggerWired: false,
     };
     entries.set(entry.tabId, entry);
@@ -723,12 +648,6 @@ export function createBrowserPool({
           if (idx !== -1) entry.pendingCdpInputs.splice(idx, 1);
         }
       }
-    },
-    cancelDownload(guid, topicId) {
-      const active = activeDownloads.get(guid);
-      if (!active || active.topicId !== topicId) return false;
-      active.item.cancel();
-      return true;
     },
     setActiveAgentTab(topicId, tabId) {
       if (tabId == null) activeAgentTabs.delete(topicId);
