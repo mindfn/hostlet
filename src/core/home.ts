@@ -271,7 +271,7 @@ function parseCliArgs(argv: readonly string[]): { home?: string; checkOnly: bool
   return { home, checkOnly };
 }
 
-function resolveRoots(argv: readonly string[]) {
+export function resolveRoots(argv: readonly string[]) {
   const { home: cliHome, checkOnly } = parseCliArgs(argv);
   const envHome = !cliHome && process.env.HOSTLET_HOME?.trim() ? process.env.HOSTLET_HOME.trim() : undefined;
   const bootstrapRoot = resolve(cliHome ?? envHome ?? join(homedir(), '.hostlet'));
@@ -700,7 +700,18 @@ function reserveDestination(from: string, to: string, allowExistingEnv = false, 
 
 /** Take the source before reading pending work, and both ends before consuming it or moving any files. */
 export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}) {
+  const expectHome = process.env.HOSTLET_DESKTOP_EXPECT_HOME?.trim() || undefined;
+  const expectTopics = process.env.HOSTLET_DESKTOP_EXPECT_TOPICS?.trim() || undefined;
+  delete process.env.HOSTLET_DESKTOP_EXPECT_HOME;
+  delete process.env.HOSTLET_DESKTOP_EXPECT_TOPICS;
   const asked = resolveRoots(argv);
+  if (expectHome || expectTopics) {
+    const fold = (p: string) => (process.platform === 'darwin' || process.platform === 'win32' ? p.toLowerCase() : p);
+    const same = (a: string, b: string) => fold(physicalPath(a)) === fold(physicalPath(b));
+    if ((expectHome && !same(asked.root, expectHome)) || (expectTopics && !same(asked.topicsDir, expectTopics))) {
+      throw new Error(`HOSTLET_HOME_MISMATCH: expected home=${expectHome ?? '*'} topics=${expectTopics ?? '*'}, resolved home=${asked.root} topics=${asked.topicsDir}`);
+    }
+  }
   // `--check` leaves data that waits for its conversion as it found it, down to a lock file no host has made there yet.
   const check = () => {
     const steps = pendingMigrations(asked);

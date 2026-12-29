@@ -33,6 +33,16 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   endpoint and key to the host via `HOSTLET_DESKTOP_BROWSER` and `HOSTLET_DESKTOP_BROWSER_KEY`, which `src/core/entry.ts`
   validates only on a local socket, scrubs from `process.env`, and exposes in-memory as `entry.desktopBrowser` for
   trusted in-process plugins (such as `@hostlet-plugins/browser`).
+- **Desktop updates.** Packaged builds (and smoke runs) start a separate private updater socket (`<userData>/run/updater.sock`
+  or `\\.\pipe\hostlet-updater-<32hex>`, gated by a separate 32-byte key via `HOSTLET_DESKTOP_UPDATER[_KEY]`, scrubbed
+  from `process.env` into `entry.desktopUpdater`). The host (`ops` plugin) downloads and SHA-256 verifies GitHub Releases
+  assets using the host's own proxy/network stack into `<userData>/updater/incoming/`, then requests `/apply` only after
+  explicit local-console confirmation bound to a single-use `taskId`. The shell moves the package into an exclusive
+  `<userData>/updater/jobs/<taskId>/` directory before re-hashing, writes a fixed out-of-app recovery guide at
+  `<userData>/updater/RECOVERY.txt`, runs a dedicated no-force-kill upgrade shutdown, spawns a detached OS helper outside
+  the app bundle/program directory (`hdiutil` + `ditto` + two-step rename or read-only `open-dmg` fallback on macOS;
+  system PowerShell + NSIS `/S` on Windows), and settles the task once after the new version confirms `host.started` on
+  the original data and topics directories.
 - Closing the window keeps the host running in the tray; Quit stops it.
 - The tray and a small startup window appear immediately while the login shell and host are prepared, so a slow shell does not look like a frozen app.
 - **The terminal's environment.** Opened from Finder or the Dock, an app gets launchd's bare environment (PATH

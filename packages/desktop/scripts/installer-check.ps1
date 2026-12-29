@@ -76,6 +76,106 @@ $entry = Entry
 Check 'a different /DATADIR for the recorded install is refused' ((Install @('/S', "/DATADIR=$work\elsewhere")) -eq 2)
 Check 'that refusal changes nothing' (Untouched $entry)
 
+# End-to-end check of the desktop updater Windows PowerShell helper against this real NSIS installer:
+# (1) armed silent upgrade succeeds, keeps data, and launches upgraded app;
+# (2) pre-uninstall refusal (/DATADIR mismatch, exit 2 + Hostlet-install-error.txt) reports installer-refused with oldIntact=true;
+# (3) missing pending.json aborts as not-armed without running the installer.
+$updaterHelperWork = Join-Path $work 'updater-helper'
+New-Item -ItemType Directory -Force $updaterHelperWork | Out-Null
+$helperScript = Join-Path $updaterHelperWork 'apply.ps1'
+$updaterModule = (Resolve-Path (Join-Path $PSScriptRoot '..\updater.mjs')).Path
+node -e "import(process.argv[1]).then((m) => process.stdout.write(m.buildWindowsHelperScript()))" ([Uri]$updaterModule).AbsoluteUri | Set-Content -LiteralPath $helperScript -Encoding UTF8
+$installerSha = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash.ToLowerInvariant()
+
+$helperPending = Join-Path $updaterHelperWork 'pending.json'
+$helperStarted = Join-Path $updaterHelperWork 'helper-started.json'
+$helperReport = Join-Path $updaterHelperWork 'helper-report.json'
+$helperLog = Join-Path $updaterHelperWork 'apply.log'
+$helperLaunched = Join-Path $updaterHelperWork 'launched.txt'
+$helperJob = Join-Path $updaterHelperWork 'job.json'
+@{ taskId = 'upd_1111222233334444'; stage = 'armed' } | ConvertTo-Json | Set-Content -LiteralPath $helperPending -Encoding UTF8
+@{
+  taskId = 'upd_1111222233334444'
+  targetVersion = '0.1.0-alpha.11'
+  desktopPid = 0
+  hostPid = 0
+  pendingFile = $helperPending
+  startedFile = $helperStarted
+  reportFile = $helperReport
+  logFile = $helperLog
+  packagePath = $Installer
+  expectedSha256 = $installerSha
+  programDir = $prog
+  recoveryPath = (Join-Path $updaterHelperWork 'RECOVERY.txt')
+  waitExitSec = 10
+  bootObserveSec = 1
+  headless = $true
+  launchCommand = "Set-Content -LiteralPath '$helperLaunched' -Value 'launched'; Remove-Item -LiteralPath '$helperPending' -Force -ErrorAction SilentlyContinue"
+} | ConvertTo-Json | Set-Content -LiteralPath $helperJob -Encoding UTF8
+$hp = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $helperScript, '-JobFile', $helperJob) -PassThru -WindowStyle Hidden
+if (-not $hp.WaitForExit(300000)) { $hp.Kill($true); throw 'updater helper silent upgrade did not finish' }
+$hrep = Get-Content -LiteralPath $helperReport -Raw | ConvertFrom-Json
+Check 'updater helper silent upgrade writes started marker' (Test-Path -LiteralPath $helperStarted)
+Check 'updater helper silent upgrade reports launched' ($hrep.outcome -eq 'launched')
+Check 'updater helper silent upgrade launches upgraded app' ((Test-Path -LiteralPath $helperLaunched) -and (Get-Content -LiteralPath $helperLaunched) -eq 'launched')
+Check 'updater helper silent upgrade keeps data in program folder' (Kept)
+
+$refusePending = Join-Path $updaterHelperWork 'pending-refuse.json'
+$refuseReport = Join-Path $updaterHelperWork 'report-refuse.json'
+$refuseOldRelaunched = Join-Path $updaterHelperWork 'old-relaunched.txt'
+$refuseJob = Join-Path $updaterHelperWork 'job-refuse.json'
+@{ taskId = 'upd_5555666677778888'; stage = 'armed' } | ConvertTo-Json | Set-Content -LiteralPath $refusePending -Encoding UTF8
+@{
+  taskId = 'upd_5555666677778888'
+  targetVersion = '0.1.0-alpha.11'
+  desktopPid = 0
+  hostPid = 0
+  pendingFile = $refusePending
+  startedFile = (Join-Path $updaterHelperWork 'started-refuse.json')
+  reportFile = $refuseReport
+  logFile = $helperLog
+  packagePath = $Installer
+  expectedSha256 = $installerSha
+  programDir = $prog
+  recoveryPath = (Join-Path $updaterHelperWork 'RECOVERY.txt')
+  waitExitSec = 10
+  bootObserveSec = 1
+  headless = $true
+  installerArgs = @('/S', "/DATADIR=$work\elsewhere")
+  relaunchOldCommand = "Set-Content -LiteralPath '$refuseOldRelaunched' -Value 'old'"
+} | ConvertTo-Json | Set-Content -LiteralPath $refuseJob -Encoding UTF8
+$hrp = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $helperScript, '-JobFile', $refuseJob) -PassThru -WindowStyle Hidden
+if (-not $hrp.WaitForExit(300000)) { $hrp.Kill($true); throw 'updater helper refusal check did not finish' }
+for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath $refuseOldRelaunched); $i++) { Start-Sleep -Milliseconds 100 }
+$rrep = Get-Content -LiteralPath $refuseReport -Raw | ConvertFrom-Json
+Check 'updater helper classifies pre-uninstall refusal with oldIntact=true' ($rrep.outcome -eq 'installer-refused' -and $rrep.oldIntact -eq $true)
+Check 'updater helper relaunches intact old app on pre-uninstall refusal' (Test-Path -LiteralPath $refuseOldRelaunched)
+Check 'updater helper refusal leaves existing install untouched' (Untouched $entry)
+
+$notArmedReport = Join-Path $updaterHelperWork 'report-not-armed.json'
+$notArmedJob = Join-Path $updaterHelperWork 'job-not-armed.json'
+@{
+  taskId = 'upd_9999aaaabbbbcccc'
+  targetVersion = '0.1.0-alpha.11'
+  desktopPid = 0
+  hostPid = 0
+  pendingFile = (Join-Path $updaterHelperWork 'missing-pending.json')
+  startedFile = (Join-Path $updaterHelperWork 'started-not-armed.json')
+  reportFile = $notArmedReport
+  logFile = $helperLog
+  packagePath = $Installer
+  expectedSha256 = $installerSha
+  programDir = $prog
+  recoveryPath = (Join-Path $updaterHelperWork 'RECOVERY.txt')
+  waitExitSec = 10
+  bootObserveSec = 1
+  headless = $true
+} | ConvertTo-Json | Set-Content -LiteralPath $notArmedJob -Encoding UTF8
+$hnap = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $helperScript, '-JobFile', $notArmedJob) -PassThru -WindowStyle Hidden
+if (-not $hnap.WaitForExit(60000)) { $hnap.Kill($true); throw 'updater helper not-armed check did not finish' }
+$narep = Get-Content -LiteralPath $notArmedReport -Raw | ConvertFrom-Json
+Check 'updater helper aborts as not-armed when pending.json is absent' ($narep.outcome -eq 'not-armed' -and $narep.oldIntact -eq $true)
+
 # An install from before the file list: its uninstaller, which an upgrade runs first, deletes the folder whole.
 $list = Join-Path $prog 'resources\program-files.txt'
 Rename-Item $list 'program-files.txt.aside'

@@ -866,4 +866,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       if (notifyOwner) receipt('restart.canceled', canceledText, ltext('host.notice.restart.canceled'));
     },
   }));
+  return {
+    busyCount: async () => (await busy()).length,
+  };
 }

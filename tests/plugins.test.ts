@@ -240,17 +240,20 @@ test('the restart console fragment is published only while ops runs', async () =
   const t = await testHost();
   const { url, runtime } = t.host;
   const index = async () => Object.fromEntries(((await (await fetch(url + '/api/console/pdl')).json()) as { plugin: string; inserts?: { id: string }[] }[]).map((row) => [row.plugin, row]));
-  assert.deepEqual((await index()).ops?.inserts?.slice(-2).map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
+  assert.deepEqual((await index()).ops?.inserts?.slice(-3).map((insert) => insert.id), ['composer-waiting', 'delivery-notice', 'host-update']);
   assert.equal((await fetch(url + '/api/host/restart')).status, 200);
+  assert.equal((await fetch(url + '/api/host/update')).status, 200);
 
   await runtime.disable('ops');
   assert.equal((await index()).ops, undefined);
   assert.equal((await fetch(url + '/api/console/pdl/ops')).status, 404);
   assert.equal((await fetch(url + '/api/host/restart')).status, 404);
+  assert.equal((await fetch(url + '/api/host/update')).status, 404);
 
   await runtime.enable('ops');
-  assert.deepEqual((await index()).ops?.inserts?.slice(-2).map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
+  assert.deepEqual((await index()).ops?.inserts?.slice(-3).map((insert) => insert.id), ['composer-waiting', 'delivery-notice', 'host-update']);
   assert.equal((await fetch(url + '/api/host/restart')).status, 200);
+  assert.equal((await fetch(url + '/api/host/update')).status, 200);
   await t.close();
 });
 

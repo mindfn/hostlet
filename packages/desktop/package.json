@@ -36,6 +36,7 @@
       "paste-image.mjs",
       "preload.cjs",
       "smoke-browser.mjs",
+      "updater.mjs",
       "browser/**"
     ],
     "mac": {

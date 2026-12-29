@@ -4904,6 +4904,7 @@
      },
      {
       "type": "section",
+      "id": "hl-about-links-section",
       "title": "t:hl.about.links",
       "blocks": [
        {

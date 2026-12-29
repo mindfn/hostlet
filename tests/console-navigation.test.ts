@@ -9843,9 +9843,10 @@ test('topic plugin switches hide registered views and keep blocked skill control
 
 test('the restart plugin declares its waiting inserts and the shell stays generic', () => {
   const fragment = JSON.parse(readPlugin('ops/console/pdl.json'));
-  assert.deepEqual(fragment.inserts.slice(-2).map((insert: { id: string; anchor: string; at: string }) => [insert.id, insert.anchor, insert.at]), [
+  assert.deepEqual(fragment.inserts.slice(-3).map((insert: { id: string; anchor: string; at: string }) => [insert.id, insert.anchor, insert.at]), [
     ['composer-waiting', 'composer.lanes', 'after'],
     ['delivery-notice', 'main.chat', 'inside'],
+    ['host-update', 'hl-about-links-section', 'before'],
   ]);
   assert.equal(fragment.popups['restart.waiting'].at, 'center');
   assert.equal(fragment.views['restart.waiting'].blocks[0].title, 't:ops.waitList');
