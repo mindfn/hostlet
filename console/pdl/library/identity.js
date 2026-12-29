@@ -118,7 +118,7 @@ function whoAva(x, o) {
     liveAttrs = fixed ? (live || w.kind === 'member' ? ' data-status="' + h(live) + '"' : '')
       : w.kind === 'member' ? ' data-live="' + h(w.id) + '"' + (o.turn != null ? ' data-turn="' + h(o.turn) + '"' : '') + ' data-status="' + h(live) + '"' : '',
     attrs = ' data-kind="' + w.kind + '" data-shape="' + w.shape + '"' + liveAttrs + (w.img ? ' data-img' : '') + whoHover(w, o.place), bg = '--av-bg:' + w.bg + ';--av-ink:' + w.ink + ';--c:' + (w.color || 'initial') + (w.img ? ';--av-img:url(&quot;' + h(w.img) + '&quot;)' : '');   /* 形状、底色、字色、头像图都来自 whoInfo 推出的属性；样式只认 data-shape / data-img（图盖在首字上，读不到图时首字露出来） */
-  const face = w.img ? '' : w.glyph;   /* 有图就只画图，首字和图二选一 */
+  const face = w.glyph;
   if (o.click && w.act) return '<button type="button" class="' + cls + '"' + attrs + ' style="' + bg + '" data-act="' + w.act + '"' + (w.data || ' data-id="' + w.id + '"') + ' data-tip="' + h((w.verb || tc('who.view')) + tip) + '" aria-label="' + h(tip) + '">' + face + '</button>';
   return '<span class="' + cls + '"' + attrs + ' style="' + bg + '"' + (o.tip !== false ? ' data-tip="' + h(tip) + '"' : '') + ' aria-hidden="' + (o.tip === false) + '"' + (o.tip !== false ? ' role="img" aria-label="' + h(tip) + '"' : '') + '>' + face + '</span>';
 }

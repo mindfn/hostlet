@@ -142,14 +142,14 @@ export function topicOps(ctx: Ctx): void {
     return topic ? `「${topic.title}」（${id}）` : id;
   };
   const nameOf = (id: string) => ctx.get('members').get(id)?.name ?? id;
-  const resolveRouting = (routing: TopicRouting | undefined): TopicRouting | undefined => {
+  const resolveRouting = (routing: TopicRouting | undefined, topicId?: string): TopicRouting | undefined => {
     if (routing === undefined) return;
     // Validate the selected branch of the tagged union before resolving its target.
     const problem = check(routingInput.oneOf[routing?.mode === 'fix' ? 1 : 0], routing, 'routing');
     if (problem) throw new HttpError(400, problem);
-    return routing.mode === 'fix' && routing.target !== TOPIC_TARGET
-      ? { mode: 'fix', target: ctx.get('members').requireId(routing.target) }
-      : routing;
+    if (routing.mode !== 'fix' || routing.target === TOPIC_TARGET) return routing;
+    const members = ctx.get('members');
+    return { mode: 'fix', target: members.requireId(routing.target, topicId ? members.participants(topicId) : undefined) };
   };
   const parentOf = (value: string | null | undefined): string | null | undefined => (value === undefined ? undefined : value === null || value === ROOT || value === '' ? null : value);
   const cleanCapText = (value: string) => value.replace(/\s+/g, ' ').trim();
@@ -402,7 +402,7 @@ export function topicOps(ctx: Ctx): void {
       // A person may start one from a sentence, with no title yet; a member opens one for something it can name.
       if (caller.member && !args.title?.trim()) throw new Error('要给新主题一个标题（title）');
       return topics.create({
-        id: args.id, members: args.members, routing: resolveRouting(args.routing),
+        id: args.id, members: args.members, routing: resolveRouting(args.routing, args.id),
         title: args.title, summary: args.summary, parentId: parentOf(args.parentId) ?? null, tags: args.tags, refs: refsFrom(args),
       }, caller.member?.id);
     },
@@ -432,7 +432,7 @@ export function topicOps(ctx: Ctx): void {
       return topicOwnership(topics).optionForm({
         ...topic, ...draft, ...(title?.trim() ? { title: title.trim() } : {}),
         ...(members !== undefined ? { members: [...new Set(members)] } : {}),
-        ...(parent !== undefined ? { parentId: parent } : {}), ...(routing ? { routing: resolveRouting(routing) } : {}),
+        ...(parent !== undefined ? { parentId: parent } : {}), ...(routing ? { routing: resolveRouting(routing, id) } : {}),
       }, ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh');
     },
   });
@@ -476,7 +476,7 @@ export function topicOps(ctx: Ctx): void {
       const { topic, change } = topicOwnership(topics).edit(found.id, {
         ...rest,
         ...(members !== undefined ? { members: members ?? [] } : {}),
-        routing: resolveRouting(routing ?? undefined),
+        routing: resolveRouting(routing ?? undefined, found.id),
         ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),
         ...(refs || topicRefs ? { refs: refsFrom({ refs, topicRefs }, found.refs) } : {}),
       }, by, { options, optionVersions });

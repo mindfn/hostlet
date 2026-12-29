@@ -22,7 +22,7 @@ export interface StalledInput {
 }
 
 /** An addressed input its member has not settled. */
-export type Receipt = { topicId: string; messageId: string; memberId: string; failed?: StalledInput };
+export type Receipt = { topicId: string; messageId: string; memberId: string; failed?: StalledInput | { state: 'failed'; error: string } };
 
 /** What a running turn has been handed and has read so far: the part of a LiveTurn that moves as messages arrive. */
 export type LiveCursors = Pick<LiveTurn, 'messageId' | 'turnId' | 'delivered' | 'read' | 'unclaimed'>;
@@ -553,6 +553,7 @@ export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
 
 /** What delivery decides for one settling reply: who it calls, at what depth, and what was blocked. */
 export type ReplyRelay = {
+  note?: string;
   to: string[];
   tooDeep: boolean;
   depth: number;

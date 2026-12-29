@@ -1,4 +1,5 @@
 {
+  "channel.send: targets[] member changed": "Resolve targets in the destination topic, including external URIs and topic-scoped handles, instead of the global member table.",
   "topics.update: defaultMember removed": "Replaced by routing ({ mode: 'recent' } | { mode: 'fix', target }); data migration v3 drops the old field (Clowder-AI Air routing RFC).",
   "hostlet/sdk: type WordParagraph removed": "The viewer retired fragmented, run-level DOCX editing in favor of in-place layout segment editing.",
   "files.save: runs removed": "The viewer retired fragmented, run-level DOCX editing; files.save now takes text, segments (DOCX), or cells (XLSX)."

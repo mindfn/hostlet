@@ -262,7 +262,7 @@ export const messageSchema = object({
   id: stringValue, topicId: stringValue, seq: { type: ['integer', 'null'] },
   from: senderSchema, to: strings, replyTo: nullableString, thread: nullableString, floorEarlier: countValue, threadable: booleanValue, attachments: strings,
   content: stringValue, parts: partsSchema, steps: stepsSchema,
-  /** Absent or `all`: everyone. `local`: every member that is not external, as of now. A list: those members. */
+  /** Absent or `all`: everyone. `local`: only confirmed local identities. A list: those members. */
   visibility: { oneOf: [{ type: 'string', enum: ['all', 'local'] }, strings] },
   status: { type: ['string', 'null'], enum: [...messageStatusSchema.enum, null] },
   turnId: nullableString, retryOf: nullableString, note: nullableString, terminal: replyTerminalSchema, read: strings, createdAt: numberValue,

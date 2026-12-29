@@ -275,7 +275,7 @@ A.hlAttentionGo = function (d) {
 /* Match the whole marked handle so that a short member name never owns the start of a longer one. */
 function hlMentionMarks(text) {
   if (!text.includes(HL_MENTION_MARK)) return [];
-  const members = HL.members.slice().sort(function (a, b) { return b.handle.length - a.handle.length; });
+  const members = hlIdentities().filter(function (m) { return m.handle; }).sort(function (a, b) { return b.handle.length - a.handle.length; });
   const marks = [];
   for (let start = text.indexOf('@'); start >= 0; start = text.indexOf('@', start + 1)) {
     if (/[a-z0-9_]/i.test(text.charAt(start - 1))) continue;
@@ -618,6 +618,7 @@ function hlDeliveryOf(t, m, working) {
     const active = working?.get(id);
     if (active) return { who: who, state: 'working', live: 'streaming', open: { act: 'msgJump', args: { mid: active } } };
     const stuck = stalled.find(function (u) { return u.memberId === id; });
+    if (stuck?.error) return { who: who, state: 'failed', live: '', detail: stuck.error, retry: { act: 'hlRetryDelivery', args: { id: m.topicId || t.id, mid: m.id } } };
     if (stuck) return { who: who, state: stuck.state, live: '', ...(stuck.replyId ? { open: { act: 'msgJump', args: { mid: stuck.replyId } } } : {}) };
     const receipt = m.readBy?.[id];
     if (!receipt) return { who: who, state: 'read' };
@@ -627,3 +628,6 @@ function hlDeliveryOf(t, m, working) {
     || (typeof hlPartNeedsOwner === 'function' && hlPartNeedsOwner(m));
   return { items: items, needsOwner: needsOwner };
 }
+A.hlRetryDelivery = function (d) {
+  return hlFetch('POST', '/api/topics/' + d.id + '/messages/' + d.mid + '/retry', {}).catch(hlFail);
+};

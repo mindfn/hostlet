@@ -265,7 +265,7 @@ export default function cardsPlugin(home?: Home): Plugin {
     const isAgent = (id: string) => members.get(id)?.kind === 'agent';
     const renderCard = (card: Card, from: Sender, id?: string) => cardText(card, name, id, { from, isAgent });
     const targetDeliverable = (topicId: string, id: string, visibility?: Message['visibility']) => {
-      if (!visibleTo(visibility, id, members.isExternal)) return false;
+      if (!visibleTo(visibility, id, members.isLocal)) return false;
       if (isPerson(id)) return true;
       return !!members.get(id)?.enabled && members.acceptsDelivery(id) && a2a.worksIn(topicId, id);
     };
@@ -293,7 +293,7 @@ export default function cardsPlugin(home?: Home): Plugin {
       }
       return messages.revise(message.id, {
         content: renderCard(now, message.from, message.id), parts: [now, ...message.parts.slice(1)],
-        tell: tell.filter((id) => members.canReceive(id) && visibleTo(message.visibility, id, members.isExternal)),
+        tell: tell.filter((id) => members.canReceive(id) && visibleTo(message.visibility, id, members.isLocal)),
       });
     };
     /* A client waiting on a permission question, by its turn and question: the instance's answer goes back once. */
@@ -605,7 +605,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         // Other plugins' cards are followed up by their own plugin, on `card.closed`.
         const tellRequester = (directAgent || card.kind === 'approval') && (reason === 'expired' || reason === 'target_unavailable')
           && card.by && !(card.to ?? []).includes(card.by) && members.canReceive(card.by) && a2a.worksIn(message.topicId, card.by)
-          && visibleTo(message.visibility, card.by, members.isExternal)
+          && visibleTo(message.visibility, card.by, members.isLocal)
           ? [card.by] : [];
         const now = put(message, { ...card, state: 'closed', ...(note ? { note } : {}), ...(reason ? { closeReason: reason } : {}) }, tellRequester);
         ctx.runtime.emit('card.closed', {
@@ -619,7 +619,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         const targets = card.to!;
         const isTarget = targets.includes(by);
         const signer = !isTarget && !isPerson(by) && card.quorum?.openedAt !== undefined && card.quorum.who.includes(by);
-        if ((!isTarget && !signer) || !visibleTo(message.visibility, by, members.isExternal)) throw new HttpError(403, '这张卡问的不是你');
+        if ((!isTarget && !signer) || !visibleTo(message.visibility, by, members.isLocal)) throw new HttpError(403, '这张卡问的不是你');
         if (card.state !== 'pending') throw new HttpError(409, card.state === 'answered' ? '这张卡已经答过了' : '这张卡已经关了');
         if (card.expiresAt !== undefined && card.expiresAt <= Date.now()) {
           cards.close(id, card.quorum ? '会签卡已过期' : '这张卡已过期', { reason: 'expired' });
@@ -725,7 +725,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         if (!opening || !member) return;
         const lines = cards.pending({ topicId }).flatMap((message) => {
           const card = cardOf(message);
-          if (!card || message.status === 'processing' || !visibleInTurn(message.visibility, member.id, visibility, members.isExternal)) return [];
+          if (!card || message.status === 'processing' || !visibleInTurn(message.visibility, member.id, visibility, members.isLocal)) return [];
           const at = `#${address.message(topicId, message.id)}`;
           const targets = card.to ?? [];
           if (targets.includes(member.id)) return [`- 待我处理的「${card.title}」：${at}`];
@@ -748,7 +748,7 @@ export default function cardsPlugin(home?: Home): Plugin {
     const pendingFor = (actorId: string, topicId?: string) => cards.pending(topicId ? { topicId } : {})
       .filter((m) => {
         const part = m.parts[0];
-        return part?.type === 'card' && (part.to ?? []).includes(actorId) && m.to.includes(actorId) && visibleTo(m.visibility, actorId, members.isExternal);
+        return part?.type === 'card' && (part.to ?? []).includes(actorId) && m.to.includes(actorId) && visibleTo(m.visibility, actorId, members.isLocal);
       });
     const runningFor = (actorId: string, topicId?: string) => [...running].flatMap(([id, at]) => {
       if (topicId && at !== topicId) return [];
@@ -850,7 +850,7 @@ export default function cardsPlugin(home?: Home): Plugin {
       http: ['POST', '/api/cards/:id/withdraw'], agent: true,
       run({ id, note }, { member }) {
         const { message, card } = need(id);
-        if (member && !visibleTo(message.visibility, member.id, members.isExternal)) {
+        if (member && !visibleTo(message.visibility, member.id, members.isLocal)) {
           throw new HttpError(404, '没有这张卡');
         }
         if (!member || member.id !== card.by) {
@@ -863,7 +863,7 @@ export default function cardsPlugin(home?: Home): Plugin {
     // The picture of an option: a file in the card's topic folder, sent as it is. Not an operation: it answers with a file.
     ctx.effect(entry.route('GET', '/api/cards/:id/image/:option', ({ params, res }) => {
       const { message, card } = need(params.id!);
-      if (!visibleTo(message.visibility, OWNER_ID, members.isExternal)) throw new HttpError(404, '没有这张卡');
+      if (!visibleTo(message.visibility, OWNER_ID, members.isLocal)) throw new HttpError(404, '没有这张卡');
       const image = card.options?.find((o) => o.id === params.option)?.image;
       const dir = topics.get(message.topicId)?.dir;
       const file = image && dir ? resolve(dir, image) : undefined;

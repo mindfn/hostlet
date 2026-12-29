@@ -433,6 +433,8 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
   const topic = t.topics.create({ title: 't' });
   const want = {
     'GET /api/members': ['members.list', true],
+    'GET /api/topics/{id}/recipients': ['members.participants', true],
+    'POST /api/members/resolve': ['members.resolve_external', null],
     'GET /api/members/{id}': ['members.get', true],
     'POST /api/members': ['members.save', 'approve'],
     'DELETE /api/members/{id}': ['members.remove', 'approve'],
@@ -535,6 +537,7 @@ test('channel, instances and files declare the console routes and member access'
   const want = {
     'GET /api/topics/{id}/messages': ['channel.messages', true],
     'POST /api/topics/{id}/messages': ['channel.send', null],
+    'POST /api/topics/{id}/messages/{messageId}/retry': ['channel.retry_delivery', null],
     'POST /api/topics/{topicId}/relay': ['channel.relay', true],
     'GET /api/topics/{id}/state': ['channel.state', true],
     'GET /api/topics/{id}/participants': ['channel.participants', true],

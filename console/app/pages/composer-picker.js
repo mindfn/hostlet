@@ -29,7 +29,9 @@ function hlWorksHere(tid) {
   };
 }
 function hlRecipients(tid) {
-  return HL.members.filter(hlWorksHere(tid)).filter(function (m) { return m.canReceive; });
+  if (!tid || !HL_RECIPIENTS.ready(tid)) return HL.members.filter(hlWorksHere(tid)).filter(function (m) { return m.canReceive === true; });
+  return HL_RECIPIENTS.list(tid).filter(function (m) { return m.kind !== 'person' && m.canReceive === true; })
+    .map(function (m) { return m.kind === 'external' ? m : hlMember(m.id); }).filter(Boolean);
 }
 function hlMentionAllMembers(topic, available) {
   HL_RUN_VER.get('participants');
@@ -41,7 +43,7 @@ function hlMentionAllMembers(topic, available) {
     m.to.forEach(function (id) { seen.add(id); });
   });
   if (Array.isArray(topic.participants)) {
-    topic.participants.forEach(function (p) { if (hlMember(p.memberId)) participants.add(p.memberId); });
+    topic.participants.forEach(function (p) { if (hlIdentity(p.memberId)) participants.add(p.memberId); });
   } else {
     topic.messages.forEach(function (m) { if (m.from.kind === 'member') participants.add(m.from.id); });
     Object.values(topic.live).forEach(function (turn) { participants.add(turn.memberId); });
@@ -53,7 +55,7 @@ function hlMentionItems(q) {
   const topic = HL.topic;
   const lockedVis = typeof hlComposerLockedVisibility === 'function' ? hlComposerLockedVisibility(topic, HU.floor, HU.quote) : null;
   const available = hlRecipients(topic?.id).filter(function (m) {
-    return typeof hlVisibilityAllowsMember === 'function' ? hlVisibilityAllowsMember(lockedVis, m) : true;
+    return !!m.handle && (typeof hlVisibilityAllowsMember === 'function' ? hlVisibilityAllowsMember(lockedVis, m) : true);
   });
   // A plugin member can opt out of the owner's @ suggestions; a typed line-leading @ still reaches it.
   const items = available.filter(function (m) { return m.suggest !== false && (m.handle.toLowerCase().startsWith(q) || m.name.toLowerCase().includes(q)); });
@@ -75,7 +77,8 @@ VM.hlPop = function () {
     const row = { id: m.id, sel: i === p.i, act: 'hlComposerPick' };
     if (topic) return { ...row, ...m };
     if (m.group) return { ...row, icon: 'users', title: m.name, handle: '@all', sub: tc('hl.chat.mentionAllSub', m.group.length) };
-    return { ...row, who: m.id, title: m.name, handle: '@' + m.handle, model: hlMemberModel(m) };
+    const parent = m.parentId && hlIdentity(m.parentId);
+    return { ...row, who: m.id, title: m.name, handle: '@' + m.handle, model: parent ? parent.name : hlMemberModel(m) };
   });
   if (topic) return { label: tc('hl.chat.popPickTopic'), heading: heading, items: items, empty: empty };
   return { label: tc('hl.chat.popPickMember'), items: items };
@@ -169,7 +172,7 @@ function hlComposerPick(p, item) {
   if (p.kind === 'topic') return hlInsert(p.input, hlTopicMarkText(item, hlComposerDraft(p.input), el.value), p.start);
   if (!item.group) return hlInsert(p.input, hlMentionText(item), p.start);
   const { targets } = hlMentionSyntax.mentions.parse('@all', item.group.map(hlMentionCandidate));
-  const text = targets.map(function (id) { return hlMentionText(hlMember(id)); }).join('');
+  const text = targets.map(function (id) { return hlMentionText(hlIdentity(id)); }).join('');
   hlInsert(p.input, text, p.start);
 }
 A.hlComposerPick = function (d) {
@@ -179,9 +182,9 @@ A.hlComposerPick = function (d) {
   if (item) hlComposerPick(p, p.kind === 'topic' ? hlTopic(item.id) : item);
 };
 A.hlMentionAdd = function (d) {
-  const m = hlMember(d.id);
+  const m = hlRecipients(HL.topic?.id).find(function (item) { return item.id === d.id; });
   const lockedVis = typeof hlComposerLockedVisibility === 'function' ? hlComposerLockedVisibility(HL.topic, HU.floor, HU.quote) : null;
-  if (m?.canReceive && hlWorksHere(HL.topic?.id)(m) && (typeof hlVisibilityAllowsMember !== 'function' || hlVisibilityAllowsMember(lockedVis, m))) {
+  if (m?.handle && (typeof hlVisibilityAllowsMember !== 'function' || hlVisibilityAllowsMember(lockedVis, m))) {
     hlInsert(HL_COMPOSE_INPUT, hlMentionText(m), null);
   }
 };

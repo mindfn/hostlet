@@ -48,9 +48,10 @@ test('channel.state and channel.recent track host recentContacts across >50-mess
   const ben = t.members.save({ name: 'Ben', handle: 'ben', adapter: 'echo' });
   t.config.set('settings', 'a2a.defaultMember', ann.id);
   const topic = t.topics.create({ title: 'paged recent', visibility: 'local' });
-  const friend = pluginCtx.get('members').register(pluginCtx, {
-    namespace: 'friend', name: 'Friend', handle: 'friend', external: true,
-    topics: [topic.id], receive: () => {},
+  const friend = { kind: 'external' as const, id: 'recent-probe:friend', name: 'Friend', handle: 'friend', canReceive: true };
+  pluginCtx.get('members').registerChannel(pluginCtx, {
+    members: (id) => id === topic.id ? [friend] : [],
+    async invoke() {},
   });
 
   const pushes: Array<{ op: string; scope: string; items: string[] }> = [];

@@ -826,7 +826,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         return id;
       };
       const resolveRemindTargets = (targets: string[], resolvedOnly = false): string[] =>
-        targets.map(resolvedOnly ? knownMemberId : members.requireId);
+        targets.map(resolvedOnly ? knownMemberId : (ref) => members.requireId(ref));
       const normalizeRemindArgs = (raw: Record<string, unknown>, resolvedOnly = false): Record<string, unknown> => (
         Array.isArray(raw.targets) && raw.targets.every((one) => typeof one === 'string')
           ? { ...raw, targets: resolveRemindTargets(raw.targets, resolvedOnly) }

@@ -935,7 +935,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const topicId = chat!.slice(5);
       if (!id || !readableTopic(topicId, viewer)) return false;
       const meta = messageMeta(id);
-      return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null, members.isExternal);
+      return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null, members.isLocal);
     };
     const hasPendingWaitCard = (plan: Plan, viewer = OWNER_ID): boolean => {
       if (!isMemberWaiting(plan.waiting) || !plan.waiting.where) return false;
@@ -1075,7 +1075,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             if (!scopes.has(where)) {
               const [chat, id] = where.split('/');
               const routing = id ? storedVisibility(id) : null;
-              scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer, members.isExternal));
+              scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer, members.isLocal));
             }
             return scopes.get(where)!;
           };
@@ -1128,7 +1128,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const place = plan.at ? topics.get(plan.at) : undefined;
           const source = sourceId(plan.from);
           const rawMeta = source ? messageMeta(source) : null;
-          const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null, members.isExternal) ? rawMeta : undefined;
+          const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null, members.isLocal) ? rawMeta : undefined;
           const shownSource = plan.from.message && visibleSource && !visibleSource.deleted ? visibleSource : undefined;
           const url = shownSource && topics.get(shownSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
           const doc = plan.from.doc && documentSource(plan.from.doc);
@@ -1518,7 +1518,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const floor = source?.thread ? history.get(source.thread) : source;
       if (source && !floor) return;
       const visibility = sharedVisibility([source?.visibility, floor?.visibility,
-        source && source.topicId !== home.id ? topicAudience(ctx.runtime, source.topicId) : undefined], members.isExternal);
+        source && source.topicId !== home.id ? topicAudience(ctx.runtime, source.topicId) : undefined], members.isLocal);
       quietly(() => messages.publish({ topicId: home.id, from: sender, content: text, threadable: false, visibility }));
     };
     // A message that names a plan (its id) is part of what happened to it, unless the trail points at that message already.

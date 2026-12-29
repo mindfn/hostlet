@@ -294,9 +294,9 @@ export const dispatchTargetArchived = (topics: TopicLookup, home: Topic, dispatc
   const targetId = dispatch.mode === 'existing' ? dispatch.topic : (dispatch.parent ?? home.id);
   return !!targetId && topicArchived(topics.get(targetId));
 };
-export const sharedVisibility = (scopes: Message['visibility'][], isExternal?: (id: string) => boolean): Message['visibility'] => {
+export const sharedVisibility = (scopes: Message['visibility'][], isLocal?: (id: string) => boolean): Message['visibility'] => {
   const list = scopes.find((scope): scope is string[] => Array.isArray(scope));
-  if (list) return list.filter((id) => scopes.every((scope) => visibleTo(scope, id, isExternal)));
+  if (list) return list.filter((id) => scopes.every((scope) => visibleTo(scope, id, isLocal)));
   return scopes.includes('local') ? 'local' : undefined;
 };
 export function topicAudience(runtime: Ctx['runtime'], topicId: string): string[] | undefined {
@@ -324,9 +324,9 @@ function createPlaceVisibility(runtime: Ctx['runtime'], recipientId: string, pla
     if (msg.deletedAt !== undefined) return false;
     const topic = topics.get(msg.topicId);
     if (!topic || topic.deletedAt !== null) return false;
-    if (!a2a.worksIn(msg.topicId, recipientId) || !visibleTo(msg.visibility, recipientId, members.isExternal)) return false;
+    if (!a2a.worksIn(msg.topicId, recipientId) || !visibleTo(msg.visibility, recipientId, members.isLocal)) return false;
     if (Array.isArray(place.visibility)) {
-      return place.visibility.every((id) => visibleTo(msg.visibility, id, members.isExternal) && (isPerson(id) || a2a.worksIn(msg.topicId, id)));
+      return place.visibility.every((id) => visibleTo(msg.visibility, id, members.isLocal) && (isPerson(id) || a2a.worksIn(msg.topicId, id)));
     }
     if (place.visibility === 'local') {
       if (Array.isArray(msg.visibility)) return false;
@@ -382,7 +382,7 @@ export function resolveDeliveryPlace(
       } else {
         const scopes: Message['visibility'][] = [head.visibility, visible.visibility];
         if (plan.at && plan.at !== visible.topicId) scopes.push(topicAudience(runtime, plan.at), topicAudience(runtime, visible.topicId));
-        const visibility = sharedVisibility(scopes, members.isExternal);
+        const visibility = sharedVisibility(scopes, members.isLocal);
         originKind = 'visible';
         originPlace = { topicId: visible.topicId, fromThread: head.id, ...(visibility ? { visibility } : {}) };
       }
@@ -413,7 +413,7 @@ export function resolveDeliveryPlace(
       const head = visible ? (visible.thread ? history.get(visible.thread) : visible) : undefined;
       if (visible && head && visible.topicId === targetTopic && head.topicId === targetTopic) {
         fromThread = head.id;
-        visibility = sharedVisibility([head.visibility, visible.visibility], members.isExternal);
+        visibility = sharedVisibility([head.visibility, visible.visibility], members.isLocal);
       }
     }
   }

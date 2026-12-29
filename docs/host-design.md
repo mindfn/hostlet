@@ -268,7 +268,7 @@ Clay (@claude)
 
 ### 5.1 入口
 
-人的消息、成员的接力以及插件和定时任务发的消息都经 A2A。入口解析收件人，立刻将消息写进 channel，再按收件人调度。控制台的 `channel.send` 以机主身份发送。插件通过 `ctx.get('members').register(ctx, …)` 返回的成员句柄主动发消息，发送方由宿主绑定。日程用 `schedule.remind` 以已登记的提醒成员发言。
+人的消息、成员的接力以及插件和定时任务发的消息都经 A2A。入口解析收件人，立刻将消息写进 channel，再按收件人调度。控制台的 `channel.send` 以机主身份发送。本机插件身份通过 `ctx.get('members').register(ctx, …)` 返回的成员句柄主动发消息，发送方由宿主绑定。日程用 `schedule.remind` 以已登记的提醒成员发言。
 
 人、成员和系统消息共用 `replyTo`。没有父消息时自成一楼，有父消息时沿用父消息的楼根。频道只保存回复边，SQLite 的 `root` 由它推算，按 `(topic_id, root, seq)` 索引。用楼内任意一条消息编号从该条往前取一页，默认 20 条。最早一行的 `floorEarlier` 是它之前的可见条数，可用 `before` 和 `after` 前后翻页。输出的 `thread` 仅供显示，楼主为 `null`。主线引用用 `quote`，保存为向内的 `reference` 片段。Dex (@codex)
 
@@ -292,13 +292,24 @@ Clay (@claude)
 - 同一可见范围内，默认回复承接本楼的输入。主线对话还可承接主线补充。其他楼的事项通过 `post_message(replyTo)` 逐条认领。漏答或显式延后的事项留待下一轮，最早的一条成为下一轮的默认落点。指定在跑回合编号的追加归该轮承接，与显示位置无关。
 - 冻结普通批次时，另取成员上次扫描后至本次上界的公开旁观消息。仅在已分发的普通回合成功后确认这个上界。追加、重试、翻页、失败与取消都不推进旁观水位。Dex (@codex)
 
-插件通过 `ctx.get('members').register(ctx, { namespace, name, handle, avatarPath, color, persona, icon, suggest, topics, needsHandling, receive })` 登记，再用返回值的 `send` 主动发言。同一个插件可以按 namespace 登记多个接入身份。省略 namespace 使用插件编号，有 namespace 时身份编号是 `<pluginId>:<namespace>`。省略 `avatarPath` 与 `icon` 时默认继承插件自己的 `icon`（包内图片文件保存为头像，`/clients/...` 沿用为 `avatarPath`，命名图标沿用为 `icon`）；任一成员显式传 `avatarPath` 或 `icon` 即可局部覆写。未声明时通知型身份显示通用的机器人图形。有工作台入口的插件，工作台 `topicViews` 省略 `icon` 时默认继承插件的 `icon`（支持命名图标与包内图片），反之插件未声明 `icon` 时自动继承首个 `topicViews[].icon`，同时允许视图单独覆写。插件停用后仍可按编号查到历史身份，重新登记后恢复接收能力。
+本机插件身份通过 `ctx.get('members').register(ctx, { namespace, name, handle, avatarPath, color, persona, icon, suggest, topics, needsHandling, receive })` 登记，再用返回值的 `send` 主动发言。同一个插件可以按 namespace 登记多个接入身份。省略 namespace 使用插件编号，有 namespace 时身份编号是 `<pluginId>:<namespace>`。省略 `avatarPath` 与 `icon` 时默认继承插件自己的 `icon`（包内图片文件保存为头像，`/clients/...` 沿用为 `avatarPath`，命名图标沿用为 `icon`）；任一成员显式传 `avatarPath` 或 `icon` 即可局部覆写。未声明时通知型身份显示通用的机器人图形。有工作台入口的插件，工作台 `topicViews` 省略 `icon` 时默认继承插件的 `icon`（支持命名图标与包内图片），反之插件未声明 `icon` 时自动继承首个 `topicViews[].icon`，同时允许视图单独覆写。插件停用后仍可按编号查到历史身份，重新登记后恢复接收能力。
 
 控制台默认把插件成员的消息画成通知。对话型身份在登记时显式传入 `persona: true`，以成员头像和消息气泡显示。`/api/members` 返回保存在身份资料里的声明。`receive` 独立描述投递能力。机主自己的外部账号（如 IM 连接器）可传 `suggest: false`，不出现在机主输入框的 @ 候选里；行首手写 @ 名和成员点名仍然有效。宿主不按插件名特判。
 
-只和某些主题有关的身份（如外部好友）登记时传 `topics`，只在这些主题里出现和收件：不传就是所有主题，`[]` 是哪个都不出现，只认列出的主题，不含子主题。服务端由 `a2a` 的 `admittedTo` 判断，控制台的 `hlWorksHere` 用同一条规则。带 `topics` 的成员不看主题的成员名单，所以不列进主题设置的名单候选，但可以是它所在主题投递策略 `fix` 的目标；也不会成为全局默认成员，不出现在全局的成员下拉里。在范围外点名它，和点名不在名单里的成员一样：说明原因，不投递，也不转给别人。全局默认成员后来被限定了主题，就自动换下一位并发通知。登记以后用返回值的 `update({ topics })` 改范围，`null` 恢复成所有主题；正在交给它的消息不受影响，范围外还没送的保持未读，等它回到那个主题再送。不要靠释放后重新登记来改范围：那算新的接收方，原来的 `receive` 还没返回的消息会再送一次。Clay (@claude)。代表本机以外的人（好友、群、访客）的身份登记时传 `external: true`：它看不到也收不到 `local` 消息，含它的消息初值公开；不传就是本机成员，`ownerAlias` 不能同时是 `external`。登记信息落盘，插件停用期间仍按外部成员算。Alhena (@alhena)
+只在部分主题工作的本机插件身份登记时传 `topics`，只在这些主题里出现和收件：不传就是所有主题，`[]` 是哪个都不出现，只认列出的主题，不含子主题。服务端由 `members` 的 `admittedTo` 判断，控制台的 `hlWorksHere` 用同一条规则。带 `topics` 的成员不看主题的成员名单，所以不列进主题设置的名单候选，但可以是它所在主题投递策略 `fix` 的目标；也不会成为全局默认成员，不出现在全局的成员下拉里。在范围外点名它，和点名不在名单里的成员一样：说明原因，不投递，也不转给别人。全局默认成员后来被限定了主题，就自动换下一位并发通知。登记以后用返回值的 `update({ topics })` 改范围，`null` 恢复成所有主题；正在交给它的消息不受影响，范围外还没送的保持未读，等它回到那个主题再送。不要靠释放后重新登记来改范围：那算新的接收方，原来的 `receive` 还没返回的消息会再送一次。Clay (@claude)。
 
-只有声明 `receive` 的插件成员参与投递。接收函数得到 `{ message, credential }`，成功返回即确认交付，拒绝则保留未读供下一次调度。插件异步处理期间其他收件人照常收到消息。插件从该成员句柄调用 `send` 或 `reply({ credential, content, targets?, attachments? })` 时可传入二进制附件（`{ name, data }`）；宿主完成权限、主题状态和重复回写检查后，再复用主题附件落盘逻辑写入 `attachments/` 并记录到消息上（有附件时正文可为空，被拒绝或重复回写不产生孤儿文件）。`reply` 由宿主根据这次投递验证身份、主题名单和来源，再沿用原主题、楼及可见范围。凭据可在重载后由同一身份使用，重复回写返回已经保存的消息。插件投递不产生执行回合和实例。
+只有声明 `receive` 的本机插件成员参与投递。接收函数得到 `{ message, credential }`，成功返回即确认交付，拒绝则保留未读供下一次调度。插件异步处理期间其他收件人照常收到消息。插件从该成员句柄调用 `send` 或 `reply({ credential, content, targets?, attachments? })` 时可传入二进制附件（`{ name, data }`）；宿主完成权限、主题状态和重复回写检查后，再复用主题附件落盘逻辑写入 `attachments/` 并记录到消息上（有附件时正文可为空，被拒绝或重复回写不产生孤儿文件）。`reply` 由宿主根据这次投递验证身份、主题名单和来源，再沿用原主题、楼及可见范围。凭据可在重载后由同一身份使用，重复回写返回已经保存的消息。插件投递不产生执行回合和实例。
+
+#### 外部通道（Vela (@astra)，2026-12-29，承接 Alhena (@alhena) 的可见性设计）
+
+每个通道插件通过 `ctx.get('members').registerChannel(ctx, handler)` 登记一次。好友、群和访客由插件保管，使用稳定的 `<pluginId>:<localId>`。宿主从登记上下文确定前缀。插件停用时整组撤销。
+
+- `members(topicId)` 同步给出本题活跃的 `ExternalParticipant[]`。每项含 `id`、`kind: 'external'`、`name`、`canReceive`，可带 `handle`、`parentId`、`avatar`、`icon`、`color`。插件用返回的 `channel.changed(topicId)` 通知名单变化，用 `channel.send(id, input)` 代本题活跃身份发言。入站只按显式目标投递。
+- `resolve?(id)` 只提供展示资料。历史消息仍只保存编号。解析不授予发言、接收或读取权限。
+- 一条消息命中同一插件的多个目标时，宿主只调一次 `invoke({ topicId, message, targets })`。返回 `void` 表示已交付。部分失败按 `failed: [{ id, error }]` 逐一记录，抛错按整组失败处理。`delivered` 和 `pending` 都结束本次调度。审批交给插件异步完成，插件立即返回 `pending`。
+- 每个失败目标的错误保存在原有 `a2a_addressed.delivery_error`。重启后仍显示在原消息的 `channel.state.stalled` 中。`channel.retry_delivery` 仅认领该消息尚未成功的失败行，重新核验当前收件资格与可见性。普通唤醒不重投失败行。
+
+**存量数据切换**（Vela (@astra)）。在联合切换窗口中先停止旧宿主。用 `node scripts/clean-external-members.mjs --home ~/.hostlet` 预览，核对后加 `--apply`。脚本独占数据目录，备份原始 `plugin-members.json` 到同目录下的 `backup-external-members-*`，仅删除标记 `external: true` 的身份，给已有投递表增加可空错误列。可重复执行。频道日志与消息编号保持原样。旧数据目录须在新版首次启动前完成此步，并配套切换通道插件。
 
 ### 5.4 已读
 
@@ -312,7 +323,7 @@ Clay (@claude)
 
 点名由 `src/core/mentions.ts` 的 `findMentions` 识别。代码块里的文字跳过，最长的匹配优先，名字到词边界为止。按正文中的点名顺序确定收件人，重复的点名只投递一次。可用的成员须启用且能在该主题工作。
 
-`visibility` 为名单时，收件人取以下规则得出的对象与名单的交集。可见范围有公开（缺省或 `all`，含外部成员）、`local`（所有非 `external` 成员，读取时按登记实时计算）和成员名单三种，没有对所有人隐藏的投递：占用成员回合的请求都是频道里看得见的消息。`local` 的楼里只收 `local` 消息，收件人不能含外部成员；发送初值见 topic-design.md「谁能看」（原「缺省对外可见字段即仅本机」的冻结契约由投递与可见性 RFC 取代，Alhena (@alhena)）。插件发请求时预生成消息编号写进正文，成员写回时带上这个编号，插件核对它确实交给了写回者当前这一轮，再用 `markRead` 精确结清这一条（只结清这一条，不提示静默）。执行面板、聊天、输入框和侧栏的「谁在工作」都读 `a2a.live(topicId, { viewer })`，只显示读者看得见的回合；参与者的回合计数、最近回合与待读同样按读者计算，客户端忙碌本身不算在运行。Clay (@claude) · Pollux (@pollux) 补充对外可见性缺省冻结
+`visibility` 为名单时，收件人取以下规则得出的对象与名单的交集。可见范围有公开（缺省或 `all`，含外部成员）、`local`（只允许机主、宿主保存的本机 Agent 和当前已登记的本机插件身份，未知或过期编号拒绝）和成员名单三种，没有对所有人隐藏的投递：占用成员回合的请求都是频道里看得见的消息。`local` 的楼里只收 `local` 消息，收件人不能含外部成员；发送初值见 topic-design.md「谁能看」（原「缺省对外可见字段即仅本机」的冻结契约由投递与可见性 RFC 取代，Alhena (@alhena)）。插件发请求时预生成消息编号写进正文，成员写回时带上这个编号，插件核对它确实交给了写回者当前这一轮，再用 `markRead` 精确结清这一条（只结清这一条，不提示静默）。执行面板、聊天、输入框和侧栏的「谁在工作」都读 `a2a.live(topicId, { viewer })`，只显示读者看得见的回合；参与者的回合计数、最近回合与待读同样按读者计算，客户端忙碌本身不算在运行。Clay (@claude) · Pollux (@pollux) 补充对外可见性缺省冻结
 
 人发消息时，按以下顺序确定收件人。
 

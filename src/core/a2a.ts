@@ -35,7 +35,7 @@ const channelStateOutput = object({
   }, ['turnId', 'topicId', 'memberId', 'messageId', 'origin', 'depth', 'parts', 'startedAt', 'delivered', 'read', 'unclaimed'])),
   unread: array(object({ messageId: stringValue, memberId: stringValue, from: senderSchema, deferred: booleanValue }, ['messageId', 'memberId', 'from'])),
   stalled: array(object({
-    messageId: stringValue, memberId: stringValue, state: { type: 'string', enum: ['failed', 'canceled'] }, replyId: stringValue,
+    messageId: stringValue, memberId: stringValue, state: { type: 'string', enum: ['failed', 'canceled'] }, replyId: stringValue, error: stringValue,
   }, ['messageId', 'memberId', 'state'])),
   queuedRetries: array(object({
     topicId: stringValue, memberId: stringValue, replyId: stringValue, turnId: stringValue,
@@ -207,7 +207,7 @@ export const a2aPlugin: Plugin = {
         attachments: { type: 'array', items: { type: 'string' }, description: '当前主题已上传或登记原件的附件路径' },
         replyTo: { type: 'string', description: '要在楼内回复的消息编号' },
         quote: { type: 'string', description: '要在主线上引用的消息编号' },
-        targets: { type: 'array', items: { type: 'string', member: true }, description: '显式指定的收件成员' },
+        targets: { type: 'array', items: { type: 'string' }, description: '本主题可接收的成员 ID 或 @ 名' },
         draftRevision: { type: 'integer', minimum: 0, description: '本次发送对应的频道草稿修订号' },
         visibility: { type: 'string', enum: ['all', 'local'], description: '这一条谁看得到：all 公开，local 仅本机成员；省略时按回复对象和主题设置决定。仅本机的楼里只能是 local' },
       }, ['id']),
@@ -220,7 +220,11 @@ export const a2aPlugin: Plugin = {
         const content = words.trim();
         const found = requireTopic(topics, id);
         if (!content && !attachments.length) throw new Error('消息不能为空');
-        if (targets) a2a.checkTargets(id, targets);
+        if (targets) {
+          const rows = members.participants(id);
+          targets = targets.map((ref) => members.requireId(ref, rows));
+          a2a.checkTargets(id, targets);
+        }
         const place = replyTo !== undefined ? { replyTo } : quote !== undefined ? { replyTo: quote, quote: true } : {};
         let draft: Draft | undefined, notifyDraft: (() => void) | undefined;
         const recordChange = draftRevision === undefined ? undefined : () => {
@@ -244,7 +248,7 @@ export const a2aPlugin: Plugin = {
     const visibleStalled = (topicId: string, viewerId: string) => {
       const history = messages.forMember(viewerId);
       return a2a.pending({ topicId }).flatMap(({ messageId, memberId, failed }) => failed && history.get(messageId)
-        ? [{ messageId, memberId, state: failed.state, ...(history.get(failed.replyId) ? { replyId: failed.replyId } : {}) }] : []);
+        ? [{ messageId, memberId, state: failed.state, ...('error' in failed ? { error: failed.error } : history.get(failed.replyId) ? { replyId: failed.replyId } : {}) }] : []);
     };
     /* The parts of channel.state that move with each read and delivery are pushed per topic, as the owner sees them,
        in the shape that query returns: its unread messages, its queued retries, and each running turn's delivery
@@ -258,8 +262,9 @@ export const a2aPlugin: Plugin = {
       const topic = topics.get(topicId);
       if (!topic || topic.deletedAt) return [];
       const out: string[] = [];
+      const available = new Set(members.participants(topicId).filter((m) => m.canReceive).map((m) => m.id));
       for (const id of a2a.recentContacts(topicId)) {
-        if (members.canReceive(id) && a2a.worksIn(topicId, id)) { out.push(id); break; }
+        if (available.has(id)) { out.push(id); break; }
         if (!out.length && members.get(id)?.enabled) out.push(id);
       }
       return out;
@@ -294,6 +299,7 @@ export const a2aPlugin: Plugin = {
     ctx.on('channel.updated', ({ topicId }) => touch(topicId));
     ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
     ctx.on('members.changed', () => recentPush.sync());
+    ctx.on('participants.changed', ({ topicId }) => recentPush.sync(topicId ? (id) => id === topicId : undefined));
     ctx.on('adapter.changed', () => recentPush.sync());
     ctx.on('topic.updated', ({ topic }) => {
       if (!topic.deletedAt) recentPush.sync((scope) => scope === topic.id);
@@ -359,6 +365,12 @@ export const a2aPlugin: Plugin = {
       },
     }));
     ctx.effect(entry.group('a2a', '频道消息与回合控制'));
+    ctx.effect(entry.op({
+      name: 'channel.retry_delivery', about: '重投原消息中失败的外部收件人。',
+      input: object({ id: topicId, messageId: stringValue }, ['id', 'messageId']),
+      http: ['POST', '/api/topics/:id/messages/:messageId/retry'],
+      run: ({ id, messageId }) => delivery.retryExternal(id, messageId),
+    }));
     ctx.effect(entry.op({
       name: 'a2a.retry', about: '原位重试成员在这个主题失败或已取消的回复。成员忙时排队，空闲后自动开始。',
       input: object({

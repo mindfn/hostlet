@@ -125,20 +125,8 @@ BADGES.hlPanelChat = function () {
 };
 /** The member a topic is fixed to by its routing, when it is fixed to a member rather than its channel. */
 function hlFixedMember(topic) { const r = topic && topic.routing; return r && r.mode === 'fix' && r.target !== 'topic' ? r.target : ''; }
-function hlIsExternalMember(idOrMember) {
-  const m = typeof idOrMember === 'string' ? hlMember(idOrMember) : idOrMember;
-  return m?.external === true;
-}
-function hlMemberWorksIn(m, topicId, onlyMembers) {
-  if (!m) return false;
-  if (m.topics) return !!topicId && m.topics.includes(topicId);
-  return !onlyMembers?.length || onlyMembers.includes(m.id);
-}
-/** Mirror of core's startingVisibility external check: any member admitted to the topic with external === true. */
-function hlTopicHasExternal(topicId, membersOverride) {
-  if (!topicId) return false;
-  const only = membersOverride !== undefined ? membersOverride : hlTopic(topicId)?.members;
-  return HL.members.some(function (m) { return m.external === true && hlMemberWorksIn(m, topicId, only); });
+function hlTopicHasExternal(topicId) {
+  return !!topicId && HL_RECIPIENTS.ready(topicId) && HL_RECIPIENTS.list(topicId).some(function (m) { return m.kind === 'external'; });
 }
 function hlMsgRestricted(m) {
   const v = m?.visibility;
@@ -146,7 +134,7 @@ function hlMsgRestricted(m) {
 }
 function hlVisibilityAllowsMember(vis, member) {
   if (!vis || vis === 'all') return true;
-  if (vis === 'local') return member?.external !== true;
+  if (vis === 'local') return !!member && (member === HL.owner || !!hlMember(member.id));
   return Array.isArray(vis) ? vis.includes(member?.id) : true;
 }
 /** Mirror of core's handoffRecipient for owner-initiated forwards into a destination topic. */
@@ -198,7 +186,7 @@ function hlMemberChatTopicId(memberId) {
   return 'top_dm0' + hex;
 }
 function hlCanDirectChat(member) {
-  return !!member && member.kind === 'agent' && !member.external && !!member.enabled;
+  return !!member && member.kind === 'agent' && !!member.enabled;
 }
 const HL_MEMBER_CHAT_PENDING = new Map();
 let hlMemberChatSeq = 0;
@@ -298,7 +286,7 @@ VM.hlMembers = function () {
 /* Adding a client starts a member draft from its template with the next free @ name. */
 function hlQuickMember(adapter) {
   const template = adapter.memberTemplate || {}, base = template.name || adapter.title.split('（')[0];
-  const identities = hlIdentities();
+  const identities = HL.members.concat(HL.owner);
   let number = 1, handle = adapter.name;
   while (identities.some(function (m) { return m.handle === handle; })) {
     number++;

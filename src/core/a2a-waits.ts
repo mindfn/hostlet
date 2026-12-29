@@ -49,7 +49,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (source.to.includes(author)) throw new HttpError(400, '汇聚收件人不能包含发起人自己');
     const clients = source.to.filter((member) => ops.available(source.topicId, member));
     if (!clients.length) throw new HttpError(400, '汇聚至少需要一位可接话的客户端成员');
-    if (!visibleTo(source.visibility, author, members.isExternal) || !floor(source, author)) throw new HttpError(400, '汇聚发起人须能查看交单及所在楼');
+    if (!visibleTo(source.visibility, author, members.isLocal) || !floor(source, author)) throw new HttpError(400, '汇聚发起人须能查看交单及所在楼');
     for (const member of clients) add.run(source.id, source.topicId, author, member);
   }
 
@@ -142,7 +142,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       else finish.run(answer.state, answer.result, source, t.member);
     }
     if (pending) return;
-    const visibility = narrowVisibility([head.visibility, original.visibility], members.isExternal);
+    const visibility = narrowVisibility([head.visibility, original.visibility], members.isLocal);
     messages.publish({
       topicId: topic, from: { kind: 'system', id: 'a2a' }, replyTo: source,
       content: '本次交单的收件人均已处理完。', to: [author], visibility,
@@ -192,7 +192,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (!rows.length) return message;
     const lines = rows.map((t) => {
       const m = t.result && messages.forMember(member).get(t.result);
-      const id = m && visibleInTurn(m.visibility, member, message.visibility, members.isExternal) ? ' · ' + m.id : '';
+      const id = m && visibleInTurn(m.visibility, member, message.visibility, members.isLocal) ? ' · ' + m.id : '';
       return '- ' + (members.get(t.member)?.name ?? t.member) + '：' + labels[t.state as Outcome] + id;
     });
     return { ...message, content: [message.content, ...lines].join('\n') };

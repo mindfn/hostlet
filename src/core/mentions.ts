@@ -24,9 +24,9 @@ const WORD = /[a-z0-9_]/;
 const longestFirst = (a: Handle, b: Handle) => b.handle.length - a.handle.length;
 
 /** Member ids addressed (at line starts; with `anywhere`, wherever they stand), in order of appearance, without repeats. */
-export function findMentions(text: string, handles: readonly Handle[], { anywhere = false, markedOnly = false }: { anywhere?: boolean; markedOnly?: boolean } = {}): string[] {
+export function findMentions(text: string, handles: readonly Handle[], { anywhere = false, markedOnly = false, onUnknown }: { anywhere?: boolean; markedOnly?: boolean; onUnknown?: (name: string) => void } = {}): string[] {
   if (!text) return [];
-  if (!anywhere && !markedOnly) return parseLeadingMentions(text, handles).targets;
+  if (!anywhere && !markedOnly) return parseLeadingMentions(text, handles, false, onUnknown).targets;
   const byLength = [...handles].sort(longestFirst);
   const found = new Set<string>();
   const body = markedOnly ? text : text.replace(/```[\s\S]*?```/g, '');
@@ -41,9 +41,13 @@ export function findMentions(text: string, handles: readonly Handle[], { anywher
       const hit = byLength.find((h) => {
         if (!prose.startsWith(h.handle, at + 1)) return false;
         const after = prose.charAt(at + 1 + h.handle.length);
-        return markedOnly ? after === MENTION_MARK : !/[a-z0-9_-]/.test(after);
+        return markedOnly ? after === MENTION_MARK : !/[a-z0-9_(-]/.test(after);
       });
       if (hit) found.add(hit.memberId);
+      else if (markedOnly && onUnknown) {
+        const stale = /^@[^\s@\u2063]+\u2063/.exec(prose.slice(at));
+        if (stale) onUnknown(stripMentionMarks(stale[0]));
+      }
     }
   }
   return [...found];

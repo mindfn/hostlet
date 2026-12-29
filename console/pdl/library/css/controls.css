@@ -119,7 +119,7 @@ button.avatar { border: 0; padding: 0; cursor: pointer; }
 .avatar.av-xl { width: var(--av-xl); height: var(--av-xl); font-size: var(--fs-title); }
 .avatar.av-xs { font-size: .7em; width: calc(1.25em / .7); height: calc(1.25em / .7); }
 .avatar[data-img] { position: relative; }
-.avatar[data-img]::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--av-img) center / cover no-repeat; }   /* 有图时只画图（首字和图二选一，who.js）；::after 是执行圈 */
+.avatar[data-img]::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--av-img) center / cover no-repeat; }   /* 图片覆盖首字，加载失败时保留首字；::after 是执行圈 */
 .stack { display: inline-flex; }
 .stack .avatar { box-shadow: 0 0 0 2px var(--bg-group); }
 .stack .avatar + .avatar { margin-left: calc(-1 * var(--sp-xs)); }

@@ -127,7 +127,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
     && (!h.authority || !!messages.stored(h.authority))
     && (!h.sourceMessageId || !!messages.stored(h.sourceMessageId)) && (h.sourceIds ?? []).every((id) => !!messages.stored(id));
   const visible = (h: BlockedHandoff, viewer: string) => (viewer === OWNER_ID || viewer === h.from || h.blocked.includes(viewer) || h.delivered.includes(viewer))
-    && visibleTo(h.visibility, viewer, members.isExternal)
+    && visibleTo(h.visibility, viewer, members.isLocal)
     && ops.worksIn(viewer === h.from ? h.sourceTopicId : h.topicId, viewer)
     && (!h.sourceMessageId || !!messages.forMember(viewer).get(h.sourceMessageId))
     && (h.sourceIds ?? []).every((id) => !!messages.forMember(viewer).get(id));
@@ -185,10 +185,10 @@ export function blockedHandoffs(ctx: Ctx, ops: {
       return m?.to.includes(memberId) ? { topicId: m.topicId, messageId: m.id } : undefined;
     }
     if (!h.remaining.includes(memberId) || h.contacts?.[memberId] || h.state === 'handled' || h.state === 'escalated' || !h.authority
-      || members.get(memberId)?.kind === 'person' || !visibleTo(h.visibility, memberId, members.isExternal)
+      || members.get(memberId)?.kind === 'person' || !visibleTo(h.visibility, memberId, members.isLocal)
       || !ops.worksIn(h.topicId, memberId) || !members.canReceive(memberId)) return;
-    const visibility = requested !== undefined ? narrowVisibility([h.visibility, requested], members.isExternal) : h.visibility;
-    if (!visibleTo(visibility, memberId, members.isExternal) || !visibleTo(visibility, viewerId, members.isExternal)) return;
+    const visibility = requested !== undefined ? narrowVisibility([h.visibility, requested], members.isLocal) : h.visibility;
+    if (!visibleTo(visibility, memberId, members.isLocal) || !visibleTo(visibility, viewerId, members.isLocal)) return;
     const parent = h.thread ? h.kind === 'reply' ? h.sourceMessageId : h.replyTo : undefined;
     const replyTo = parent && messages.forMember(from.id).get(parent) ? parent : undefined;
     const source = h.sourceTopicId !== h.topicId && h.sourceMessageId && messages.forMember(memberId).get(h.sourceMessageId);
@@ -216,7 +216,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
     const input = h.authority && messages.stored(h.authority);
     const assigned = input ? input.to.filter((id) => members.get(id)?.kind === 'agent') : [];
     const eligible = (id: string) => members.canReceive(id) && ops.worksIn(h.sourceTopicId, id)
-      && visibleTo(h.visibility, id, members.isExternal)
+      && visibleTo(h.visibility, id, members.isLocal)
       && (id === h.from || !h.sourceMessageId || !!messages.forMember(id).get(h.sourceMessageId));
     const responsible = assigned.length === 1 && eligible(assigned[0]!) && !h.contacts?.[assigned[0]!] ? assigned[0]! : h.from;
     const canReturn = eligible(responsible);
@@ -290,14 +290,14 @@ export function blockedHandoffs(ctx: Ctx, ops: {
     const pushed = input?.from.kind === 'member' && members.get(input.from.id)?.kind === 'person' ? input : undefined;
     const confirms = (h: BlockedHandoff) => {
       if (m.replyTo && (m.replyTo === h.receipt?.messageId || m.replyTo === h.sourceMessageId)) return true;
-      if (m.from.id === h.from && (pushed?.replyTo && pushed.replyTo === h.sourceMessageId && visibleTo(h.visibility, pushed.from.id, members.isExternal)
+      if (m.from.id === h.from && (pushed?.replyTo && pushed.replyTo === h.sourceMessageId && visibleTo(h.visibility, pushed.from.id, members.isLocal)
         || m.content === h.content && inputId && inputId === h.authority)) return true;
       const source = h.sourceMessageId && address.message(h.sourceTopicId, h.sourceMessageId);
       return !!source && (m.content.includes('#' + source) || m.parts.some((p) => p.type === 'reference' && p.address === source));
     };
     const byFact = new Map<BlockedHandoff, { received: string[]; contacted: string[] }>();
     for (const memberId of m.to) {
-      const candidates = open.filter((h) => h.remaining.includes(memberId) && visibleInTurn(m.visibility, memberId, h.visibility, members.isExternal)
+      const candidates = open.filter((h) => h.remaining.includes(memberId) && visibleInTurn(m.visibility, memberId, h.visibility, members.isLocal)
         && (!person || visible(h, m.from.id)));
       const named = candidates.filter(confirms);
       const matched = named.length || !person ? named : candidates.filter((h) =>
@@ -372,7 +372,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
         ...(attempt.authority ? [messages.storedRouting(attempt.authority)?.visibility] : []),
         ...[attempt.sourceMessageId, ...(attempt.sourceIds ?? [])].flatMap((id) => id ? [messages.storedRouting(id)?.visibility] : []),
       ];
-      const visibility = narrowVisibility(scopes, members.isExternal) ?? attempt.visibility;
+      const visibility = narrowVisibility(scopes, members.isLocal) ?? attempt.visibility;
       const input = { ...attempt, visibility };
       // Two relays can answer different requests on one floor with the same text.
       const destination = input.kind === 'relay' ? input.replyTo : input.thread;
