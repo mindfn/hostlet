@@ -540,7 +540,10 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.equal(field('plugin:schedule', 'runKeepDays')?.unit, 'days');
   assert.equal(field('plugin:plans', 'stallMinutes')?.unit, 'minutes');
   assert.equal(field('plugin:recovery', 'probeTimeoutSeconds')?.unit, 'seconds');
-  assert.equal(field('plugin:recovery', 'maxAutoRetries')?.unit, 'count');
+  assert.equal(field('plugin:recovery', 'runKeepDays')?.unit, 'days');
+  assert.equal(field('plugin:recovery', 'autoRetry'), undefined);
+  assert.equal(field('plugin:recovery', 'maxAutoRetries'), undefined);
+  assert.equal(field('plugin:recovery', 'maxWaitMinutes'), undefined);
   assert.equal(field('plugin:ops', 'waitMinutes')?.unit, 'minutes');
   assert.equal(all.groups.find((group) => group.scope === 'plugin:handoff'), undefined);
   for (const id of ['ops', 'schedule', 'plans', 'skills', 'signals']) {

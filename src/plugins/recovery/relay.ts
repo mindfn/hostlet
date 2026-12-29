@@ -7,8 +7,10 @@ import type { Caller, Ctx, ExternalPluginContext, Home, Member, Message, QuotaWi
 import { candidates, credentialEligible, quotaFull } from './candidates.ts';
 import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
-import type { OutageController, ReleasedFailure } from './outage.ts';
-import { bundleDigest, readBundle } from './policy.ts';
+import type { OutageController, OutagePolicyMatch, ReleasedFailure } from './outage.ts';
+import {
+  bundleDigest, DEFAULT_OUTAGE_MAX_WAIT_MINUTES, defaultOutagePolicy, readBundle,
+} from './policy.ts';
 import type { Action, Bundle, Filter, Policy, Work } from './policy.ts';
 
 const api = '/api/recovery';
@@ -19,11 +21,12 @@ const workFields = {
 } as const;
 const filterFields = {
   sameAdapter: { type: 'boolean' },
+  targetMemberIds: { type: 'array', items: text },
   preferMemberIds: { type: 'array', items: text },
   excludeFamilies: { type: 'array', items: text },
 } as const;
 
-interface Stored { bundle: Bundle; approved?: { by: string; at: number; digest: string } }
+interface Stored { bundle: Bundle; approved?: { by: string; at: number; digest: string }; outageMigrated?: true }
 export type Run = {
   id: string;
   at: number;
@@ -57,6 +60,7 @@ export interface RecoveringItem {
   keyAtFailure: string | null;
   failedAt: number;
   reason: string | null;
+  networkUnreachable?: boolean;
   phase: 'recovering' | 'queued' | 'fallback';
   fallbackDetail?: string;
 }
@@ -70,11 +74,17 @@ export type RecoveryOutcome =
   | { kind: 'stale' };
 
 export interface RelayController {
-  /** Synchronous pre-close check: whether an approved non-dryRun policy wants to route this failure. */
-  canTakeOverFailure(info: TurnFailureTakeOver): boolean;
+  /** Synchronous pre-close check: whether an approved non-dryRun instant policy wants to route this failure. */
+  canTakeOverFailure(info: TurnFailureTakeOver, networkUnreachable?: boolean): boolean;
+  /** Whether any active enabled policy inspects `issue.networkUnreachable`. */
+  hasNetworkPolicy(): boolean;
+  /** Evaluate active policies in list order for an offline failure (`issue.networkUnreachable === true`). */
+  matchOutagePolicy(item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null }): OutagePolicyMatch;
+  /** Record a run entry when outage recovery automatically retries a reply after connectivity returns. */
+  recordOutageRetry(ref: ReleasedFailure, policyId: string): void;
   /** Execute the single-turn async recovery pipeline for one persisted `RecoveringItem`. */
-  recoverItem(item: RecoveringItem, isStillActive: () => boolean): Promise<RecoveryOutcome>;
-  /** Execute passive/post-outage policies (`dryRun`, `notify`, or post-outage release) for one specific failure. */
+  recoverItem(item: RecoveringItem, isStillActive: () => boolean, networkUnreachable?: boolean): Promise<RecoveryOutcome>;
+  /** Execute passive/post-outage policies (`dryRun`, `notify`, `handoff`, etc.) for one specific failure. */
   handlePassiveFailure(ref: ReleasedFailure): Promise<void>;
 }
 
@@ -84,6 +94,7 @@ export function startRelay(
   ctx: Ctx,
   failures: FailuresController,
   outage: OutageController,
+  onPoliciesChanged?: () => void,
 ): RelayController {
   const entry = ctx.get('entry');
   const members = ctx.get('members');
@@ -97,6 +108,7 @@ export function startRelay(
 
   const dir = home.path('data', 'recovery');
   const storedFile = join(dir, 'policies.json');
+  const legacySettingsFile = join(dir, 'settings.json');
   const attemptsFile = join(dir, 'attempts.json');
   const switchesFile = join(dir, 'switches.json');
   const runsFile = join(dir, 'runs.json');
@@ -104,7 +116,65 @@ export function startRelay(
   let stopped = false;
   ctx.effect(() => { stopped = true; });
 
-  let stored = home.checkOnly ? undefined : readJson<Stored | undefined>(storedFile, undefined);
+  const policyIsNetwork = (policy: Policy) =>
+    JSON.stringify(policy.when).includes('networkUnreachable')
+    || policy.actions.some((act) => act.kind === 'wait_network_retry');
+
+  const readLegacyOutage = (): Policy => {
+    const raw = readJson<Record<string, unknown>>(legacySettingsFile, {});
+    const legacyAutoRetry = raw.autoRetry !== false && raw.autoRetry !== 'false';
+    const parseNonNeg = (value: unknown, fallback: number) => {
+      if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.floor(value));
+      if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Math.max(0, Math.floor(Number(value)));
+      return fallback;
+    };
+    const legacyMaxRetries = parseNonNeg(raw.maxAutoRetries, 1);
+    const legacyMaxWait = parseNonNeg(raw.maxWaitMinutes, DEFAULT_OUTAGE_MAX_WAIT_MINUTES);
+    return defaultOutagePolicy({
+      enabled: legacyAutoRetry && legacyMaxRetries > 0,
+      maxAttemptsPerReply: legacyMaxRetries > 0 ? legacyMaxRetries : 1,
+      maxWaitMinutes: legacyMaxWait,
+    });
+  };
+
+  const builtInOutage = readLegacyOutage();
+  const defaultBundle: Bundle = { policies: [builtInOutage] };
+  const defaultApproved: Stored & { approved: { by: string; at: number; digest: string } } = {
+    bundle: defaultBundle,
+    approved: { by: OWNER_ID, at: 0, digest: bundleDigest(defaultBundle) },
+    outageMigrated: true,
+  };
+
+  const cleanLegacyOutageSettings = () => {
+    if (home.checkOnly) return;
+    const raw = readJson<Record<string, unknown>>(legacySettingsFile, {});
+    if (!('autoRetry' in raw) && !('maxAutoRetries' in raw) && !('maxWaitMinutes' in raw)) return;
+    const { autoRetry: _a, maxAutoRetries: _m, maxWaitMinutes: _w, ...rest } = raw;
+    writeJson(legacySettingsFile, rest);
+  };
+
+  let stored = readJson<Stored | undefined>(storedFile, undefined);
+  if (stored && !stored.outageMigrated) {
+    const policies = Array.isArray(stored.bundle?.policies) ? stored.bundle.policies : [];
+    const hasOutage = policies.some(policyIsNetwork);
+    const wasApproved = !!stored.approved
+      && stored.approved.by === OWNER_ID
+      && stored.approved.digest === bundleDigest(stored.bundle);
+    if (hasOutage) {
+      stored = { ...stored, outageMigrated: true };
+      if (!home.checkOnly) writeJson(storedFile, stored);
+      cleanLegacyOutageSettings();
+    } else if (wasApproved) {
+      const nextBundle: Bundle = { policies: [builtInOutage, ...policies] };
+      stored = {
+        bundle: nextBundle,
+        approved: { ...stored.approved!, digest: bundleDigest(nextBundle) },
+        outageMigrated: true,
+      };
+      if (!home.checkOnly) writeJson(storedFile, stored);
+      cleanLegacyOutageSettings();
+    }
+  }
   const attempts = home.checkOnly
     ? new Map<string, { turnId: string; count: number; limit?: string }>()
     : new Map(Object.entries(readJson<Record<string, { turnId: string; count: number; limit?: string }>>(attemptsFile, {})));
@@ -116,18 +186,25 @@ export function startRelay(
   const runs: Run[] = home.checkOnly ? [] : readJson<Run[]>(runsFile, []);
 
   // The approved bundle is authoritative only while its digest still matches: any edit fails closed.
-  const active = (): (Stored & { approved: { by: string; at: number; digest: string } }) | undefined =>
-    stored && stored.approved && stored.approved.by === OWNER_ID && stored.approved.digest === bundleDigest(stored.bundle)
+  // A fresh host with no policies.json uses the built-in default outage policy in memory until first save.
+  const active = (): (Stored & { approved: { by: string; at: number; digest: string } }) | undefined => {
+    if (!stored) return defaultApproved;
+    return stored.approved && stored.approved.by === OWNER_ID && stored.approved.digest === bundleDigest(stored.bundle)
       ? stored as Stored & { approved: { by: string; at: number; digest: string } }
       : undefined;
+  };
 
   const ownerPolicies = () => {
     const current = active();
     if (current) return { policies: current.bundle.policies, approved: true, digest: current.approved.digest };
     // Preserve an unapproved bundle (e.g. stripped during migration from disabled member-relay) for owner inspection;
     // runtime execution still fails closed until the owner explicitly saves again.
+    const existing = stored?.bundle?.policies ?? [];
+    const preview = !stored?.outageMigrated && !existing.some(policyIsNetwork)
+      ? [builtInOutage, ...existing]
+      : existing;
     return {
-      policies: stored?.bundle?.policies ?? [],
+      policies: preview,
       approved: false,
       digest: '-',
     };
@@ -228,6 +305,7 @@ export function startRelay(
   });
   const readFilter = (raw: Record<string, unknown>): Filter => ({
     ...(raw.sameAdapter === true ? { sameAdapter: true } : {}),
+    ...(Array.isArray(raw.targetMemberIds) ? { targetMemberIds: raw.targetMemberIds as string[] } : {}),
     ...(Array.isArray(raw.preferMemberIds) ? { preferMemberIds: raw.preferMemberIds as string[] } : {}),
     ...(Array.isArray(raw.excludeFamilies) ? { excludeFamilies: raw.excludeFamilies as string[] } : {}),
   });
@@ -476,7 +554,11 @@ export function startRelay(
       const actions = Array.isArray(p.actions) ? p.actions.map((act) => {
         if (!act || typeof act !== 'object' || Array.isArray(act)) return act;
         const a = act as Record<string, unknown>;
-        return 'preferMemberIds' in a ? { ...a, preferMemberIds: normList(a.preferMemberIds) } : a;
+        return {
+          ...a,
+          ...('targetMemberIds' in a ? { targetMemberIds: normList(a.targetMemberIds) } : {}),
+          ...('preferMemberIds' in a ? { preferMemberIds: normList(a.preferMemberIds) } : {}),
+        };
       }) : p.actions;
       return { ...p, guard, actions };
     });
@@ -614,6 +696,20 @@ export function startRelay(
           const scope = act.keyIds?.length ? `指定凭证 ${act.keyIds.join('、')}` : '全部兼容凭证（含以后新增的兼容凭证）';
           return `${act.retry ? '换凭证并重试' : '换凭证'}[${scope}]`;
         }
+        if (act.kind === 'handoff') {
+          const scope = act.targetMemberIds?.length
+            ? `限定目标 ${act.targetMemberIds.map((id) => members.get(id)?.name ?? id).join('、')}`
+            : '全部健康成员';
+          return `转交给健康成员[${scope}]`;
+        }
+        if (act.kind === 'wait_network_retry') {
+          const waitText = (act.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES) === 0
+            ? '不限时'
+            : `最长等待 ${act.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES} 分钟`;
+          return `等待网络恢复后原位重试[${waitText}]`;
+        }
+        if (act.kind === 'retry') return '原位重试';
+        if (act.kind === 'notify') return '通知机主';
         return JSON.stringify(act);
       };
       return {
@@ -632,11 +728,13 @@ export function startRelay(
       }
       const bundle = readBundle({ policies: raw.policies });
       const digest = bundleDigest(bundle);
-      const next: Stored = { bundle, approved: { by: OWNER_ID, at: Date.now(), digest } };
+      const next: Stored = { bundle, approved: { by: OWNER_ID, at: Date.now(), digest }, outageMigrated: true };
       if (!home.checkOnly) writeJson(storedFile, next);
+      cleanLegacyOutageSettings();
       stored = next;
       if (!stopped && !home.checkOnly) policiesPush.replace();
       record({ at: Date.now(), kind: 'policy_save', memberId: '-', outcome: `${bundle.policies.length} 条策略` });
+      onPoliciesChanged?.();
       return { saved: bundle.policies.length, digest };
     },
   }));
@@ -736,8 +834,60 @@ export function startRelay(
     && (!policy.guard.topicIds || policy.guard.topicIds.includes(topicId));
   const drySeen = new Set<string>();
   const policyUsesQuota = (policy: Policy) => JSON.stringify(policy.when).includes('quotaFull');
+  const policyUsesNetwork = (policy: Policy) => JSON.stringify(policy.when).includes('networkUnreachable');
 
-  const canTakeOverFailure = (info: TurnFailureTakeOver): boolean => {
+  const outagePolicies = (): readonly Policy[] => {
+    const approved = active();
+    if (approved) return approved.bundle.policies;
+    // Unapproved legacy bundle (e.g. disabled member-relay migration) still keeps built-in outage recovery until owner saves.
+    return stored && !stored.outageMigrated ? [builtInOutage] : [];
+  };
+
+  const hasNetworkPolicy = (): boolean =>
+    !stopped && outagePolicies().some((policy) => policy.enabled && policyUsesNetwork(policy));
+
+  const matchOutagePolicy = (
+    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
+  ): OutagePolicyMatch => {
+    if (stopped) return { kind: 'none' };
+    const list = outagePolicies();
+    if (!list.length) return { kind: 'none' };
+    const member = members.get(item.memberId);
+    if (!member?.adapter || !member.enabled) return { kind: 'none' };
+    for (const policy of list) {
+      if (!policy.enabled || !inScope(policy, member, item.topicId)) continue;
+      let matched = false;
+      try {
+        matched = evaluateCondition({
+          member: { id: member.id, adapter: member.adapter },
+          issue: { networkUnreachable: true, quotaFull: null, reason: item.reason, topicId: item.topicId },
+          topic: { id: item.topicId },
+        }, policy.when);
+      } catch { matched = false; }
+      if (!matched) continue;
+      const primary = policy.actions[0];
+      if (primary?.kind === 'wait_network_retry') {
+        if (policy.dryRun) return { kind: 'dryrun', policyId: policy.id };
+        return {
+          kind: 'wait',
+          policyId: policy.id,
+          maxRetries: policy.guard.maxAttemptsPerReply,
+          maxWaitMs: (primary.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES) * 60_000,
+        };
+      }
+      return { kind: 'relay' };
+    }
+    return { kind: 'none' };
+  };
+
+  const recordOutageRetry = (ref: ReleasedFailure, policyId: string) => {
+    record({
+      at: Date.now(), kind: 'wait_network_retry', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
+      policyId, action: 'wait_network_retry', outcome: '网络恢复后已重试',
+    });
+  };
+
+  const canTakeOverFailure = (info: TurnFailureTakeOver, networkUnreachable?: boolean): boolean => {
     const approved = active();
     if (!approved || stopped) return false;
     const member = members.get(info.memberId);
@@ -747,12 +897,15 @@ export function startRelay(
     for (const policy of approved.bundle.policies) {
       if (!policy.enabled || !inScope(policy, member, info.topicId)) continue;
       const usesQuota = policyUsesQuota(policy);
+      const usesNetwork = policyUsesNetwork(policy);
+      const deterministic = networkUnreachable === true
+        || (!usesQuota && (!usesNetwork || networkUnreachable === false));
       let staticMatch = false;
-      if (!usesQuota) {
+      if (deterministic) {
         try {
           staticMatch = evaluateCondition({
             member: { id: member.id, adapter: member.adapter },
-            issue: { quotaFull: null, reason: info.error, topicId: info.topicId },
+            issue: { networkUnreachable: networkUnreachable ?? false, quotaFull: null, reason: info.error, topicId: info.topicId },
             topic: { id: info.topicId },
           }, policy.when);
         } catch {
@@ -764,7 +917,7 @@ export function startRelay(
         && (entry0?.count ?? 0) < policy.guard.maxAttemptsPerReply
         && policy.actions.some((act) => act.kind === 'retry' || act.kind === 'handoff' || act.kind === 'switch_credential');
       if (actionable) return true;
-      // An earlier non-quota policy definitely wins (e.g. dryRun / notify-only / over attempt cap); later policies won't run.
+      // An earlier deterministic policy definitely wins (e.g. wait_network_retry / dryRun / notify-only / over attempt cap); later policies won't run.
       if (staticMatch) return false;
     }
     return false;
@@ -887,6 +1040,14 @@ export function startRelay(
       const k = [work.replyId, work.turnId, policy.id, action.kind].join('|');
       if (drySeen.has(k)) continue;
       drySeen.add(k);
+      if (action.kind === 'wait_network_retry') {
+        record({
+          at: Date.now(), kind: 'dryrun', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
+          policyId: policy.id, action: action.kind, dryRun: true,
+          candidates: [], outcome: '建议等待网络恢复后原位重试',
+        });
+        continue;
+      }
       const preview = await candidates(
         deps(), work,
         action.kind === 'handoff' ? action as Filter : {},
@@ -922,7 +1083,7 @@ export function startRelay(
     }
   };
 
-  async function recoverItem(item: RecoveringItem, isStillActive: () => boolean): Promise<RecoveryOutcome> {
+  async function recoverItem(item: RecoveringItem, isStillActive: () => boolean, networkUnreachable = false): Promise<RecoveryOutcome> {
     const approved = active();
     if (stopped || !isStillActive()) return { kind: 'stale' };
     if (!approved) return { kind: 'giveup', detail: '恢复策略未启用' };
@@ -933,7 +1094,7 @@ export function startRelay(
     const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
     if (!policies.length) return { kind: 'giveup' };
 
-    const quotaFullNow = policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
+    const quotaFullNow = !networkUnreachable && policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
     if (stopped || !isStillActive()) return { kind: 'stale' };
     if (outage.owns(item.replyId)) return { kind: 'yielded' };
     if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
@@ -944,7 +1105,7 @@ export function startRelay(
       try {
         matched = evaluateCondition({
           member: { id: member.id, adapter: member.adapter },
-          issue: { quotaFull: quotaFullNow, reason: item.reason, topicId: item.topicId },
+          issue: { networkUnreachable, quotaFull: quotaFullNow, reason: item.reason, topicId: item.topicId },
           topic: { id: item.topicId },
         }, policy.when);
       } catch { matched = false; }
@@ -1006,6 +1167,9 @@ export function startRelay(
         return { kind: 'giveup', detail: '无可用自动恢复动作' };
       }
       try {
+        if (action.kind === 'wait_network_retry') {
+          continue;
+        }
         if (action.kind === 'retry') {
           const res = a2a.retry(item.topicId, item.replyId, item.turnId);
           const queued = 'queued' in res;
@@ -1052,7 +1216,7 @@ export function startRelay(
 
   /**
    * Handle a single failure that was NOT taken over at `takeOverFailure` (e.g. `dryRun`, `notify`-only,
-   * or a failure explicitly released by outage when `autoRetry` turned off). Never scans historical `failures.json`.
+   * or a failure explicitly released by outage when no active wait_network_retry policy applies). Never scans historical `failures.json`.
    */
   async function handlePassiveFailure(ref: ReleasedFailure) {
     const approved = active();
@@ -1063,14 +1227,15 @@ export function startRelay(
     if (!issue) return;
     const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, ref.topicId));
     if (!policies.length) return;
-    const quotaFullNow = policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
+    const networkUnreachable = ref.networkUnreachable ?? false;
+    const quotaFullNow = !networkUnreachable && policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
     if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
     for (const policy of policies) {
       let matched = false;
       try {
         matched = evaluateCondition({
           member: { id: member.id, adapter: member.adapter },
-          issue: { quotaFull: quotaFullNow, reason: issue.reason, topicId: ref.topicId },
+          issue: { networkUnreachable, quotaFull: quotaFullNow, reason: issue.reason, topicId: ref.topicId },
           topic: { id: ref.topicId },
         }, policy.when);
       } catch { matched = false; }
@@ -1084,6 +1249,7 @@ export function startRelay(
         await recordDryRun(policy, resolved);
         return;
       }
+      if (!policy.actions.some((act) => act.kind === 'notify' || act.kind === 'handoff')) return;
       const prevAttempt = attempts.get(ref.replyId);
       if (prevAttempt?.turnId === ref.turnId) return;
       if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) return;
@@ -1091,6 +1257,7 @@ export function startRelay(
       saveAttempts();
       for (const action of policy.actions) {
         if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
+        if (action.kind === 'wait_network_retry') continue;
         if (action.kind === 'notify') {
           notices.add({
             key: `recovery-relay:${ref.replyId}`, from: { kind: 'system', id: 'recovery' },
@@ -1121,5 +1288,5 @@ export function startRelay(
     }
   }
 
-  return { canTakeOverFailure, recoverItem, handlePassiveFailure };
+  return { canTakeOverFailure, hasNetworkPolicy, matchOutagePolicy, recordOutageRetry, recoverItem, handlePassiveFailure };
 }

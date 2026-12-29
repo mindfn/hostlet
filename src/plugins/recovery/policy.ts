@@ -15,13 +15,39 @@ export type Work = {
   authorTurnId?: string;
 };
 
-export type Filter = { sameAdapter?: boolean; preferMemberIds?: string[]; excludeFamilies?: string[] };
+export type Filter = {
+  sameAdapter?: boolean;
+  targetMemberIds?: string[];
+  preferMemberIds?: string[];
+  excludeFamilies?: string[];
+};
 
 export type Action =
   | { kind: 'notify' }
   | { kind: 'retry' }
+  | { kind: 'wait_network_retry'; maxWaitMinutes?: number }
   | ({ kind: 'handoff' } & Filter)
   | { kind: 'switch_credential'; keyIds?: string[]; model?: string; retry?: boolean };
+
+export const DEFAULT_OUTAGE_POLICY_ID = 'network-outage-retry';
+export const DEFAULT_OUTAGE_MAX_WAIT_MINUTES = 360;
+
+export const defaultOutagePolicy = (overrides?: {
+  enabled?: boolean;
+  maxAttemptsPerReply?: number;
+  maxWaitMinutes?: number;
+}): Policy => ({
+  id: DEFAULT_OUTAGE_POLICY_ID,
+  name: '网络异常自动重试',
+  enabled: overrides?.enabled ?? true,
+  dryRun: false,
+  when: { path: 'issue.networkUnreachable', equals: true },
+  actions: [{ kind: 'wait_network_retry', maxWaitMinutes: overrides?.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES }],
+  guard: {
+    maxAttemptsPerReply: overrides?.maxAttemptsPerReply ?? 1,
+    cooldownSeconds: 60,
+  },
+});
 
 export type Policy = {
   id: string;
@@ -62,14 +88,26 @@ function readAction(input: unknown, index: number): Action {
     if (rest.length) fail(`${label} ${raw.kind} 不接受其他字段`);
     return { kind: raw.kind };
   }
+  if (raw.kind === 'wait_network_retry') {
+    for (const key of rest) if (key !== 'maxWaitMinutes') fail(`${label} 未知字段 ${key}`);
+    if (raw.maxWaitMinutes !== undefined && (typeof raw.maxWaitMinutes !== 'number' || !Number.isInteger(raw.maxWaitMinutes) || raw.maxWaitMinutes < 0)) {
+      fail(`${label} maxWaitMinutes 必须是非负整数`);
+    }
+    return {
+      kind: 'wait_network_retry',
+      ...(raw.maxWaitMinutes !== undefined ? { maxWaitMinutes: raw.maxWaitMinutes as number } : {}),
+    };
+  }
   if (raw.kind === 'handoff') {
-    for (const key of rest) if (!['sameAdapter', 'preferMemberIds', 'excludeFamilies'].includes(key)) fail(`${label} 未知字段 ${key}`);
+    for (const key of rest) if (!['sameAdapter', 'targetMemberIds', 'preferMemberIds', 'excludeFamilies'].includes(key)) fail(`${label} 未知字段 ${key}`);
     if (raw.sameAdapter !== undefined && typeof raw.sameAdapter !== 'boolean') fail(`${label} sameAdapter 必须是布尔值`);
+    const targetMemberIds = strings(raw.targetMemberIds, `${label} targetMemberIds`);
     const preferMemberIds = strings(raw.preferMemberIds, `${label} preferMemberIds`);
     const excludeFamilies = strings(raw.excludeFamilies, `${label} excludeFamilies`);
     return {
       kind: 'handoff',
       ...(raw.sameAdapter === true ? { sameAdapter: true } : {}),
+      ...(targetMemberIds ? { targetMemberIds } : {}),
       ...(preferMemberIds ? { preferMemberIds } : {}),
       ...(excludeFamilies ? { excludeFamilies } : {}),
     };
@@ -127,7 +165,8 @@ export function readPolicy(input: unknown): Policy {
       cooldownSeconds: number(guard.cooldownSeconds, 'guard.cooldownSeconds', 60),
     },
   };
-  if (policy.enabled && !policy.guard.memberIds?.length && !policy.guard.adapters?.length && !policy.guard.topicIds?.length)
+  const isGlobalWaitOnly = policy.actions.every((one) => one.kind === 'wait_network_retry');
+  if (policy.enabled && !isGlobalWaitOnly && !policy.guard.memberIds?.length && !policy.guard.adapters?.length && !policy.guard.topicIds?.length)
     fail(`策略 ${policy.name ?? policy.id} 启用时必须限定成员、客户端或主题范围`);
   return policy;
 }

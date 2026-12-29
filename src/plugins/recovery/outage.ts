@@ -6,7 +6,7 @@ import { networkReachable, parseEndpoints, type ProbeInput } from './probe.ts';
 const id = 'recovery';
 const outageKey = id + '.outage';
 const api = '/api/recovery';
-const outageConfigKeys = new Set(['autoRetry', 'endpoints', 'probeTimeoutSeconds', 'maxAutoRetries', 'maxWaitMinutes']);
+const outageConfigKeys = new Set(['endpoints', 'probeTimeoutSeconds']);
 const sameEndpoints = (left: readonly URL[], right: readonly URL[]) =>
   left.length === right.length && left.every((url, index) => url.href === right[index]!.href);
 const markdownLabel = (text: string) => text.replace(/[\r\n]+/g, ' ').replace(/[[\]\\]/g, '\\$&');
@@ -61,6 +61,21 @@ export interface ReleasedFailure {
   memberId: string;
   replyId: string;
   turnId: string;
+  networkUnreachable?: boolean;
+}
+
+export type OutagePolicyMatch =
+  | { kind: 'wait'; policyId: string; maxRetries: number; maxWaitMs: number }
+  | { kind: 'dryrun'; policyId: string }
+  | { kind: 'relay' }
+  | { kind: 'none' };
+
+export interface OutagePolicyHooks {
+  onReleased(items: readonly ReleasedFailure[]): void;
+  onEnteredOutage?(replyId: string, turnId: string): void;
+  onRetried?(item: ReleasedFailure, policyId: string): void;
+  hasNetworkPolicy(): boolean;
+  matchOutagePolicy(item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null }): OutagePolicyMatch;
 }
 
 export interface OutageController {
@@ -68,6 +83,10 @@ export interface OutageController {
   owns(replyId: string): boolean;
   /** Whether the host is currently in confirmed network outage backoff mode. */
   isOutage(): boolean;
+  /** Whether connectivity probe endpoints are configured. */
+  canProbe(): boolean;
+  /** Reconcile active outage queues when recovery policies change (live, no plugin reload). */
+  reconcilePolicies(): void;
   onTurnCompleted(replyId: string): void;
   onTurnFailed(turn: TurnRecord, message: Message | undefined, discardedReplyId?: string): void;
   restore(): void;
@@ -81,16 +100,9 @@ export function startOutage(
     probe = networkReachable, backoffMs = [15_000, 30_000, 60_000, 120_000], staggerMs = 500,
     maxWaitMs: optionsMaxWaitMs,
   }: OutageOptions,
-  onReleased: (items: readonly ReleasedFailure[]) => void,
-  onEnteredOutage?: (replyId: string, turnId: string) => void,
+  hooks: OutagePolicyHooks,
 ): OutageController {
   ctx.effect(plugin.config.declare([
-    {
-      key: 'autoRetry', kind: 'boolean', section: 'outagePolicy',
-      label: { default: '网络恢复后自动重试', translations: { en: 'Retry automatically after network recovery' } },
-      description: { default: '关闭后可在原回复上手动重试。', translations: { en: 'When off, retry manually from the original reply.' } },
-      default: true,
-    },
     {
       key: 'endpoints', kind: 'list', section: 'network',
       label: { default: '网络探测地址', translations: { en: 'Network probe endpoints' } },
@@ -103,18 +115,6 @@ export function startOutage(
       description: { default: '每个网络探测地址最多等待多少秒，取值范围为 1 至 60 秒。', translations: { en: 'Maximum seconds to wait for each network probe endpoint, from 1 to 60.' } },
       minimum: 1, maximum: 60, default: 5, unit: 'seconds', integer: true, presets: [3, 5, 10, 15, 30],
     },
-    {
-      key: 'maxAutoRetries', kind: 'number', section: 'outagePolicy',
-      label: { default: '单条回复的自动重试次数', translations: { en: 'Automatic retries per reply' } },
-      description: { default: '设为 0 时，保留探测和手动重试。', translations: { en: 'Set to 0 to keep probing and manual retry only.' } },
-      minimum: 0, default: 1, unit: 'count', integer: true, presets: [0, 1, 2, 3, 5],
-    },
-    {
-      key: 'maxWaitMinutes', kind: 'number', section: 'outagePolicy',
-      label: { default: '自动重试最长等待时间', translations: { en: 'Maximum wait before auto-retry' } },
-      description: { default: '断网等待超过该时长后不再自动重试，保留手动重试。设为 0 表示不限时。', translations: { en: 'Stop automatic retries once the network wait exceeds this limit. Set to 0 for no limit.' } },
-      minimum: 0, default: 360, unit: 'minutes', integer: true, presets: [0, 30, 60, 180, 360, 720],
-    },
   ]));
 
   const a2a = ctx.get('a2a'), members = ctx.get('members'), topics = ctx.get('topics');
@@ -125,19 +125,14 @@ export function startOutage(
   const readConfig = () => {
     const settings = plugin.config.all();
     const nextEndpoints = parseEndpoints(Array.isArray(settings.endpoints) ? settings.endpoints : []);
-    const nextDetects = settings.autoRetry === true && nextEndpoints.length > 0;
     const nextTimeoutMs = Math.trunc(1000 * Math.min(60, Math.max(1, Number(settings.probeTimeoutSeconds) || 1)));
-    const nextMaxRetries = Math.max(0, Math.floor(Number(settings.maxAutoRetries) || 0));
-    const nextMaxWaitMs = optionsMaxWaitMs ?? Math.max(0, Math.floor(Number(settings.maxWaitMinutes) || 0)) * 60_000;
     return {
       endpoints: nextEndpoints,
-      detects: nextDetects,
       timeoutMs: nextTimeoutMs,
-      maxRetries: nextMaxRetries,
-      maxWaitMs: nextMaxWaitMs,
     };
   };
-  let { endpoints, detects, timeoutMs, maxRetries, maxWaitMs } = readConfig();
+  let { endpoints, timeoutMs } = readConfig();
+  const detects = () => endpoints.length > 0 && hooks.hasNetworkPolicy();
   const file = home.path('data', id, 'pending.json');
   const empty: SavedRecovery = { outage: false, lastProbeAt: null, items: [], retryCounts: {} };
   const saved = home.checkOnly ? empty : readJson(file, empty);
@@ -183,7 +178,28 @@ export function startOutage(
     ctx.runtime.emit('recovery.changed', {});
     pushStatus();
   };
-  const mayRetry = (replyId: string) => detects && (retryCounts.get(replyId) ?? 0) < maxRetries;
+  const effectiveMaxWaitMs = (policyMaxWaitMs: number) => optionsMaxWaitMs ?? policyMaxWaitMs;
+  const outageExpired = (item: Failure, policyMaxWaitMs: number, now = Date.now()) => {
+    const limit = effectiveMaxWaitMs(policyMaxWaitMs);
+    return limit > 0 && now - item.failedAt > limit;
+  };
+  const matchWait = (item: Failure): Extract<OutagePolicyMatch, { kind: 'wait' }> | undefined => {
+    if (!endpoints.length) return undefined;
+    const matched = hooks.matchOutagePolicy(item);
+    if (matched.kind !== 'wait') return undefined;
+    if ((retryCounts.get(item.replyId) ?? 0) >= matched.maxRetries) return undefined;
+    if (outageExpired(item, matched.maxWaitMs)) return undefined;
+    return matched;
+  };
+  const needsProbe = (item: Failure): boolean => {
+    if (!detects()) return false;
+    const matched = hooks.matchOutagePolicy(item);
+    if (matched.kind === 'none') return false;
+    if (matched.kind === 'wait') {
+      return (retryCounts.get(item.replyId) ?? 0) < matched.maxRetries && !outageExpired(item, matched.maxWaitMs);
+    }
+    return true;
+  };
   const isFloorProgress = (message: Message) => message.from.kind === 'member' && hasContent(message)
     && message.status !== 'failed' && message.status !== 'canceled' && message.status !== 'processing';
   const someAfter = (topicId: string, query: { thread?: string }, since: number, predicate: (message: Message) => boolean): boolean => {
@@ -205,7 +221,6 @@ export function startOutage(
     return someAfter(reply.topicId, {}, since, (message) => isFloorProgress(message)
       && (message.replyTo === reply.id || (reply.replyTo !== null && message.replyTo === reply.replyTo)));
   };
-  const outageExpired = (item: Failure, now = Date.now()) => maxWaitMs > 0 && now - item.failedAt > maxWaitMs;
   const failedReply = (replyId: string) => {
     const reply = history.get(replyId);
     if (reply?.from.kind !== 'member' || reply.terminal?.status !== 'failed') return;
@@ -267,9 +282,12 @@ export function startOutage(
     checking?.control.abort();
     checking = undefined;
   };
-  const toReleased = ({ topicId, memberId, replyId, turnId }: Failure): ReleasedFailure => ({ topicId, memberId, replyId, turnId });
+  const toReleased = ({ topicId, memberId, replyId, turnId }: Failure, networkUnreachable?: boolean): ReleasedFailure => ({
+    topicId, memberId, replyId, turnId,
+    ...(networkUnreachable !== undefined ? { networkUnreachable } : {}),
+  });
   const notifyReleased = (items: readonly ReleasedFailure[]) => {
-    if (items.length && !stopped) onReleased(items);
+    if (items.length && !stopped) hooks.onReleased(items);
   };
   const forget = (replyId: string, removeCount: boolean, deleted = false) => {
     const item = pending.get(replyId) ?? candidates.get(replyId);
@@ -341,12 +359,14 @@ export function startOutage(
           const reply = failedReply(item.replyId);
           const advanced = !!reply && floorAdvanced(reply, item.afterSeq);
           const valid = current(item);
+          const waitMatch = automatic ? matchWait(item) : undefined;
           let handedOff = false;
-          if (valid && (!automatic || (!advanced && !outageExpired(item)))) {
+          if (valid && (!automatic || (!advanced && !!waitMatch))) {
             try {
               a2a.retry(item.topicId, item.replyId, item.turnId);
               handedOff = true;
               retryCounts.set(item.replyId, (retryCounts.get(item.replyId) ?? 0) + 1);
+              if (automatic && waitMatch) hooks.onRetried?.(toReleased(item), waitMatch.policyId);
             } catch (error) {
               log(id, 'could not retry ' + item.replyId, errorText(error));
             }
@@ -385,7 +405,13 @@ export function startOutage(
       for (const item of candidates.values()) {
         if (reachable || !current(item)) {
           abandon(item);
-          if (reachable) released.push(toReleased(item));
+          if (reachable) released.push(toReleased(item, false));
+          continue;
+        }
+        const waitMatch = matchWait(item);
+        if (!waitMatch) {
+          abandon(item);
+          released.push(toReleased(item, true));
           continue;
         }
         if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
@@ -401,7 +427,8 @@ export function startOutage(
         outage = pending.size > 0;
         if (outage) schedule(backoffMs[Math.min(step++, backoffMs.length - 1)]!);
         persistPending();
-        for (const item of enteredOutage) onEnteredOutage?.(item.replyId, item.turnId);
+        for (const item of enteredOutage) hooks.onEnteredOutage?.(item.replyId, item.turnId);
+        notifyReleased(released);
       }
       return reachable;
     }).finally(() => {
@@ -442,14 +469,14 @@ export function startOutage(
     let droppedCandidates = false;
     let droppedPending = false;
     for (const [replyId, item] of candidates) {
-      if (mayRetry(replyId) && !outageExpired(item)) continue;
+      if (needsProbe(item)) continue;
       candidates.delete(replyId);
       abandon(item);
       released.push(toReleased(item));
       droppedCandidates = true;
     }
     for (const [replyId, item] of pending) {
-      if (mayRetry(replyId) && !outageExpired(item)) continue;
+      if (matchWait(item)) continue;
       pending.delete(replyId);
       abandon(item);
       released.push(toReleased(item));
@@ -457,20 +484,10 @@ export function startOutage(
     }
     return { droppedCandidates, droppedPending, released };
   };
-  const reconfigure = () => {
-    if (stopped) return;
-    const next = readConfig();
-    const probeChanged = !sameEndpoints(endpoints, next.endpoints) || timeoutMs !== next.timeoutMs;
-    const policyChanged = detects !== next.detects || maxRetries !== next.maxRetries || maxWaitMs !== next.maxWaitMs;
-    if (!probeChanged && !policyChanged) return;
-    endpoints = next.endpoints;
-    detects = next.detects;
-    timeoutMs = next.timeoutMs;
-    maxRetries = next.maxRetries;
-    maxWaitMs = next.maxWaitMs;
-    if (home.checkOnly) return;
-
+  const reconcileState = (probeChanged: boolean) => {
+    if (stopped || home.checkOnly) return;
     const { droppedCandidates, droppedPending, released } = dropIneligible();
+    const activeDetect = detects();
     const needReset = probeChanged || !endpoints.length
       || ((!pending.size && !candidates.size) && (droppedPending || droppedCandidates || outage || !!poll));
     if (needReset) {
@@ -478,7 +495,7 @@ export function startOutage(
       clearPoll();
       step = 0;
     }
-    if (needReset && detects) {
+    if (needReset && activeDetect) {
       if (pending.size) {
         if (outage) schedule(Math.min(1000, backoffMs[0]!));
         else background(retryAll(true));
@@ -494,6 +511,15 @@ export function startOutage(
       showOutage();
     }
     notifyReleased(released);
+  };
+  const reconfigure = () => {
+    if (stopped) return;
+    const next = readConfig();
+    const probeChanged = !sameEndpoints(endpoints, next.endpoints) || timeoutMs !== next.timeoutMs;
+    if (!probeChanged) return;
+    endpoints = next.endpoints;
+    timeoutMs = next.timeoutMs;
+    reconcileState(true);
   };
   ctx.on('config.changed', ({ scope, key }) => {
     if (scope === 'plugin:recovery' && (!key || outageConfigKeys.has(key))) reconfigure();
@@ -565,6 +591,10 @@ export function startOutage(
   return {
     owns: (replyId) => pending.has(replyId) || candidates.has(replyId),
     isOutage: () => outage,
+    canProbe: () => endpoints.length > 0,
+    reconcilePolicies() {
+      reconcileState(false);
+    },
     onTurnCompleted(replyId) {
       if (!stopped) forget(replyId, true);
     },
@@ -581,21 +611,25 @@ export function startOutage(
         abandon(item);
         return;
       }
-      const eligible = mayRetry(item.replyId);
-      if (outage && eligible) {
-        if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
-        pending.set(item.replyId, item);
-        persistPending();
-        onEnteredOutage?.(item.replyId, item.turnId);
+      if (outage) {
+        const waitMatch = matchWait(item);
+        if (waitMatch) {
+          if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
+          pending.set(item.replyId, item);
+          persistPending();
+          hooks.onEnteredOutage?.(item.replyId, item.turnId);
+          return;
+        }
+        abandon(item);
         return;
       }
-      if (eligible) {
+      if (needsProbe(item)) {
         candidates.set(item.replyId, item);
         save();
+        if (!dispatching) background(check());
       } else {
         abandon(item);
       }
-      if (detects && (eligible || maxRetries === 0) && !dispatching) background(check());
     },
     restore() {
       prune();

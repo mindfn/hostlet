@@ -121,9 +121,13 @@ export async function candidates(
   const authorFamilies = work.authorId
     ? (models ? models.familiesOf(models.effectiveModel(work.authorId, work.authorTurnId)) : [])
     : undefined;
+  const targetOrder = filter.targetMemberIds?.length
+    ? new Map(filter.targetMemberIds.map((id, index) => [id, index]))
+    : null;
   const eligible: { id: string; sameFamily: boolean }[] = [];
   for (const candidate of members.list()) {
     if (candidate.id === member.id || candidate.kind !== 'agent' || !candidate.enabled || !candidate.adapter) continue;
+    if (targetOrder && !targetOrder.has(candidate.id)) continue;
     if (!instances.adapters().some((one) => one.name === candidate.adapter)) continue;
     if (!members.canReceive(candidate.id) || !members.acceptsDelivery(candidate.id)) continue;
     if (!a2a.worksIn(work.topicId, candidate.id)) continue;
@@ -146,13 +150,14 @@ export async function candidates(
   }
   const preferred = new Map((filter.preferMemberIds ?? []).map((id, index) => [id, index]));
   eligible.sort((a, b) =>
-    (preferred.get(a.id) ?? 999) - (preferred.get(b.id) ?? 999)
+    (targetOrder?.get(a.id) ?? 999) - (targetOrder?.get(b.id) ?? 999)
+    || (preferred.get(a.id) ?? 999) - (preferred.get(b.id) ?? 999)
     || Number(b.sameFamily) - Number(a.sameFamily)
     || (a.id < b.id ? -1 : 1));
   for (const one of eligible) {
     picks.push({
       memberId: one.id,
-      reason: preferred.has(one.id) ? '策略优先' : one.sameFamily ? '同模型系列' : '可用成员',
+      reason: targetOrder?.has(one.id) ? '策略指定成员' : preferred.has(one.id) ? '策略优先' : one.sameFamily ? '同模型系列' : '可用成员',
     });
   }
   return { credentials, members: picks };

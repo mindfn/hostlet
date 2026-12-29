@@ -15,6 +15,7 @@ import { startHost } from '../src/main.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import { recoveryPlugin } from '../src/plugins/recovery/index.ts';
+import { bundleDigest, defaultOutagePolicy } from '../src/plugins/recovery/policy.ts';
 import { networkReachable, parseEndpoints } from '../src/plugins/recovery/probe.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
@@ -427,7 +428,9 @@ test('the bundled configuration reload replaces endpoints and leaves pending rep
   const t = await testHost(undefined, [controlled(calls)]);
   const read = async () => (await api<{ groups: { fields: { key: string; value: unknown }[] }[] }>(t, 'GET', '/api/config?scope=plugin:recovery')).groups[0]!;
   const save = (updates: Record<string, string>) => api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates });
-  assert.deepEqual((await read()).fields.map(({ key }) => key), ['autoRetry', 'endpoints', 'probeTimeoutSeconds', 'maxAutoRetries', 'maxWaitMinutes', 'runKeepDays']);
+  const saveOutage = (overrides: Parameters<typeof defaultOutagePolicy>[0]) =>
+    api(t, 'POST', '/api/recovery/policies', { policies: [defaultOutagePolicy(overrides)] });
+  assert.deepEqual((await read()).fields.map(({ key }) => key), ['endpoints', 'probeTimeoutSeconds', 'runKeepDays']);
   assert.equal(existsSync(pendingFile(t)), false);
   await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + port + '/health']), probeTimeoutSeconds: '1' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
@@ -436,16 +439,17 @@ test('the bundled configuration reload replaces endpoints and leaves pending rep
   await until(() => !!notice(t, 'recovery.outage'), 'the configured source to fail');
   assert.equal(visits, 1);
 
-  await save({ autoRetry: 'false' });
+  await saveOutage({ enabled: false });
   assert.ok(notice(t, failKey(failed.messageId)));
   assert.equal(notice(t, 'recovery.outage'), undefined);
   assert.deepEqual((await status(t)).items, []);
   const next = await reply(t, calls, topic.id, ann, 'failed');
-  assert.ok(notice(t, failKey(next.messageId)), 'with automatic retry off, member health still notifies');
+  assert.ok(notice(t, failKey(next.messageId)), 'with outage policy off, member health still notifies');
   assert.equal(t.messages.get(next.messageId)?.terminal?.status, 'failed');
   assert.equal(visits, 1);
 
-  await save({ autoRetry: 'true', endpoints: '[]' });
+  await saveOutage({ enabled: true });
+  await save({ endpoints: '[]' });
   assert.equal((await api<{ reachable: boolean | null }>(t, 'POST', '/api/recovery/probe')).reachable, null);
   reachable = true;
   await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + port + '/new']) });
@@ -558,11 +562,12 @@ test('every failure gets one member-health notice that clears on retry, queue, d
   assert.equal(notice(t, failKey(disableTurn.messageId)), undefined);
 });
 
-test('failure notices still appear when autoRetry is off and survive a recovery reload', async (ctx) => {
+test('failure notices still appear when outage policy is off and survive a recovery reload', async (ctx) => {
   const calls: Call[] = [];
   const t = await testHost(undefined, [controlled(calls)]);
   ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { autoRetry: 'false', endpoints: '[]' } });
+  await api(t, 'POST', '/api/recovery/policies', { policies: [defaultOutagePolicy({ enabled: false })] });
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const topic = t.topics.create({ title: 'Reload persistence' });
   t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'hello' });
@@ -1106,13 +1111,16 @@ test('an old failure card cannot reassign a plan whose assignment a newer attemp
   finish(calls[1]!, 'completed');
 });
 
-test('changing recovery outage settings applies live without reloading the plugin, dropping services/routes, or losing failure cache', async (ctx) => {
+test('changing recovery outage settings and outage policy applies live without reloading the plugin, dropping services/routes, or losing failure cache', async (ctx) => {
   const calls: Call[] = [];
   const port = await listen(ctx, createServer((_req, res) => res.writeHead(204).end()));
   const t = await testHost(undefined, [controlled(calls)]);
   ctx.after(() => t.close());
   const save = (updates: Record<string, string>) => api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates });
-  await save({ autoRetry: 'false', endpoints: '[]' });
+  const saveOutage = (overrides: Parameters<typeof defaultOutagePolicy>[0]) =>
+    api(t, 'POST', '/api/recovery/policies', { policies: [defaultOutagePolicy(overrides)] });
+  await saveOutage({ enabled: false });
+  await save({ endpoints: '[]' });
 
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const topicA = t.topics.create({ title: 'Cache A' });
@@ -1143,19 +1151,18 @@ test('changing recovery outage settings applies live without reloading the plugi
   await save({
     endpoints: JSON.stringify(['http://127.0.0.1:' + port + '/health']),
     probeTimeoutSeconds: '2',
-    maxAutoRetries: '3',
-    maxWaitMinutes: '120',
-    autoRetry: 'true',
   });
-  await save({ autoRetry: 'false' });
-  await save({ autoRetry: 'true', probeTimeoutSeconds: '4' });
+  await saveOutage({ enabled: true, maxAttemptsPerReply: 3, maxWaitMinutes: 120 });
+  await saveOutage({ enabled: false });
+  await saveOutage({ enabled: true });
+  await save({ probeTimeoutSeconds: '4' });
 
-  assert.equal(t.host.runtime.get('memberHealth'), memberHealthBefore, 'memberHealth service is not torn down on config edit');
+  assert.equal(t.host.runtime.get('memberHealth'), memberHealthBefore, 'memberHealth service is not torn down on config or policy edit');
   assert.equal(await pdlRevision(), revBefore, '#recovery PDL fragment revision is untouched');
   assert.deepEqual(pdlPushes, [], 'console.pdl emits zero churn so #recovery stays mounted');
   assert.deepEqual(
     pluginEvents.filter((event) => event.name === 'recovery').map((event) => event.kind),
-    ['configured', 'configured', 'configured'],
+    ['configured', 'configured'],
     'only configured events fire, never reloaded',
   );
 
@@ -1164,7 +1171,7 @@ test('changing recovery outage settings applies live without reloading the plugi
   assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'ok');
 });
 
-test('updating endpoints or maxAutoRetries during an active outage reconciles live without plugin reload', async (ctx) => {
+test('updating endpoints or outage policy during an active outage reconciles live without plugin reload', async (ctx) => {
   const calls: Call[] = [];
   const deadPort = await listen(ctx, createServer((req) => req.socket.destroy()));
   let liveVisits = 0;
@@ -1172,6 +1179,8 @@ test('updating endpoints or maxAutoRetries during an active outage reconciles li
   const t = await testHost(undefined, [controlled(calls)]);
   ctx.after(() => t.close());
   const save = (updates: Record<string, string>) => api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates });
+  const saveOutage = (overrides: Parameters<typeof defaultOutagePolicy>[0]) =>
+    api(t, 'POST', '/api/recovery/policies', { policies: [defaultOutagePolicy(overrides)] });
   const reloaded: unknown[] = [];
   const unlisten = t.host.runtime._listen('plugin.changed', (event) => {
     const change = event as { name: string; kind: string };
@@ -1179,10 +1188,11 @@ test('updating endpoints or maxAutoRetries during an active outage reconciles li
   });
   ctx.after(unlisten);
 
-  await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + deadPort + '/dead']), probeTimeoutSeconds: '1', maxAutoRetries: '1' });
+  await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + deadPort + '/dead']), probeTimeoutSeconds: '1' });
+  await saveOutage({ enabled: true, maxAttemptsPerReply: 1 });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const topicA = t.topics.create({ title: 'Outage swap endpoint' });
-  const topicB = t.topics.create({ title: 'Outage lower maxAutoRetries' });
+  const topicB = t.topics.create({ title: 'Outage disable policy' });
 
   // 1. Failure enters outage against deadPort, then fixing endpoints to livePort recovers and auto-retries in place.
   const first = await reply(t, calls, topicA.id, ann, 'failed');
@@ -1193,23 +1203,68 @@ test('updating endpoints or maxAutoRetries during an active outage reconciles li
   assert.equal(t.a2a.live(topicA.id)[0]?.messageId, first.messageId);
   assert.equal(notice(t, 'recovery.outage'), undefined);
 
-  // Raise maxAutoRetries from 1 -> 2 live, fail the retried attempt again, and confirm the same reply is still eligible.
-  await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + deadPort + '/dead']), maxAutoRetries: '2' });
+  // Raise maxAttemptsPerReply from 1 -> 2 live, fail the retried attempt again, and confirm the same reply is still eligible.
+  await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + deadPort + '/dead']) });
+  await saveOutage({ enabled: true, maxAttemptsPerReply: 2 });
   finish(calls[1]!, 'failed');
-  await until(() => !!notice(t, 'recovery.outage'), 'raising maxAutoRetries live lets the same reply re-enter outage');
+  await until(() => !!notice(t, 'recovery.outage'), 'raising maxAttemptsPerReply live lets the same reply re-enter outage');
   assert.deepEqual((await status(t)).items.map((item) => item.replyId), [first.messageId]);
 
-  // 2. Lowering maxAutoRetries to 0 during an active outage drops pending items, clears recovery.outage, and keeps member-health notice.
-  await save({ maxAutoRetries: '0' });
+  // 2. Disabling the outage policy during an active outage drops pending items, clears recovery.outage, and keeps member-health notice.
+  await saveOutage({ enabled: false });
   assert.equal((await status(t)).outage, false);
   assert.deepEqual((await status(t)).items, []);
   assert.equal(notice(t, 'recovery.outage'), undefined);
   assert.ok(notice(t, failKey(first.messageId)));
 
-  // Raising maxAutoRetries back to 1 and hitting a fresh failure in topicB still works without reload.
-  await save({ maxAutoRetries: '1' });
+  // Re-enabling the outage policy with maxAttemptsPerReply: 1 and hitting a fresh failure in topicB still works without reload.
+  await saveOutage({ enabled: true, maxAttemptsPerReply: 1 });
   const second = await reply(t, calls, topicB.id, ann, 'failed');
-  await until(() => !!notice(t, 'recovery.outage'), 'fresh failure re-enters outage under updated maxAutoRetries');
+  await until(() => !!notice(t, 'recovery.outage'), 'fresh failure re-enters outage under re-enabled policy');
   assert.deepEqual((await status(t)).items.map((item) => item.replyId), [second.messageId]);
-  assert.deepEqual(reloaded, [], 'no plugin reload occurred across any config transition');
+  assert.deepEqual(reloaded, [], 'no plugin reload occurred across any config or policy transition');
+});
+
+test('legacy settings.json outage fields migrate cleanly into default network-outage-retry policy', async (ctx) => {
+  // 1) Fresh host with only legacy settings.json inherits maxAutoRetries + maxWaitMinutes without writing policies.json.
+  const home1 = testDirectory('recovery-legacy-fresh-');
+  writePluginSettings(home1, 'recovery', { endpoints: [], maxAutoRetries: 3, maxWaitMinutes: 90 });
+  const t1 = await testHost(home1);
+  ctx.after(() => t1.close());
+  const pol1 = await api<{ approved: boolean; policies: Array<{ id: string; enabled: boolean; guard: { maxAttemptsPerReply: number }; actions: Array<{ kind: string; maxWaitMinutes?: number }> }> }>(t1, 'GET', '/api/recovery/policies');
+  assert.equal(pol1.approved, true);
+  assert.equal(pol1.policies.length, 1);
+  assert.equal(pol1.policies[0]!.id, 'network-outage-retry');
+  assert.equal(pol1.policies[0]!.enabled, true);
+  assert.equal(pol1.policies[0]!.guard.maxAttemptsPerReply, 3);
+  assert.deepEqual(pol1.policies[0]!.actions, [{ kind: 'wait_network_retry', maxWaitMinutes: 90 }]);
+
+  // 2) Existing approved policies.json + legacy settings.json (exact 4170 upgrade path):
+  //    prepends network-outage-retry with inherited settings, keeps approved=true, and cleans retired settings keys.
+  const home2 = testDirectory('recovery-legacy-approved-');
+  writePluginSettings(home2, 'recovery', { endpoints: [], maxAutoRetries: 2, maxWaitMinutes: 120, autoRetry: true });
+  const existingBundle = {
+    policies: [{
+      id: 'agy-failover', enabled: true, dryRun: false,
+      when: { path: 'issue.quotaFull', equals: true },
+      actions: [{ kind: 'switch_credential', retry: true }],
+      guard: { adapters: ['agy'], maxAttemptsPerReply: 1, cooldownSeconds: 3600 },
+    }],
+  };
+  writeJson(join(home2, 'data', 'recovery', 'policies.json'), {
+    bundle: existingBundle,
+    approved: { by: 'owner', at: Date.now(), digest: bundleDigest(existingBundle) },
+  });
+  const t2 = await testHost(home2);
+  ctx.after(() => t2.close());
+  const pol2 = await api<{ approved: boolean; policies: Array<{ id: string; guard: { maxAttemptsPerReply: number }; actions: Array<{ kind: string; maxWaitMinutes?: number }> }> }>(t2, 'GET', '/api/recovery/policies');
+  assert.equal(pol2.approved, true);
+  assert.deepEqual(pol2.policies.map((p) => p.id), ['network-outage-retry', 'agy-failover']);
+  assert.equal(pol2.policies[0]!.guard.maxAttemptsPerReply, 2);
+  assert.deepEqual(pol2.policies[0]!.actions, [{ kind: 'wait_network_retry', maxWaitMinutes: 120 }]);
+  const cleanedSettings = readJson<Record<string, unknown>>(join(home2, 'data', 'recovery', 'settings.json'), {});
+  assert.equal('autoRetry' in cleanedSettings, false);
+  assert.equal('maxAutoRetries' in cleanedSettings, false);
+  assert.equal('maxWaitMinutes' in cleanedSettings, false);
+  assert.deepEqual(cleanedSettings.endpoints, []);
 });

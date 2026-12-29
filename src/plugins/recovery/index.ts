@@ -199,7 +199,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         return [...out];
       };
 
-      const runRecovering = (item: RecoveringItem) => {
+      const runRecovering = (item: RecoveringItem, networkUnreachable = false) => {
         const k = `${item.replyId}:${item.turnId}`;
         if (stopped || inFlight.has(k)) return;
         if (recovering.get(item.replyId)?.turnId !== item.turnId || item.phase !== 'recovering') return;
@@ -210,7 +210,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           const cur = recovering.get(item.replyId);
           return !!cur && cur.turnId === item.turnId && cur.phase === 'recovering' && !!replyStillFailed(cur);
         };
-        void relay.recoverItem(item, isStillActive).then((outcome) => {
+        void relay.recoverItem(item, isStillActive, networkUnreachable).then((outcome) => {
           if (stopped) return;
           const cur = recovering.get(item.replyId);
           if (!cur || cur.turnId !== item.turnId || cur.phase !== 'recovering') return;
@@ -272,33 +272,38 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       };
 
       const failures = startFailures(home, ctx);
-      const outage = startOutage(
-        home, plugin, ctx, options,
-        (released: readonly ReleasedFailure[]) => {
+      const outage = startOutage(home, plugin, ctx, options, {
+        onReleased(released: readonly ReleasedFailure[]) {
           for (const ref of released) {
             const cur = recovering.get(ref.replyId);
             if (cur && cur.turnId === ref.turnId && cur.phase === 'recovering') {
-              runRecovering(cur);
+              runRecovering(cur, ref.networkUnreachable ?? cur.networkUnreachable ?? false);
             } else if (!cur) {
               void relay.handlePassiveFailure(ref).catch((error) => log(id, errorText(error)));
             }
           }
         },
-        (replyId, turnId) => {
+        onEnteredOutage(replyId, turnId) {
           const cur = recovering.get(replyId);
           if (cur && cur.turnId === turnId && cur.phase === 'recovering') {
             giveUp(cur, { detail: '网络不可达，已转入断网退避等待' });
           }
         },
-      );
-      relay = startRelay(home, plugin, ctx, failures, outage);
+        onRetried(ref, policyId) {
+          relay.recordOutageRetry(ref, policyId);
+        },
+        hasNetworkPolicy: () => relay.hasNetworkPolicy(),
+        matchOutagePolicy: (item) => relay.matchOutagePolicy(item),
+      });
+      relay = startRelay(home, plugin, ctx, failures, outage, () => outage.reconcilePolicies());
 
       if (home.checkOnly) return;
 
       // Register TurnContinuation BEFORE host.started so a2a-waits sees persisted recovering items on startup.
       ctx.effect(a2a.registerTurnContinuation({
         takeOverFailure(info) {
-          if (stopped || outage.isOutage() || !relay.canTakeOverFailure(info)) return false;
+          const knownOffline = outage.isOutage() ? true : (outage.canProbe() ? undefined : false);
+          if (stopped || !relay.canTakeOverFailure(info, knownOffline)) return false;
           const prev = recovering.get(info.replyId);
           const item: RecoveringItem = {
             topicId: info.topicId,
@@ -310,6 +315,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             keyAtFailure: members.get(info.memberId)?.key ?? null,
             failedAt: Date.now(),
             reason: info.error,
+            ...(knownOffline ? { networkUnreachable: true } : {}),
             phase: 'recovering',
           };
           recovering.set(item.replyId, item);
@@ -354,7 +360,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             saveRecovering();
             outage.onTurnFailed(turn, message, discardedReplyId);
             if (recovering.get(item.replyId)?.turnId !== item.turnId) return;
-            if (!outage.owns(item.replyId)) runRecovering(item);
+            if (!outage.owns(item.replyId)) runRecovering(item, item.networkUnreachable ?? outage.isOutage());
             return;
           }
           outage.onTurnFailed(turn, message, discardedReplyId);
@@ -362,6 +368,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           if (!outage.owns(turn.replyId)) {
             void relay.handlePassiveFailure({
               topicId: turn.topicId, memberId: turn.memberId, replyId: turn.replyId, turnId: turn.id,
+              networkUnreachable: outage.isOutage(),
             }).catch((error) => log(id, errorText(error)));
           }
         },
@@ -415,7 +422,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             if (outage.isOutage()) giveUp(item, { detail: '网络不可达，已转入断网退避等待' });
             continue;
           }
-          runRecovering(item);
+          runRecovering(item, item.networkUnreachable ?? outage.isOutage());
         }
       };
 

@@ -17326,8 +17326,8 @@ test('recovery settings page renders 3 tabs (policies, network, runs), hides pol
   assert.equal(vm.policies[1]?.title, '#2 · 成员 Bob · 额度池满 → 转交成员');
   assert.doesNotMatch(vm.policies[1]?.title ?? '', /codex-handoff/);
   const policiesHtml = nav.run("pdlViewOf('page.recovery', VM['plugin:recovery/page']())") as string;
-  assert.match(policiesHtml, /断网恢复策略/);
-  assert.match(policiesHtml, /自动续借策略/);
+  assert.doesNotMatch(policiesHtml, /断网恢复策略/, 'standalone outage config section removed from policies tab');
+  assert.match(policiesHtml, /恢复策略/);
   assert.doesNotMatch(policiesHtml, /凭证授权/);
 
   // Add policy dialog has optional name (no slug ID input) and keyIds multi-select; blank name is NOT persisted
@@ -17374,19 +17374,68 @@ test('recovery settings page renders 3 tabs (policies, network, runs), hides pol
   nav.run("A['plugin:recovery/dlgToggleAdapter']({ v: 'codex' }); A['plugin:recovery/dlgToggleKey']({ v: 'acc_2' });");
 
   // Rows follow the primary action; hidden rows keep their values.
-  assert.ok(fieldIds().includes('rec-p-keys') && fieldIds().includes('rec-p-fallback'));
+  assert.ok(fieldIds().includes('rec-p-keys') && fieldIds().includes('rec-p-fallback') && fieldIds().includes('rec-p-cooldown'));
+  assert.equal(fieldIds().includes('rec-p-handoff-targets'), false);
+  assert.equal(fieldIds().includes('rec-p-max-wait'), false);
   setField('rec-p-action', 'retry');
   assert.equal(fieldIds().includes('rec-p-keys'), false, 'in-place retry does not switch credentials');
+  assert.equal(fieldIds().includes('rec-p-handoff-targets'), false);
   assert.ok(fieldIds().includes('rec-p-fallback'));
   setField('rec-p-action', 'handoff');
   assert.equal(fieldIds().includes('rec-p-keys'), false);
+  assert.ok(fieldIds().includes('rec-p-handoff-targets'), 'handoff reveals target members multi-select');
+  nav.run("A['plugin:recovery/dlgToggleHandoffTarget']({ id: 'mem_alhena' })");
+  assert.deepEqual(field('rec-p-handoff-targets').value, ['mem_alhena']);
+  setField('rec-p-action', 'wait_network_retry');
+  assert.equal(fieldIds().includes('rec-p-keys'), false);
+  assert.equal(fieldIds().includes('rec-p-handoff-targets'), false);
+  assert.equal(fieldIds().includes('rec-p-fallback'), false, 'outage wait hides notify fallback');
+  assert.equal(fieldIds().includes('rec-p-cooldown'), false, 'outage wait hides per-member switch cooldown');
+  assert.ok(fieldIds().includes('rec-p-max-wait'), 'outage wait reveals max wait minutes field');
   setField('rec-p-action', 'notify');
   assert.equal(fieldIds().includes('rec-p-keys'), false);
   assert.equal(fieldIds().includes('rec-p-fallback'), false, 'notify needs no notify fallback');
   setField('rec-p-action', 'switch');
   assert.deepEqual(field('rec-p-keys').value, ['acc_2'], 'switching back restores the picked credentials');
+  setField('rec-p-action', 'handoff');
+  assert.deepEqual(field('rec-p-handoff-targets').value, ['mem_alhena'], 'switching back restores picked handoff targets');
+
+  // Handoff saves targetMemberIds, reopens cleanly, and shows target summary in policy list.
+  nav.run('S.dialog.on()');
+  await flushConsolePromises();
+  const handoffSaved = JSON.parse(nav.run('JSON.stringify(globalThis.__recSaved)') as string) as { policies: Array<{ id: string; actions: Array<{ kind: string; targetMemberIds?: string[] }> }> };
+  const handoffPolicy = handoffSaved.policies.at(-1)!;
+  assert.deepEqual(handoffPolicy.actions, [{ kind: 'handoff', targetMemberIds: ['mem_alhena'] }, { kind: 'notify' }]);
+  nav.run(`globalThis.__recPolicies = { ...globalThis.__recPolicies, policies: ${JSON.stringify(handoffSaved.policies)} };`);
+  const vmWithHandoff = JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('recovery').ui.models.page())") as string) as { policies: Array<{ sub: string }> };
+  assert.match(vmWithHandoff.policies.at(-1)?.sub ?? '', /目标：Alhena/);
+  nav.run(`A['plugin:recovery/editPolicy']({ id: ${JSON.stringify(handoffPolicy.id)} })`);
+  await flushConsolePromises();
+  assert.equal(field('rec-p-action').value, 'handoff');
+  assert.deepEqual(field('rec-p-handoff-targets').value, ['mem_alhena']);
+
+  // Network outage policy allows all-empty scope even when enabled, preserves maxWaitMinutes=0, and omits cooldown in list meta.
+  nav.run("A['plugin:recovery/addPolicy']()");
+  await flushConsolePromises();
+  setField('rec-p-cond', 'networkUnreachable');
+  nav.run("S.dialog.fields.find((f) => f.id === 'rec-p-action').value = 'wait_network_retry';");
+  assert.equal(field('rec-p-topics').foot, '', 'wait_network_retry permits global scope without warning');
+  setField('rec-p-max-wait', '0');
+  nav.run('S.dialog.on()');
+  await flushConsolePromises();
+  const outageSaved = JSON.parse(nav.run('JSON.stringify(globalThis.__recSaved)') as string) as { policies: Array<{ id: string; when: unknown; actions: Array<{ kind: string; maxWaitMinutes?: number }> }> };
+  const outagePolicy = outageSaved.policies.at(-1)!;
+  assert.deepEqual(outagePolicy.when, { path: 'issue.networkUnreachable', equals: true });
+  assert.deepEqual(outagePolicy.actions, [{ kind: 'wait_network_retry', maxWaitMinutes: 0 }]);
+  nav.run(`globalThis.__recPolicies = { ...globalThis.__recPolicies, policies: ${JSON.stringify(outageSaved.policies)} };`);
+  const vmWithOutage = JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('recovery').ui.models.page())") as string) as { policies: Array<{ sub: string; meta: string }> };
+  assert.match(vmWithOutage.policies.at(-1)?.sub ?? '', /最长等待 不限时/);
+  assert.doesNotMatch(vmWithOutage.policies.at(-1)?.meta ?? '', /冷却/);
 
   // In-place retry saves as { kind: 'retry' } and reopens as retry.
+  nav.run("A['plugin:recovery/addPolicy']()");
+  await flushConsolePromises();
+  nav.run("A['plugin:recovery/dlgToggleAdapter']({ v: 'codex' })");
   setField('rec-p-action', 'retry');
   nav.run('S.dialog.on()');
   await flushConsolePromises();
