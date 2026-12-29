@@ -123,6 +123,17 @@ export function createBrowserPool({
     bridge?.onTabDetached(entry, sid, tid);
   }
 
+  function detachTopicDebuggers(topicId) {
+    if (!topicId) return;
+    for (const entry of entries.values()) {
+      if (entry.topicId !== topicId || entry.wc.isDestroyed()) continue;
+      if (entry.wc.debugger.isAttached()) {
+        try { entry.wc.debugger.detach(); } catch {}
+      }
+      detachEntry(entry);
+    }
+  }
+
   function removeFromContainer(entry) {
     if (!entry.view) return;
     if (entry.containerWindow && !entry.containerWindow.isDestroyed()) {
@@ -609,6 +620,7 @@ export function createBrowserPool({
       return null;
     },
     attachTab,
+    detachTopicDebuggers,
     createTab,
     closeTab,
     closeAgentTabsForTopic,

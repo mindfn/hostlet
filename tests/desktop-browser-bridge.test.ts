@@ -896,3 +896,133 @@ test('browser-pool tracks real before-mouse-event adoption, protects adopted tab
   assert.equal(pool.getEntry(meta2.tabId), null);
   assert.equal(pool.getEntry(ephMeta.tabId), null);
 });
+
+test('cdp-bridge detaches debuggers when last topic client leaves so reconnecting workers get fresh CDP domains without closing tabs', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-bridge-reconnect-'));
+  const key = randomBytes(32).toString('base64url');
+  const socketPath = resolveBrowserSocketPath(dir);
+  let attachCount = 0;
+
+  class FakeBaseWindow extends EventEmitter {
+    destroyed = false;
+    contentView = { addChildView() {}, removeChildView() {} };
+    isDestroyed() { return this.destroyed; }
+    close() { this.destroyed = true; this.emit('closed'); }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+  }
+  class FakeDebugger extends EventEmitter {
+    attached = false;
+    attach() { this.attached = true; attachCount++; }
+    detach() { this.attached = false; this.emit('detach'); }
+    isAttached() { return this.attached; }
+    async sendCommand(method: string) {
+      if (method === 'Target.getTargetInfo') {
+        return { targetInfo: { targetId: 'T-reconn', type: 'page', title: 'R', url: 'https://reconn.example/', browserContextId: 'persist-ctx' } };
+      }
+      return {};
+    }
+  }
+  class FakeWebContents extends EventEmitter {
+    debugger = new FakeDebugger();
+    destroyed = false;
+    url = 'about:blank';
+    isDestroyed() { return this.destroyed; }
+    getURL() { return this.url; }
+    getTitle() { return 'R'; }
+    setWindowOpenHandler() {}
+    async loadURL(u: string) { this.url = u; }
+    close() { this.destroyed = true; this.emit('destroyed'); }
+  }
+  class FakeWebContentsView {
+    webContents = new FakeWebContents();
+    setBounds() {}
+  }
+  const fakeSession = {
+    fromPartition() {
+      return Object.assign(new EventEmitter(), {
+        setPermissionRequestHandler() {},
+        setPermissionCheckHandler() {},
+        setDevicePermissionHandler() {},
+        webRequest: { onBeforeRequest() {} },
+        getUserAgent: () => 'FakeElectron',
+        cookies: { get: async () => [], set: async () => {} },
+        clearStorageData: async () => {},
+        clearCache: async () => {},
+      });
+    },
+  };
+
+  const pool = createBrowserPool({
+    BaseWindow: FakeBaseWindow,
+    WebContentsView: FakeWebContentsView,
+    session: fakeSession,
+    shell: { openExternal() {} },
+    here: dir,
+    smoke: true,
+  });
+  const bridge = createCdpBridge({ pool, key, socketPath });
+  await bridge.start();
+  t.after(async () => {
+    await bridge.close();
+    pool.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. First client connects to top_R and creates a tab.
+  const first = await connectBridge(socketPath);
+  await first.auth({ key, role: 'cdp', topicId: 'top_R' });
+  await first.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  const created = await first.cdp('Target.createTarget', { url: 'https://reconn.example/' });
+  const tabs = await first.control('listTabs') as Array<{ tabId: number; targetId: string; sessionId: string }>;
+  const tabMeta = tabs.find((one) => one.targetId === created.targetId)!;
+  const entry = pool.getEntry(tabMeta.tabId);
+  assert.equal(entry.wc.debugger.isAttached(), true);
+  assert.equal(attachCount, 1);
+
+  // 2. While a second client is attached to the same topic, closing the first keeps debugger attached.
+  const second = await connectBridge(socketPath);
+  await second.auth({ key, role: 'cdp', topicId: 'top_R' });
+  await second.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  first.close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(entry.wc.debugger.isAttached(), true);
+  assert.ok(pool.getEntry(tabMeta.tabId));
+
+  // 3. Closing the last client detaches wc.debugger while preserving the tab.
+  second.close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(entry.wc.debugger.isAttached(), false, 'debugger detached once last topic client disconnected');
+  assert.ok(pool.getEntry(tabMeta.tabId), 'tab itself is preserved after debugger detach');
+
+  // 4. Fresh reconnecting worker re-attaches cleanly with a fresh debugger session, and
+  //    Runtime.enable waits until an in-flight Page.getFrameTree reply has been sent.
+  const reconnected = await connectBridge(socketPath);
+  t.after(() => reconnected.close());
+  await reconnected.auth({ key, role: 'cdp', topicId: 'top_R' });
+  await reconnected.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  const tabs2 = await reconnected.control('listTabs') as Array<{ tabId: number; targetId: string; sessionId: string }>;
+  const tabMeta2 = tabs2.find((one) => one.tabId === tabMeta.tabId)!;
+  assert.ok(tabMeta2.sessionId && tabMeta2.sessionId !== tabMeta.sessionId);
+  assert.equal(entry.wc.debugger.isAttached(), true);
+  assert.equal(attachCount, 2);
+
+  const order: string[] = [];
+  const origCmd = entry.wc.debugger.sendCommand.bind(entry.wc.debugger);
+  entry.wc.debugger.sendCommand = async (method: string) => {
+    if (method === 'Page.getFrameTree') {
+      await new Promise((r) => setTimeout(r, 25));
+      order.push('getFrameTree:done');
+      return { frameTree: { frame: { id: 'F1', url: 'https://reconn.example/' } } };
+    }
+    if (method === 'Runtime.enable') {
+      order.push('runtimeEnable:start');
+      return {};
+    }
+    return await origCmd(method);
+  };
+  await Promise.all([
+    reconnected.cdp('Page.getFrameTree', {}, tabMeta2.sessionId),
+    reconnected.cdp('Runtime.enable', {}, tabMeta2.sessionId),
+  ]);
+  assert.deepEqual(order, ['getFrameTree:done', 'runtimeEnable:start']);
+});

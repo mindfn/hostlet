@@ -23,7 +23,10 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   (`\\.\pipe\hostlet-browser-<32hex>`) CDP bridge gated by a separate 32-byte per-start key, per-connection `topicId`
   binding, per-call file-root leases, exact per-command/per-event allowlists (never `--remote-debugging-port` and never
   exposing `hostlet://app` or `session.defaultSession` cookies), and keeps ordinary page downloads on OS save
-  confirmation rather than auto-writing into topic folders without reliable attribution.
+  confirmation rather than auto-writing into topic folders without reliable attribution. The shell passes the bridge
+  endpoint and key to the host via `HOSTLET_DESKTOP_BROWSER` and `HOSTLET_DESKTOP_BROWSER_KEY`, which `src/core/entry.ts`
+  validates only on a local socket, scrubs from `process.env`, and exposes in-memory as `entry.desktopBrowser` for
+  trusted in-process plugins (such as `@hostlet-plugins/browser`).
 - Closing the window keeps the host running in the tray; Quit stops it.
 - The tray and a small startup window appear immediately while the login shell and host are prepared, so a slow shell does not look like a frozen app.
 - **The terminal's environment.** Opened from Finder or the Dock, an app gets launchd's bare environment (PATH

@@ -239,7 +239,10 @@ export function createCdpBridge({
           }
         } else {
           state.autoAttach = enable;
-          if (!enable) state.attachedSessions.clear();
+          if (!enable) {
+            state.attachedSessions.clear();
+            if (!hasAutoAttachForTopic(state.topicId)) pool.detachTopicDebuggers?.(state.topicId);
+          }
         }
         return {};
       }
@@ -371,6 +374,12 @@ export function createCdpBridge({
     if (method === 'Page.close' && !childSessionId) {
       await pool.closeTab(entry);
       return {};
+    }
+
+    // Ensure Page.getFrameTree's reply flushes to the CDP client before Runtime.enable emits
+    // Runtime.executionContextCreated (Playwright attaches its Runtime listener inside getFrameTree.then).
+    if (method === 'Runtime.enable' && state.frameTreePending?.has(sessionId)) {
+      await state.frameTreePending.get(sessionId);
     }
 
     return await pool.sendTabCommand(entry, method, forwardedParams, childSessionId);
@@ -510,16 +519,37 @@ export function createCdpBridge({
 
     // Authenticated topic-bound CDP JSON-RPC command
     const { id, sessionId, method, params } = msg;
+    let resolveFrameTree = null;
+    let frameTreePromise = null;
+    if (sessionId && method === 'Page.getFrameTree') {
+      frameTreePromise = new Promise((resolve) => { resolveFrameTree = resolve; });
+      state.frameTreePending.set(sessionId, frameTreePromise);
+    }
+    const clearFrameTree = () => {
+      if (!resolveFrameTree) return;
+      const done = resolveFrameTree;
+      resolveFrameTree = null;
+      if (state.frameTreePending.get(sessionId) === frameTreePromise) {
+        state.frameTreePending.delete(sessionId);
+      }
+      done();
+    };
     const run = sessionId
       ? handleTabCommand(state, sessionId, method, params)
       : handleRootCommand(state, method, params);
     void run
-      .then((result) => send(state, { id, ...(sessionId ? { sessionId } : {}), result: result ?? {} }))
-      .catch((error) => send(state, {
-        id,
-        ...(sessionId ? { sessionId } : {}),
-        error: { code: -32000, message: error instanceof Error ? error.message : String(error) },
-      }));
+      .then((result) => {
+        send(state, { id, ...(sessionId ? { sessionId } : {}), result: result ?? {} });
+        clearFrameTree();
+      })
+      .catch((error) => {
+        send(state, {
+          id,
+          ...(sessionId ? { sessionId } : {}),
+          error: { code: -32000, message: error instanceof Error ? error.message : String(error) },
+        });
+        clearFrameTree();
+      });
   }
 
   async function start() {
@@ -535,6 +565,7 @@ export function createCdpBridge({
         autoAttach: false,
         attachedSessions: new Set(),
         callLeases: new Map(),
+        frameTreePending: new Map(),
         closed: false,
         buf: '',
         authTimer: setTimeout(() => {
@@ -571,10 +602,18 @@ export function createCdpBridge({
         if (state.closed) return;
         state.closed = true;
         clearTimeout(state.authTimer);
+        state.frameTreePending.clear();
         connections.delete(state.id);
         revokeAllLeasesOnConn(state);
         void Promise.resolve(pool.disposeEphemeralsByOwner?.(state.id)).catch(() => {});
+        if (state.role === 'cdp' && state.topicId && !hasAutoAttachForTopic(state.topicId)) {
+          pool.detachTopicDebuggers?.(state.topicId);
+        }
       };
+      sock.once('end', () => {
+        cleanup();
+        if (!sock.destroyed) sock.end();
+      });
       sock.once('close', cleanup);
       sock.once('error', cleanup);
     });

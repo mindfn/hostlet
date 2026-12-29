@@ -150,7 +150,14 @@ function loginShellEnv() {
 function startHost(shellEnv, recordedDataDir) {
   if (quitting) return;
   hostReady = false;
-  const env = { ...process.env, ...shellEnv, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
+  const env = {
+    ...process.env,
+    ...shellEnv,
+    HOSTLET_LISTEN: socket,
+    HOSTLET_LISTEN_KEY: KEY,
+    HOSTLET_DESKTOP_BROWSER: browserBridge.socketPath,
+    HOSTLET_DESKTOP_BROWSER_KEY: BROWSER_KEY,
+  };
   // The folder is passed as --home, not HOSTLET_HOME: the host treats an environment home as fixed, while a --home one
   // can be moved in Settings -> Storage (the host then records the new place in that folder's .env and migrates). An
   // explicit HOSTLET_HOME still wins.
@@ -450,8 +457,12 @@ async function smoke() {
     // Which members' clients the host finds (the version line it read, or false), as the console's member setup shows.
     const adapters = await fetch('/api/adapters').then((r) => r.json());
     const clients = Object.fromEntries(adapters.map((one) => [one.name, one.detected?.installed ? one.detected.version ?? true : false]));
+    const hostStatusText = await fetch('/api/host/status').then((r) => r.text());
+    const hostPathsText = await fetch('/api/host/paths').then((r) => r.text());
     await window.hostletDesktop.openView(${JSON.stringify(otherUrl)});
     return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events, clients,
+      browserKeyLeaked: hostStatusText.includes(${JSON.stringify(BROWSER_KEY)}) || hostPathsText.includes(${JSON.stringify(BROWSER_KEY)}),
+      browserSocketLeaked: hostStatusText.includes(${JSON.stringify(browserBridge.socketPath)}) || hostPathsText.includes(${JSON.stringify(browserBridge.socketPath)}),
     };
   })()`);
   // The page of another origin goes in a frame of the console. The console may still replace its page once (see
@@ -533,6 +544,7 @@ async function smoke() {
     && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
     && result.otherHost === 404 && result.browserBridge?.ok === true && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
+    && result.browserKeyLeaked === false && result.browserSocketLeaked === false
     && result.eventsAfterRestart === 'open'
     && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
     && Array.isArray(result.shellAfterCloseListening) && result.shellAfterCloseListening.length === 0

@@ -225,3 +225,92 @@ test('with a listen key, every request over the socket carries it; Windows takes
   assert.equal(stopped.status, 200, stopped.text);
   await t.host.stop();
 });
+
+test('desktopBrowser env vars are validated only on a local socket, scrubbed from process.env, and never exposed publicly', async (suite) => {
+  const names = ['HOSTLET_LISTEN', 'HOSTLET_LISTEN_KEY', 'HOSTLET_DESKTOP_BROWSER', 'HOSTLET_DESKTOP_BROWSER_KEY'] as const;
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  suite.after(() => {
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+  });
+  const windows = process.platform === 'win32';
+  const dir = testDirectory('sock-');
+  const listenSocket = windows ? `\\\\.\\pipe\\hostlet-test-db-${process.pid}-${Date.now()}` : socketIn(dir);
+  const browserSocket = windows ? `\\\\.\\pipe\\hostlet-browser-test-${process.pid}-${Date.now()}` : join(dir, 'b.sock');
+  const listenKey = 'l'.repeat(43);
+  const browserKey = 'b'.repeat(43);
+
+  // 1. Without HOSTLET_LISTEN (TCP mode), desktop browser env vars are ignored and scrubbed.
+  delete process.env.HOSTLET_LISTEN;
+  delete process.env.HOSTLET_LISTEN_KEY;
+  process.env.HOSTLET_DESKTOP_BROWSER = browserSocket;
+  process.env.HOSTLET_DESKTOP_BROWSER_KEY = browserKey;
+  const tcpHost = await testHost();
+  suite.after(() => tcpHost.close().catch(() => {}));
+  assert.equal(tcpHost.host.runtime.get('entry').desktopBrowser, undefined);
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER, undefined);
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER_KEY, undefined);
+  await tcpHost.close();
+
+  // 2. On a local socket, half-configured or invalid desktop browser env vars are rejected and still scrubbed.
+  process.env.HOSTLET_LISTEN = listenSocket;
+  process.env.HOSTLET_LISTEN_KEY = listenKey;
+  process.env.HOSTLET_DESKTOP_BROWSER = browserSocket;
+  delete process.env.HOSTLET_DESKTOP_BROWSER_KEY;
+  await assert.rejects(testHost(), /HOSTLET_DESKTOP_BROWSER/);
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER, undefined);
+
+  process.env.HOSTLET_LISTEN_KEY = listenKey;
+  delete process.env.HOSTLET_DESKTOP_BROWSER;
+  process.env.HOSTLET_DESKTOP_BROWSER_KEY = browserKey;
+  await assert.rejects(testHost(), /HOSTLET_DESKTOP_BROWSER/);
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER_KEY, undefined);
+
+  if (windows) {
+    process.env.HOSTLET_LISTEN_KEY = listenKey;
+    process.env.HOSTLET_DESKTOP_BROWSER = join(dir, 'b.sock');
+    process.env.HOSTLET_DESKTOP_BROWSER_KEY = browserKey;
+    await assert.rejects(testHost(), /HOSTLET_DESKTOP_BROWSER.*named pipe/);
+  } else {
+    const openDir = join(dir, 'open-browser');
+    mkdirSync(openDir, { mode: 0o755 });
+    chmodSync(openDir, 0o755);
+    process.env.HOSTLET_LISTEN_KEY = listenKey;
+    process.env.HOSTLET_DESKTOP_BROWSER = join(openDir, 'b.sock');
+    process.env.HOSTLET_DESKTOP_BROWSER_KEY = browserKey;
+    await assert.rejects(testHost(), /HOSTLET_DESKTOP_BROWSER.*0700/);
+  }
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER, undefined);
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER_KEY, undefined);
+
+  // 3. Valid socket + key exposes frozen entry.desktopBrowser in-memory only, scrubs env, and never leaks to members or API.
+  process.env.HOSTLET_LISTEN = listenSocket;
+  process.env.HOSTLET_LISTEN_KEY = listenKey;
+  process.env.HOSTLET_DESKTOP_BROWSER = browserSocket;
+  process.env.HOSTLET_DESKTOP_BROWSER_KEY = browserKey;
+  const sockHost = await testHost();
+  suite.after(() => sockHost.close().catch(() => {}));
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER, undefined);
+  assert.equal(process.env.HOSTLET_DESKTOP_BROWSER_KEY, undefined);
+  const entry = sockHost.host.runtime.get('entry');
+  assert.deepEqual(entry.desktopBrowser, { socket: browserSocket, key: browserKey });
+  assert.equal(Object.isFrozen(entry.desktopBrowser), true);
+
+  const topic = sockHost.topics.create({ title: 'Desktop browser env isolation' });
+  const ann = sockHost.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const servers = await runSessionMcp(sockHost.host.runtime, { topicId: topic.id, member: ann });
+  for (const srv of servers) {
+    assert.equal(srv.env?.HOSTLET_DESKTOP_BROWSER, undefined);
+    assert.equal(srv.env?.HOSTLET_DESKTOP_BROWSER_KEY, undefined);
+  }
+  const statusRes = await overSocket(listenSocket, 'GET', '/api/host/status', { 'x-hostlet-key': listenKey });
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.text.includes(browserKey), false);
+  assert.equal(statusRes.text.includes(browserSocket), false);
+  const pathsRes = await overSocket(listenSocket, 'GET', '/api/host/paths', { 'x-hostlet-key': listenKey });
+  assert.equal(pathsRes.status, 200);
+  assert.equal(pathsRes.text.includes(browserKey), false);
+  assert.equal(pathsRes.text.includes(browserSocket), false);
+});
