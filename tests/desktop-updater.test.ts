@@ -8,7 +8,7 @@ import {
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import {
   buildMacHelperScript, buildWindowsHelperScript, createDesktopUpdater,
   expectedDesktopAssetName, inspectMacReplaceTarget, resolveUpdaterSocketPath, UPDATER_KEY_HEADER,
@@ -350,15 +350,31 @@ function spawnDummyDesktop(t: { after: (fn: () => void) => void }) {
   };
 }
 
-test('Acceptance Gate 3 (macOS real DMG): atomic replace, rollback on second-mv failure, data-inside-app guard, and recovery from RECOVERY.txt after lost app path', async (t) => {
-  if (process.platform !== 'darwin') return;
-  const root = mkdtempSync(join(tmpdir(), 'hl-du-mac-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+let sharedMacDmgFixture: { root: string; arch: 'x64' | 'arm64'; assetName: string; dmgSha: string; dmgBytes: Buffer } | null = null;
+
+function getSharedMacDmgFixture() {
+  if (sharedMacDmgFixture) return sharedMacDmgFixture;
+  const root = mkdtempSync(join(tmpdir(), 'hl-du-mac-dmg-'));
   const arch = process.arch === 'x64' ? 'x64' : 'arm64';
   const assetName = expectedDesktopAssetName('0.1.0-alpha.11', 'darwin', arch)!;
   const dmgPath = join(root, 'build.dmg');
   const dmgSha = createRealMacDmg(root, dmgPath, '0.1.0-alpha.11');
   const dmgBytes = readFileSync(dmgPath);
+  sharedMacDmgFixture = { root, arch, assetName, dmgSha, dmgBytes };
+  return sharedMacDmgFixture;
+}
+
+after(() => {
+  if (sharedMacDmgFixture) {
+    rmSync(sharedMacDmgFixture.root, { recursive: true, force: true });
+    sharedMacDmgFixture = null;
+  }
+});
+
+test('Acceptance Gate 3a (macOS real DMG): data-inside-app guard and read-only parent fallback refuse auto-replace', (t) => {
+  if (process.platform !== 'darwin') return;
+  const root = mkdtempSync(join(tmpdir(), 'hl-du-mac-guard-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
 
   // 1. Pre-rename data-inside-app guard refuses auto-replace.
   {
@@ -371,157 +387,7 @@ test('Acceptance Gate 3 (macOS real DMG): atomic replace, rollback on second-mv 
     assert.equal(check.reason, 'data-inside-app');
   }
 
-  // 2. Full real DMG replace -> new app in place -> confirm-boot removes backup & verified DMG.
-  {
-    const dir = join(root, 'replace-ok');
-    const userDataDir = join(dir, 'userData');
-    const appsDir = join(dir, 'apps');
-    const key = randomBytes(32).toString('base64url');
-    const sock = resolveUpdaterSocketPath(userDataDir);
-    const appPath = makeFakeMacApp(appsDir, '0.1.0-alpha.10');
-    const homeDir = join(dir, 'home');
-    const topicsDir = join(homeDir, 'topics');
-    mkdirSync(topicsDir, { recursive: true });
-    const launchedFlag = join(dir, 'launched.txt');
-
-    const dummy = spawnDummyDesktop(t);
-    let exited = false;
-    const updater = createDesktopUpdater({
-      userDataDir, socketPath: sock, key, platform: 'darwin', arch, appVersion: '0.1.0-alpha.10',
-      isPackaged: true, appPath, helperHeadless: true,
-      desktopPid: dummy.pid,
-      helperBootObserveSec: 5,
-      helperOverrides: { launchCommand: `echo launched > '${launchedFlag}'; sleep 0.2` },
-      requestHostStop: () => ({ promise: Promise.resolve({ clean: true, code: 0, signal: null }), cancel: () => {} }),
-      exitForUpgrade: () => { exited = true; dummy.exit(); },
-    });
-    await updater.start();
-    try {
-      writeFileSync(join(updater.incomingDir, assetName), dmgBytes);
-      const taskId = 'upd_aa11bb22cc33dd44';
-      const res = await callUpdater(sock, key, 'POST', '/apply', {
-        taskId, version: '0.1.0-alpha.11', assetName,
-        expectedSha256: dmgSha, expectedHomeDir: homeDir, expectedTopicsDir: topicsDir,
-      });
-      assert.equal(res.status, 200);
-      assert.equal(res.body.mode, 'restarting');
-      await waitUntil(() => exited && existsSync(launchedFlag), 30_000, 'real DMG replace and launch');
-      assert.match(readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8'), /0\.1\.0-alpha\.11/);
-      const backupPath = join(dirname(appPath), `.Hostlet.backup-${taskId}.app`);
-      assert.equal(existsSync(backupPath), true, 'task-isolated backup kept until boot confirmation');
-
-      // Simulate new app v0.1.0-alpha.11 starting and confirming host.started on original home + topics.
-      const newUpdater = createDesktopUpdater({
-        userDataDir, socketPath: resolveUpdaterSocketPath(join(dir, 'next')), key, platform: 'darwin', arch,
-        appVersion: '0.1.0-alpha.11', isPackaged: true, appPath,
-      });
-      const boot = newUpdater.reconcileOnBoot();
-      assert.equal(boot.pendingBoot?.taskId, taskId);
-      const done = newUpdater.confirmBoot({ version: '0.1.0-alpha.11', homeDir, topicsDir });
-      assert.equal(done.lastResult?.status, 'succeeded');
-      assert.equal(existsSync(backupPath), false, 'backup removed after confirmed boot');
-      assert.equal(existsSync(join(updater.jobsDir, taskId)), false, 'verified DMG cleaned after confirmed boot');
-    } finally {
-      await updater.close();
-    }
-  }
-
-  // 3. Second mv fails -> rollback restores original app & records oldIntact: true.
-  {
-    const dir = join(root, 'rollback');
-    const userDataDir = join(dir, 'userData');
-    const appsDir = join(dir, 'apps');
-    const key = randomBytes(32).toString('base64url');
-    const sock = resolveUpdaterSocketPath(userDataDir);
-    const appPath = makeFakeMacApp(appsDir, '0.1.0-alpha.10');
-    const homeDir = join(dir, 'home');
-    mkdirSync(homeDir, { recursive: true });
-    const relaunchedOld = join(dir, 'old-relaunched.txt');
-
-    const dummy = spawnDummyDesktop(t);
-    const updater = createDesktopUpdater({
-      userDataDir, socketPath: sock, key, platform: 'darwin', arch, appVersion: '0.1.0-alpha.10',
-      isPackaged: true, appPath, helperHeadless: true, desktopPid: dummy.pid,
-      helperOverrides: { simulateFailStage: 'second-mv', relaunchOldCommand: `echo old > '${relaunchedOld}'` },
-      requestHostStop: () => ({ promise: Promise.resolve({ clean: true, code: 0, signal: null }), cancel: () => {} }),
-      exitForUpgrade: () => { dummy.exit(); },
-    });
-    await updater.start();
-    try {
-      writeFileSync(join(updater.incomingDir, assetName), dmgBytes);
-      const taskId = 'upd_ee55ff66aa77bb88';
-      await callUpdater(sock, key, 'POST', '/apply', {
-        taskId, version: '0.1.0-alpha.11', assetName,
-        expectedSha256: dmgSha, expectedHomeDir: homeDir,
-      });
-      const reportPath = join(updater.jobsDir, taskId, 'helper-report.json');
-      await waitUntil(() => existsSync(reportPath), 30_000, 'rollback report');
-      await waitUntil(() => !existsSync(join(updater.jobsDir, taskId, 'mnt')), 30_000, 'rollback helper detaches mount dir');
-      const report = JSON.parse(readFileSync(reportPath, 'utf8'));
-      assert.equal(report.outcome, 'swap-rollback');
-      assert.equal(report.oldIntact, true);
-      assert.match(readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8'), /0\.1\.0-alpha\.10/);
-      const reconciled = updater.reconcileOnBoot();
-      assert.equal(reconciled.settled?.status, 'failed');
-      assert.equal(reconciled.settled?.stage, 'swap-rollback');
-      assert.equal(reconciled.settled?.oldIntact, true);
-    } finally {
-      await updater.close();
-    }
-  }
-
-  // 4. Mid-swap crash (app path lost!) -> recover purely from pre-announced RECOVERY.txt!
-  {
-    const dir = join(root, 'mid-swap-lost');
-    const userDataDir = join(dir, 'userData');
-    const appsDir = join(dir, 'apps');
-    const key = randomBytes(32).toString('base64url');
-    const sock = resolveUpdaterSocketPath(userDataDir);
-    const appPath = makeFakeMacApp(appsDir, '0.1.0-alpha.10');
-    const homeDir = join(dir, 'home');
-    mkdirSync(homeDir, { recursive: true });
-    writeFileSync(join(homeDir, 'user-data.txt'), 'precious-data');
-
-    const dummy = spawnDummyDesktop(t);
-    const updater = createDesktopUpdater({
-      userDataDir, socketPath: sock, key, platform: 'darwin', arch, appVersion: '0.1.0-alpha.10',
-      isPackaged: true, appPath, helperHeadless: true, desktopPid: dummy.pid,
-      helperOverrides: { simulateFailStage: 'mid-swap-crash' },
-      requestHostStop: () => ({ promise: Promise.resolve({ clean: true, code: 0, signal: null }), cancel: () => {} }),
-      exitForUpgrade: () => { dummy.exit(); },
-    });
-    await updater.start();
-    try {
-      writeFileSync(join(updater.incomingDir, assetName), dmgBytes);
-      const taskId = 'upd_9988776655443322';
-      const applyRes = await callUpdater(sock, key, 'POST', '/apply', {
-        taskId, version: '0.1.0-alpha.11', assetName,
-        expectedSha256: dmgSha, expectedHomeDir: homeDir,
-      });
-      const recoveryPath = String(applyRes.body.recoveryPath);
-      assert.ok(recoveryPath && existsSync(recoveryPath), 'fixed RECOVERY.txt created outside app bundle');
-      await waitUntil(() => !existsSync(appPath), 30_000, 'simulated mid-swap interruption removes appPath');
-
-      // Wait briefly for apply.sh trap EXIT to finish detaching the mounted DMG before cleanup.
-      const mntDir = join(updater.jobsDir, taskId, 'mnt');
-      await waitUntil(() => !existsSync(mntDir), 30_000, 'helper detaches mount dir on exit');
-
-      // Now simulate the user opening RECOVERY.txt when Hostlet cannot launch!
-      const guide = readFileSync(recoveryPath, 'utf8');
-      const backupMatch = /Previous app backup \(same folder\): (.+)/.exec(guide);
-      const dmgMatch = /Verified installer: (.+)/.exec(guide);
-      assert.ok(backupMatch?.[1] && existsSync(backupMatch[1]), 'RECOVERY.txt points to existing task-isolated backup');
-      assert.ok(dmgMatch?.[1] && existsSync(dmgMatch[1]), 'RECOVERY.txt points to existing verified DMG');
-      // Follow RECOVERY.txt step 2: rename backup back to Hostlet.app -> restored intact, user data untouched!
-      execFileSync('/bin/mv', [backupMatch[1]!, appPath]);
-      assert.match(readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8'), /0\.1\.0-alpha\.10/);
-      assert.equal(readFileSync(join(homeDir, 'user-data.txt'), 'utf8'), 'precious-data');
-    } finally {
-      await updater.close();
-    }
-  }
-
-  // 5. Read-only directory triggers open-dmg fallback without touching appPath.
+  // 2. Read-only directory triggers open-dmg fallback without touching appPath.
   {
     const dir = join(root, 'ro-parent');
     const appsDir = join(dir, 'Applications');
@@ -533,6 +399,165 @@ test('Acceptance Gate 3 (macOS real DMG): atomic replace, rollback on second-mv 
     } finally {
       chmodSync(appsDir, 0o755);
     }
+  }
+});
+
+test('Acceptance Gate 3b (macOS real DMG): atomic replace upgrades app, keeps backup until confirmBoot, and cleans up after', async (t) => {
+  if (process.platform !== 'darwin') return;
+  const { arch, assetName, dmgSha, dmgBytes } = getSharedMacDmgFixture();
+  const dir = mkdtempSync(join(tmpdir(), 'hl-du-mac-replace-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const userDataDir = join(dir, 'userData');
+  const appsDir = join(dir, 'apps');
+  const key = randomBytes(32).toString('base64url');
+  const sock = resolveUpdaterSocketPath(userDataDir);
+  const appPath = makeFakeMacApp(appsDir, '0.1.0-alpha.10');
+  const homeDir = join(dir, 'home');
+  const topicsDir = join(homeDir, 'topics');
+  mkdirSync(topicsDir, { recursive: true });
+  const launchedFlag = join(dir, 'launched.txt');
+
+  const dummy = spawnDummyDesktop(t);
+  let exited = false;
+  const updater = createDesktopUpdater({
+    userDataDir, socketPath: sock, key, platform: 'darwin', arch, appVersion: '0.1.0-alpha.10',
+    isPackaged: true, appPath, helperHeadless: true,
+    desktopPid: dummy.pid,
+    helperBootObserveSec: 5,
+    helperOverrides: { launchCommand: `echo launched > '${launchedFlag}'; sleep 0.2` },
+    requestHostStop: () => ({ promise: Promise.resolve({ clean: true, code: 0, signal: null }), cancel: () => {} }),
+    exitForUpgrade: () => { exited = true; dummy.exit(); },
+  });
+  await updater.start();
+  try {
+    writeFileSync(join(updater.incomingDir, assetName), dmgBytes);
+    const taskId = 'upd_aa11bb22cc33dd44';
+    const res = await callUpdater(sock, key, 'POST', '/apply', {
+      taskId, version: '0.1.0-alpha.11', assetName,
+      expectedSha256: dmgSha, expectedHomeDir: homeDir, expectedTopicsDir: topicsDir,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.mode, 'restarting');
+    await waitUntil(() => exited && existsSync(launchedFlag), 20_000, 'real DMG replace and launch');
+    assert.match(readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8'), /0\.1\.0-alpha\.11/);
+    const backupPath = join(dirname(appPath), `.Hostlet.backup-${taskId}.app`);
+    assert.equal(existsSync(backupPath), true, 'task-isolated backup kept until boot confirmation');
+
+    // Simulate new app v0.1.0-alpha.11 starting and confirming host.started on original home + topics.
+    const newUpdater = createDesktopUpdater({
+      userDataDir, socketPath: resolveUpdaterSocketPath(join(dir, 'next')), key, platform: 'darwin', arch,
+      appVersion: '0.1.0-alpha.11', isPackaged: true, appPath,
+    });
+    const boot = newUpdater.reconcileOnBoot();
+    assert.equal(boot.pendingBoot?.taskId, taskId);
+    const done = newUpdater.confirmBoot({ version: '0.1.0-alpha.11', homeDir, topicsDir });
+    assert.equal(done.lastResult?.status, 'succeeded');
+    assert.equal(existsSync(backupPath), false, 'backup removed after confirmed boot');
+    assert.equal(existsSync(join(updater.jobsDir, taskId)), false, 'verified DMG cleaned after confirmed boot');
+  } finally {
+    await updater.close();
+  }
+});
+
+test('Acceptance Gate 3c (macOS real DMG): rollback on second-mv failure restores original app and records oldIntact: true', async (t) => {
+  if (process.platform !== 'darwin') return;
+  const { arch, assetName, dmgSha, dmgBytes } = getSharedMacDmgFixture();
+  const dir = mkdtempSync(join(tmpdir(), 'hl-du-mac-rollback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const userDataDir = join(dir, 'userData');
+  const appsDir = join(dir, 'apps');
+  const key = randomBytes(32).toString('base64url');
+  const sock = resolveUpdaterSocketPath(userDataDir);
+  const appPath = makeFakeMacApp(appsDir, '0.1.0-alpha.10');
+  const homeDir = join(dir, 'home');
+  mkdirSync(homeDir, { recursive: true });
+  const relaunchedOld = join(dir, 'old-relaunched.txt');
+
+  const dummy = spawnDummyDesktop(t);
+  const updater = createDesktopUpdater({
+    userDataDir, socketPath: sock, key, platform: 'darwin', arch, appVersion: '0.1.0-alpha.10',
+    isPackaged: true, appPath, helperHeadless: true, desktopPid: dummy.pid,
+    helperOverrides: { simulateFailStage: 'second-mv', relaunchOldCommand: `echo old > '${relaunchedOld}'` },
+    requestHostStop: () => ({ promise: Promise.resolve({ clean: true, code: 0, signal: null }), cancel: () => {} }),
+    exitForUpgrade: () => { dummy.exit(); },
+  });
+  await updater.start();
+  try {
+    writeFileSync(join(updater.incomingDir, assetName), dmgBytes);
+    const taskId = 'upd_ee55ff66aa77bb88';
+    await callUpdater(sock, key, 'POST', '/apply', {
+      taskId, version: '0.1.0-alpha.11', assetName,
+      expectedSha256: dmgSha, expectedHomeDir: homeDir,
+    });
+    const reportPath = join(updater.jobsDir, taskId, 'helper-report.json');
+    await waitUntil(() => existsSync(reportPath), 20_000, 'rollback report');
+    await waitUntil(() => !existsSync(join(updater.jobsDir, taskId, 'mnt')), 8_000, 'rollback helper detaches mount dir');
+    const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+    assert.equal(report.outcome, 'swap-rollback');
+    assert.equal(report.oldIntact, true);
+    assert.match(readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8'), /0\.1\.0-alpha\.10/);
+    const reconciled = updater.reconcileOnBoot();
+    assert.equal(reconciled.settled?.status, 'failed');
+    assert.equal(reconciled.settled?.stage, 'swap-rollback');
+    assert.equal(reconciled.settled?.oldIntact, true);
+  } finally {
+    await updater.close();
+  }
+});
+
+test('Acceptance Gate 3d (macOS real DMG): mid-swap interruption recovers intact from pre-announced RECOVERY.txt', async (t) => {
+  if (process.platform !== 'darwin') return;
+  const { arch, assetName, dmgSha, dmgBytes } = getSharedMacDmgFixture();
+  const dir = mkdtempSync(join(tmpdir(), 'hl-du-mac-recover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const userDataDir = join(dir, 'userData');
+  const appsDir = join(dir, 'apps');
+  const key = randomBytes(32).toString('base64url');
+  const sock = resolveUpdaterSocketPath(userDataDir);
+  const appPath = makeFakeMacApp(appsDir, '0.1.0-alpha.10');
+  const homeDir = join(dir, 'home');
+  mkdirSync(homeDir, { recursive: true });
+  writeFileSync(join(homeDir, 'user-data.txt'), 'precious-data');
+
+  const dummy = spawnDummyDesktop(t);
+  const updater = createDesktopUpdater({
+    userDataDir, socketPath: sock, key, platform: 'darwin', arch, appVersion: '0.1.0-alpha.10',
+    isPackaged: true, appPath, helperHeadless: true, desktopPid: dummy.pid,
+    helperOverrides: { simulateFailStage: 'mid-swap-crash' },
+    requestHostStop: () => ({ promise: Promise.resolve({ clean: true, code: 0, signal: null }), cancel: () => {} }),
+    exitForUpgrade: () => { dummy.exit(); },
+  });
+  await updater.start();
+  try {
+    writeFileSync(join(updater.incomingDir, assetName), dmgBytes);
+    const taskId = 'upd_9988776655443322';
+    const applyRes = await callUpdater(sock, key, 'POST', '/apply', {
+      taskId, version: '0.1.0-alpha.11', assetName,
+      expectedSha256: dmgSha, expectedHomeDir: homeDir,
+    });
+    const recoveryPath = String(applyRes.body.recoveryPath);
+    assert.ok(recoveryPath && existsSync(recoveryPath), 'fixed RECOVERY.txt created outside app bundle');
+    await waitUntil(() => !existsSync(appPath), 20_000, 'simulated mid-swap interruption removes appPath');
+
+    // Wait briefly for apply.sh trap EXIT to finish detaching the mounted DMG before cleanup.
+    const mntDir = join(updater.jobsDir, taskId, 'mnt');
+    await waitUntil(() => !existsSync(mntDir), 8_000, 'helper detaches mount dir on exit');
+
+    // Now simulate the user opening RECOVERY.txt when Hostlet cannot launch!
+    const guide = readFileSync(recoveryPath, 'utf8');
+    const backupMatch = /Previous app backup \(same folder\): (.+)/.exec(guide);
+    const dmgMatch = /Verified installer: (.+)/.exec(guide);
+    assert.ok(backupMatch?.[1] && existsSync(backupMatch[1]), 'RECOVERY.txt points to existing task-isolated backup');
+    assert.ok(dmgMatch?.[1] && existsSync(dmgMatch[1]), 'RECOVERY.txt points to existing verified DMG');
+    // Follow RECOVERY.txt step 2: rename backup back to Hostlet.app -> restored intact, user data untouched!
+    execFileSync('/bin/mv', [backupMatch[1]!, appPath]);
+    assert.match(readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8'), /0\.1\.0-alpha\.10/);
+    assert.equal(readFileSync(join(homeDir, 'user-data.txt'), 'utf8'), 'precious-data');
+  } finally {
+    await updater.close();
   }
 });
 
