@@ -389,9 +389,17 @@ export default function (ui) {
           ui.go(action.open, close);
           return;
         }
+        const emitNoticeAction = function (detail) {
+          if (typeof ui.emit === 'function') ui.emit('notice.action', detail);
+        };
         const run = function (values) {
+          emitNoticeAction({ stage: 'start', method: action.method, path: action.path });
           return ui.request(action.method, action.path, Object.assign({}, action.body, values)).then(function (result) {
             if (typeof result?.feedback === 'string') ui.toast(result.feedback);
+            emitNoticeAction({ stage: 'done', method: action.method, path: action.path, result: result });
+          }, function (error) {
+            emitNoticeAction({ stage: 'error', method: action.method, path: action.path });
+            throw error;
           });
         };
         if (!action.confirm) return run().catch(function (error) { ui.fail(error); });

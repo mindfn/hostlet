@@ -618,7 +618,7 @@ function readJsonBody(req) {
   });
 }
 
-function formatRecoveryGuide({ taskId, fromVersion, targetVersion, platform, packagePath, appPath, backupPath, stagePath, note }) {
+function formatRecoveryGuide({ taskId, fromVersion, targetVersion, platform, packagePath, appPath, backupPath, stagePath, dataInApp = false, note }) {
   const lines = [
     'Hostlet Update Recovery Guide',
     '=============================',
@@ -628,15 +628,25 @@ function formatRecoveryGuide({ taskId, fromVersion, targetVersion, platform, pac
   ];
   if (platform === 'darwin') {
     if (appPath) lines.push(`Application path: ${appPath}`);
-    if (backupPath) lines.push(`Previous app backup (same folder): ${backupPath}`);
-    if (stagePath) lines.push(`Staged new app (if interrupted): ${stagePath}`);
-    lines.push(
-      '',
-      'If Hostlet cannot open after an interrupted upgrade:',
-      '1. Your user data (~/.hostlet or configured data folder) is untouched.',
-      '2. Either rename the previous backup folder back to Hostlet.app, OR',
-      `   open the verified disk image above (${packagePath}) and drag Hostlet.app into Applications.`,
-    );
+    if (dataInApp) {
+      lines.push(
+        '',
+        'WARNING: Your Hostlet data or topics folder overlaps the current Hostlet.app bundle.',
+        'DO NOT overwrite or drag-replace Hostlet.app before moving your data out!',
+        '1. Open Hostlet -> Settings -> System / Storage and move your data and topics folders outside Hostlet.app.',
+        `2. After confirming your data is safely outside Hostlet.app, quit Hostlet, open the verified disk image above (${packagePath}), and replace Hostlet.app.`,
+      );
+    } else {
+      if (backupPath) lines.push(`Previous app backup (same folder): ${backupPath}`);
+      if (stagePath) lines.push(`Staged new app (if interrupted): ${stagePath}`);
+      lines.push(
+        '',
+        'If Hostlet cannot open after an interrupted upgrade:',
+        '1. Your user data (~/.hostlet or configured data folder) is untouched.',
+        '2. Either rename the previous backup folder back to Hostlet.app, OR',
+        `   open the verified disk image above (${packagePath}) and drag Hostlet.app into Applications.`,
+      );
+    }
   } else if (platform === 'win32') {
     lines.push(
       '',
@@ -708,7 +718,8 @@ export function createDesktopUpdater({
     if (platform === 'win32' && arch === 'x64') return 'nsis';
     if (platform === 'darwin' && (arch === 'arm64' || arch === 'x64')) {
       const check = inspectMacReplaceTarget(appPath, protectedDirs, opts);
-      return check.ok ? 'macos-replace' : 'macos-open-dmg';
+      if (check.ok) return 'macos-replace';
+      return check.reason === 'data-inside-app' ? 'macos-data-in-app' : 'macos-open-dmg';
     }
     return 'none';
   }
@@ -1113,7 +1124,25 @@ export function createDesktopUpdater({
       return { status: 400, body: { error: 'Desktop self-update is not supported on this platform.' } };
     }
 
-    // macOS read-only / App Translocation / data-inside-app / unwritable fallback: never prompt for elevation or kill host.
+    // macOS data-inside-app guard: keep verified image safely, NEVER overwrite or prompt drag-replace over user data.
+    if (installMode === 'macos-data-in-app') {
+      writeTextAtomic(recoveryPath, formatRecoveryGuide({
+        taskId,
+        fromVersion: appVersion,
+        targetVersion: version,
+        platform,
+        packagePath: jobPackagePath,
+        appPath,
+        dataInApp: true,
+        note: 'User data or topics folder overlaps Hostlet.app. Move data outside Hostlet.app first before replacing the app.',
+      }));
+      return {
+        status: 200,
+        body: { ok: true, mode: 'data-in-app', packagePath: jobPackagePath, recoveryPath },
+      };
+    }
+
+    // macOS read-only / App Translocation / unwritable fallback: never prompt for elevation or kill host.
     if (installMode === 'macos-open-dmg') {
       writeTextAtomic(recoveryPath, formatRecoveryGuide({
         taskId,

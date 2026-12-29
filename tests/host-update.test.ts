@@ -7,6 +7,10 @@ import { join } from 'node:path';
 import { Socket } from 'node:net';
 import { test } from 'node:test';
 import { prepareHome, resolveRoots } from '../src/core/home.ts';
+// @ts-expect-error Console plugin views are plain ESM modules without type declarations.
+import opsConsoleView from '../src/plugins/ops/console/view.mjs';
+// @ts-expect-error Console plugin views are plain ESM modules without type declarations.
+import inboxConsoleView from '../src/plugins/inbox/console/view.mjs';
 import {
   expectedDesktopAssetName, HOST_UPDATE_NOTICE_KEY, HOST_UPDATE_RESULT_NOTICE_KEY,
   startHostUpdate, validateReleaseDownloadUrl,
@@ -483,6 +487,340 @@ test('prepareHome rejects mismatched HOSTLET_DESKTOP_EXPECT_HOME/TOPICS before l
   process.env.HOSTLET_DESKTOP_EXPECT_TOPICS = customTopics;
   await assert.rejects(() => prepareHome(['--home', expectedHome]), /HOSTLET_HOME_MISMATCH/);
   assert.equal(existsSync(join(expectedHome, '.hostlet.lock')), false);
+
+  // 3. Matching home + topics, BUT a queued topics migration via home.setLocation('topics', ...) exists:
+  //    upgrade boot MUST reject BEFORE consuming pending-migration.json or moving any topic files!
+  const migHomeDir = join(work, 'queued-mig-home');
+  const nextTopicsDir = join(work, 'queued-mig-next-topics');
+  mkdirSync(migHomeDir, { recursive: true });
+  mkdirSync(nextTopicsDir, { recursive: true });
+  const initialBoot = await prepareHome(['--home', migHomeDir]);
+  const origTopicsDir = initialBoot.home.topicsDir;
+  const markerTopic = join(origTopicsDir, 'top_keep');
+  mkdirSync(markerTopic, { recursive: true });
+  writeFileSync(join(markerTopic, 'topic.json'), '{"id":"top_keep"}');
+  initialBoot.home.setLocation('topics', nextTopicsDir);
+  const queuedFile = join(migHomeDir, 'pending-migration.json');
+  assert.equal(existsSync(queuedFile), true, 'setLocation queues pending-migration.json');
+  initialBoot.release();
+
+  process.env.HOSTLET_DESKTOP_EXPECT_HOME = migHomeDir;
+  process.env.HOSTLET_DESKTOP_EXPECT_TOPICS = origTopicsDir;
+  await assert.rejects(() => prepareHome(['--home', migHomeDir]), /HOSTLET_HOME_MISMATCH.*migration/i);
+  assert.equal(existsSync(queuedFile), true, 'pending-migration.json must stay intact for normal restart');
+  assert.equal(existsSync(join(markerTopic, 'topic.json')), true, 'original topic files must not be moved');
+  assert.equal(existsSync(join(nextTopicsDir, 'top_keep', 'topic.json')), false, 'destination topics dir must stay untouched');
+});
+
+test('concurrent downloads reject duplicates synchronously and cancel + immediate retry isolates per-attempt .part files', async (t) => {
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin';
+  const arch = process.platform === 'win32' ? 'x64' : (process.arch === 'x64' ? 'x64' : 'arm64');
+  const assetName = expectedDesktopAssetName('0.1.0-alpha.11', platform, arch)!;
+  const payload = Buffer.from('concurrent-retry-verified-bytes-'.repeat(32));
+  const goodSha = sha256(payload);
+
+  const { updater, endpoint } = await startTestDesktopUpdater(t, { platform, arch });
+
+  let downloadCount = 0;
+  let releaseFirstChunk2!: () => void;
+  const firstChunk2Gate = new Promise<void>((resolve) => { releaseFirstChunk2 = resolve; });
+  let firstStreamStarted!: () => void;
+  const firstStreamStartedPromise = new Promise<void>((resolve) => { firstStreamStarted = resolve; });
+
+  const mockFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith('/releases/latest')) {
+      return new Response(JSON.stringify({
+        tag_name: 'v0.1.0-alpha.11', draft: false,
+        html_url: 'https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.11',
+        assets: [{
+          name: assetName, size: payload.byteLength, digest: `sha256:${goodSha}`,
+          browser_download_url: `https://github.com/mindfn/hostlet/releases/download/v0.1.0-alpha.11/${assetName}`,
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const attempt = ++downloadCount;
+    if (attempt === 1) {
+      // Slow stream: writes chunk 1 to disk, then pauses until gate releases or signal aborts.
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new Uint8Array(payload.subarray(0, 64)));
+          firstStreamStarted();
+          await firstChunk2Gate;
+          if (!init?.signal?.aborted) {
+            controller.enqueue(new Uint8Array(payload.subarray(64)));
+            controller.close();
+          } else {
+            controller.error(new Error('cancelled'));
+          }
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-length': String(payload.byteLength) } });
+    }
+    return streamResponse([payload], 200, { 'content-length': String(payload.byteLength) });
+  };
+
+  const h = await testHost();
+  t.after(() => h.close());
+  await h.host.runtime.unload('ops');
+  let api!: ReturnType<typeof startHostUpdate>;
+  await h.host.runtime.load({
+    name: 'test-concurrent-download',
+    start(ctx) {
+      api = startHostUpdate(ctx, h.host.home, {
+        codeMode: 'package', currentVersion: '0.1.0-alpha.10', platform, arch,
+        desktopUpdater: endpoint, fetch: mockFetch, disablePassive: true,
+      });
+    },
+  });
+
+  await api.checkForUpdate({ manual: true });
+  // Part A: Two simultaneous calls before first await resolves -> exactly 1 accepted, 1 rejected (409), 1 download started.
+  const decisions = await Promise.allSettled([api.downloadUpdate(), api.downloadUpdate()]);
+  await firstStreamStartedPromise;
+  const accepted = decisions.filter((d) => d.status === 'fulfilled').length;
+  const rejected = decisions.filter((d) => d.status === 'rejected').length;
+  assert.deepEqual({ accepted, rejected, downloadCount }, { accepted: 1, rejected: 1, downloadCount: 1 });
+
+  // Part B: Cancel attempt #1 while still streaming, IMMEDIATELY retry attempt #2 before #1 unwinds.
+  api.cancelDownload();
+  const retryStart = await api.downloadUpdate();
+  assert.equal(retryStart.phase, 'downloading');
+  assert.equal(downloadCount, 2);
+
+  // Now let attempt #1 unwind concurrently with attempt #2 completing.
+  releaseFirstChunk2();
+  const finalSnap = await api.waitForDownload();
+  // Give attempt #1's late teardown a tick to make sure it NEVER clobbers attempt #2's ready state or file.
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(finalSnap.phase, 'ready');
+  assert.equal(api.snapshot().phase, 'ready');
+  assert.equal(api.snapshot().ready?.sha256, goodSha);
+  assert.equal(existsSync(join(updater.incomingDir, assetName)), true, 'attempt #2 verified installer must stay intact');
+});
+
+test('macOS data-inside-app guard keeps verified image without opening DMG or prompting drag-overwrite', async (t) => {
+  if (process.platform === 'win32') return;
+  const arch = process.arch === 'x64' ? 'x64' : 'arm64';
+  const assetName = expectedDesktopAssetName('0.1.0-alpha.11', 'darwin', arch)!;
+  const payload = Buffer.from('verified-dmg-data-in-app-test');
+  const goodSha = sha256(payload);
+
+  const work = mkdtempSync(join(tmpdir(), 'hl-data-in-app-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const appPath = join(work, 'Hostlet.app');
+  mkdirSync(join(appPath, 'Contents', 'MacOS'), { recursive: true });
+  writeFileSync(join(appPath, 'Contents', 'Info.plist'), '<plist/>');
+  writeFileSync(join(appPath, 'Contents', 'MacOS', 'Hostlet'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  // Place the host home INSIDE Hostlet.app!
+  const insideHomeDir = join(appPath, 'Contents', 'HostletData');
+  mkdirSync(insideHomeDir, { recursive: true });
+
+  let openPathCalls = 0;
+  const { endpoint } = await startTestDesktopUpdater(t, {
+    platform: 'darwin',
+    arch,
+    appPath,
+    openPath: async () => { openPathCalls++; return ''; },
+  });
+
+  const mockFetch: typeof globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith('/releases/latest')) {
+      return new Response(JSON.stringify({
+        tag_name: 'v0.1.0-alpha.11', draft: false,
+        html_url: 'https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.11',
+        assets: [{ name: assetName, size: payload.byteLength, digest: `sha256:${goodSha}`, browser_download_url: `https://github.com/mindfn/hostlet/releases/download/v0.1.0-alpha.11/${assetName}` }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return streamResponse([payload], 200, { 'content-length': String(payload.byteLength) });
+  };
+
+  const h = await testHost();
+  t.after(() => h.close());
+  await h.host.runtime.unload('ops');
+  const notices = h.host.runtime.get('notices');
+  // Proxy home with root inside Hostlet.app while reusing h.host.home storage.
+  const homeInsideApp = Object.assign(Object.create(Object.getPrototypeOf(h.host.home)), h.host.home, {
+    root: insideHomeDir,
+    topicsDir: join(insideHomeDir, 'topics'),
+  });
+
+  let api!: ReturnType<typeof startHostUpdate>;
+  await h.host.runtime.load({
+    name: 'test-data-in-app',
+    start(ctx) {
+      api = startHostUpdate(ctx, homeInsideApp, {
+        codeMode: 'package', currentVersion: '0.1.0-alpha.10', platform: 'darwin', arch,
+        desktopUpdater: endpoint, fetch: mockFetch, disablePassive: true,
+      });
+    },
+  });
+
+  const checked = await api.checkForUpdate({ manual: true });
+  assert.equal(checked.installMode, 'macos-data-in-app');
+  await api.downloadUpdate();
+  const readySnap = await api.waitForDownload();
+  assert.equal(readySnap.phase, 'ready');
+  assert.equal(readySnap.ready?.installMode, 'macos-data-in-app');
+
+  const notice = notices.list().find((n) => n.key === HOST_UPDATE_NOTICE_KEY);
+  assert.ok(notice, 'publishes data-in-app notice');
+  assert.match(notice!.text, /迁出数据/);
+  assert.doesNotMatch(notice!.text, /拖入应用程序覆盖替换/);
+  assert.doesNotMatch(notice!.actions?.[0]?.confirm?.text ?? '', /拖入「应用程序」覆盖替换/);
+
+  const applied = await api.applyUpdate({
+    taskId: readySnap.ready!.taskId, version: '0.1.0-alpha.11', assetName, sha256: goodSha, confirm: true,
+  });
+  assert.equal(applied.mode, 'data-in-app');
+  assert.equal(openPathCalls, 0, 'must NEVER call shell.openPath to prompt drag-overwrite when data is inside .app');
+  assert.ok(applied.packagePath && existsSync(applied.packagePath), 'verified image must be preserved');
+  assert.ok(applied.recoveryPath && existsSync(applied.recoveryPath), 'migration guide must be written');
+  const guideText = readFileSync(applied.recoveryPath!, 'utf8');
+  assert.match(guideText, /DO NOT overwrite/);
+  assert.equal(api.snapshot().phase, 'available', 'must exit installing cleanly');
+  assert.match(api.snapshot().error ?? '', /迁出/);
+});
+
+test('console update confirm dialog opens only in the initiating tab (About or Inbox) and never in a bystander About tab', async (t) => {
+  const makeTab = (opts: { shownAbout: boolean }) => {
+    const ioHandlers = new Map<string, Set<(data: unknown) => void>>();
+    const dialogs: unknown[] = [];
+    let currentState: Record<string, unknown> = {
+      currentVersion: '0.1.0-alpha.10',
+      mode: 'desktop',
+      installMode: 'macos-replace',
+      phase: 'available',
+      checkedAt: Date.now(),
+      available: { version: '0.1.0-alpha.11', releaseUrl: 'https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.11', canDownload: true },
+      progress: null,
+      ready: null,
+      busyCount: 0,
+      error: null,
+      lastResult: null,
+    };
+    const resourceListeners = new Map<string, Array<(items: unknown[]) => void>>();
+    const mkUi = () => ({
+      signal: new AbortController().signal,
+      lang: () => 'zh',
+      t: (k: string, ...args: unknown[]) => `${k}:${args.join(',')}`,
+      tc: (k: string) => k,
+      tText: (_i18n: unknown, fallback: string) => fallback,
+      isLocalConsole: () => true,
+      shown: (page: string) => page === 'about' && opts.shownAbout,
+      route: () => ({}),
+      key: (k: string) => k,
+      keyed: () => new Map(),
+      vm: () => null,
+      render: () => {},
+      toast: () => {},
+      fail: () => {},
+      go: () => {},
+      close: () => {},
+      line: (s: string) => s,
+      member: () => null,
+      identity: () => null,
+      topicById: () => null,
+      topicRef: () => null,
+      attachmentsInText: () => [],
+      drafts: { entries: () => [], clear: () => {} },
+      search: { value: () => ({ conds: [], q: '' }), clear: () => {}, pick: () => {} },
+      registerMeasurements: () => () => {},
+      registerInboxSource: () => () => {},
+      onInboxSourceChange: () => () => {},
+      inboxSections: () => [],
+      io: (name: string, fn: (data: unknown) => void) => {
+        const set = ioHandlers.get(name) ?? new Set();
+        set.add(fn);
+        ioHandlers.set(name, set);
+        return () => { set.delete(fn); };
+      },
+      emit: (name: string, data: unknown) => {
+        for (const fn of ioHandlers.get(name) ?? []) fn(data);
+      },
+      beforeRender: () => () => {},
+      popIsOpen: () => false,
+      closePop: () => {},
+      drawSoon: () => {},
+      eventsConnected: () => false,
+      resource: (name: string) => ({
+        on: (cb: (items: unknown[]) => void) => {
+          const list = resourceListeners.get(name) ?? [];
+          list.push(cb);
+          resourceListeners.set(name, list);
+        },
+        load: () => Promise.resolve(),
+      }),
+      dialog: (d: unknown) => { dialogs.push(d); },
+      request: async (method: string, path: string) => {
+        if (method === 'GET' && path === '/api/host/update') return currentState;
+        if (method === 'POST' && path === '/api/host/update/download') {
+          currentState = { ...currentState, phase: 'downloading', progress: { downloaded: 0, total: 100 } };
+          return { ...currentState, feedback: 'started' };
+        }
+        return {};
+      },
+    });
+    const ops = opsConsoleView(mkUi());
+    const inbox = inboxConsoleView(mkUi());
+    return {
+      ops,
+      inbox,
+      dialogs,
+      setNotices(items: unknown[]) {
+        for (const cb of resourceListeners.get('notices') ?? []) cb(items);
+      },
+      pushUpdate(next: Record<string, unknown>) {
+        currentState = next;
+        ops.events['host.update']({ op: 'replace', items: [next] });
+      },
+      dispose() {
+        ops.dispose?.();
+      },
+    };
+  };
+
+  const bystanderAbout = makeTab({ shownAbout: true });
+  const initiatorInbox = makeTab({ shownAbout: false });
+  const initiatorAbout = makeTab({ shownAbout: true });
+  t.after(() => { bystanderAbout.dispose(); initiatorInbox.dispose(); initiatorAbout.dispose(); });
+
+  const downloadingSnap = {
+    currentVersion: '0.1.0-alpha.10', mode: 'desktop', installMode: 'macos-replace', phase: 'downloading',
+    checkedAt: Date.now(), available: { version: '0.1.0-alpha.11', releaseUrl: 'https://example.com', canDownload: true },
+    progress: { downloaded: 50, total: 100 }, ready: null, busyCount: 0, error: null, lastResult: null,
+  };
+  const readySnap1 = {
+    ...downloadingSnap, phase: 'ready', progress: { downloaded: 100, total: 100 },
+    ready: { taskId: 'upd_1111111111111111', version: '0.1.0-alpha.11', assetName: 'Hostlet-0.1.0-alpha.11-arm64.dmg', sha256: 'a'.repeat(64), verifiedAt: Date.now(), installMode: 'macos-replace', recoveryPath: '/tmp/RECOVERY.txt' },
+  };
+
+  // Scenario 1: Tab on another page initiates download from Inbox notice; bystander tab is open on #about.
+  initiatorInbox.setNotices([{
+    id: 'ntc_1', key: HOST_UPDATE_NOTICE_KEY, from: { kind: 'system', id: 'ops' }, text: 'new version', at: Date.now(),
+    actions: [{ label: '下载更新', method: 'POST', path: '/api/host/update/download' }],
+  }]);
+  await initiatorInbox.inbox.actions.noticeAct({ id: 'ntc_1', i: 0 });
+  // Broadcast SSE downloading -> ready to all tabs.
+  bystanderAbout.pushUpdate(downloadingSnap);
+  initiatorInbox.pushUpdate(downloadingSnap);
+  bystanderAbout.pushUpdate(readySnap1);
+  initiatorInbox.pushUpdate(readySnap1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bystanderAbout.dialogs.length, 0, 'bystander About tab must NEVER pop confirm dialog');
+  assert.equal(initiatorInbox.dialogs.length, 1, 'tab that clicked Download in Inbox MUST pop confirm dialog even off About page');
+
+  // Scenario 2: Tab on #about clicks Download directly -> pops confirm in that tab only, still 0 in bystander About tab.
+  const readySnap2 = { ...readySnap1, ready: { ...readySnap1.ready, taskId: 'upd_2222222222222222' } };
+  await initiatorAbout.ops.actions.updateDownload();
+  bystanderAbout.pushUpdate(downloadingSnap);
+  initiatorAbout.pushUpdate(downloadingSnap);
+  bystanderAbout.pushUpdate(readySnap2);
+  initiatorAbout.pushUpdate(readySnap2);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bystanderAbout.dialogs.length, 0, 'bystander About tab must still NEVER pop confirm dialog');
+  assert.equal(initiatorAbout.dialogs.length, 1, 'initiating About tab MUST pop confirm dialog');
 });
 
 test('host installing watchdog releases claim cleanly when desktop cancels on stop-timeout', async (t) => {

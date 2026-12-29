@@ -26,7 +26,7 @@ const UPDATE_GROUP: NoticeGroup = {
 };
 
 export type HostUpdateMode = 'desktop' | 'npm' | 'source';
-export type HostInstallMode = 'nsis' | 'macos-replace' | 'macos-open-dmg' | 'npm-manual' | 'none';
+export type HostInstallMode = 'nsis' | 'macos-replace' | 'macos-open-dmg' | 'macos-data-in-app' | 'npm-manual' | 'none';
 export type HostUpdatePhase =
   | 'idle'
   | 'checking'
@@ -54,7 +54,7 @@ export interface HostUpdateReady {
   assetName: string;
   sha256: string;
   verifiedAt: number;
-  installMode: 'nsis' | 'macos-replace' | 'macos-open-dmg';
+  installMode: 'nsis' | 'macos-replace' | 'macos-open-dmg' | 'macos-data-in-app';
   recoveryPath?: string;
 }
 
@@ -298,10 +298,17 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
   let error: string | null = null;
   let lastResult: HostUpdateResult | null = null;
 
+  interface ActiveDownload {
+    readonly id: string;
+    readonly abort: AbortController;
+    partPath?: string;
+    done?: Promise<HostUpdateSnapshot>;
+  }
+
   let desktopInfo: DesktopUpdaterInfo | null = null;
-  let activeCheck: Promise<HostUpdateSnapshot> | null = null;
-  let activeDownloadAbort: AbortController | null = null;
-  let activeDownloadDone: Promise<HostUpdateSnapshot> | null = null;
+  let activeCheck: { promise: Promise<HostUpdateSnapshot>; owner?: ActiveDownload } | null = null;
+  let activeDownload: ActiveDownload | null = null;
+  let lastDownloadDone: Promise<HostUpdateSnapshot> | null = null;
   let claimedTaskId: string | null = null;
   let stopWatchdog: NodeJS.Timeout | null = null;
   let cachedNpmGlobal: boolean | null = null;
@@ -369,17 +376,30 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     if (phase === 'ready' && ready) {
       const busyCount = await getBusyCount().catch(() => 0);
       const isOpenDmg = ready.installMode === 'macos-open-dmg';
-      const textI18n = ltext(isOpenDmg ? 'host.notice.update.readyOpenDmg' : 'host.notice.update.readyReplace', { latest: `v${ready.version}` });
-      const applyLabel = ltext(isOpenDmg ? 'host.notice.update.actionOpenDmg' : 'host.notice.update.actionApply');
+      const isDataInApp = ready.installMode === 'macos-data-in-app';
+      const textI18n = ltext(
+        isDataInApp ? 'host.notice.update.readyDataInApp' : isOpenDmg ? 'host.notice.update.readyOpenDmg' : 'host.notice.update.readyReplace',
+        { latest: `v${ready.version}` },
+      );
+      const applyLabel = ltext(
+        isDataInApp ? 'host.notice.update.actionSaveGuide' : isOpenDmg ? 'host.notice.update.actionOpenDmg' : 'host.notice.update.actionApply',
+      );
       const viewLabel = ltext('host.notice.update.actionView');
       const recovery = ready.recoveryPath ?? desktopInfo?.recoveryPath ?? '';
-      const confirmTitle = ltext(isOpenDmg ? 'host.notice.update.confirmOpenTitle' : 'host.notice.update.confirmTitle', { latest: `v${ready.version}` });
-      const confirmOk = ltext(isOpenDmg ? 'host.notice.update.confirmOpenOk' : 'host.notice.update.confirmOk');
-      const confirmText = isOpenDmg
-        ? ltext('host.notice.update.confirmOpenText', { recovery })
-        : busyCount > 0
-          ? ltext('host.notice.update.confirmBusy', { count: busyCount, latest: `v${ready.version}`, recovery })
-          : ltext('host.notice.update.confirmIdle', { latest: `v${ready.version}`, recovery });
+      const confirmTitle = ltext(
+        isDataInApp ? 'host.notice.update.confirmDataInAppTitle' : isOpenDmg ? 'host.notice.update.confirmOpenTitle' : 'host.notice.update.confirmTitle',
+        { latest: `v${ready.version}` },
+      );
+      const confirmOk = ltext(
+        isDataInApp ? 'host.notice.update.confirmDataInAppOk' : isOpenDmg ? 'host.notice.update.confirmOpenOk' : 'host.notice.update.confirmOk',
+      );
+      const confirmText = isDataInApp
+        ? ltext('host.notice.update.confirmDataInAppText', { recovery })
+        : isOpenDmg
+          ? ltext('host.notice.update.confirmOpenText', { recovery })
+          : busyCount > 0
+            ? ltext('host.notice.update.confirmBusy', { count: busyCount, latest: `v${ready.version}`, recovery })
+            : ltext('host.notice.update.confirmIdle', { latest: `v${ready.version}`, recovery });
       const actions: NoticeAction[] = [
         {
           label: zh(applyLabel),
@@ -387,7 +407,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
           method: 'POST',
           path: '/api/host/update/apply',
           body: { taskId: ready.taskId, version: ready.version, assetName: ready.assetName, sha256: ready.sha256, confirm: true },
-          danger: !isOpenDmg && busyCount > 0,
+          danger: !isOpenDmg && !isDataInApp && busyCount > 0,
           confirm: {
             title: zh(confirmTitle),
             titleI18n: confirmTitle,
@@ -599,15 +619,23 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     };
   }
 
-  async function checkForUpdate({ manual }: { manual: boolean }): Promise<HostUpdateSnapshot> {
-    if (phase === 'downloading' || phase === 'verifying' || phase === 'installing') {
+  async function checkForUpdate({ manual, ownerDownload }: { manual: boolean; ownerDownload?: ActiveDownload }): Promise<HostUpdateSnapshot> {
+    if (phase === 'installing') {
       return snapshot(await getBusyCount().catch(() => 0));
     }
-    if (activeCheck) return activeCheck;
+    if (!ownerDownload && (activeDownload || phase === 'downloading' || phase === 'verifying')) {
+      return snapshot(await getBusyCount().catch(() => 0));
+    }
+    if (activeCheck && (!activeCheck.owner || (activeDownload === activeCheck.owner && !activeCheck.owner.abort.signal.aborted))) {
+      return activeCheck.promise;
+    }
+    const stillOwns = () => !disposed && (ownerDownload ? (activeDownload === ownerDownload && !ownerDownload.abort.signal.aborted) : !activeDownload);
+    let checkEntry: { promise: Promise<HostUpdateSnapshot>; owner?: ActiveDownload } | null = null;
     const run = (async () => {
       if (desktopUpdater && !desktopInfo) {
         try { await refreshDesktopInfo(); } catch (err) { log('update', '读取桌面更新通道信息失败', errorText(err)); }
       }
+      if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
       if (mode === 'source') {
         phase = 'unsupported';
         availableInternal = null;
@@ -648,6 +676,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
       try {
         if (mode === 'desktop') {
           await refreshDesktopInfo();
+          if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
           if (mode !== 'desktop') {
             phase = 'unsupported';
             checkedAt = Date.now();
@@ -655,7 +684,8 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
             await syncNotice();
             return snapshot(await getBusyCount().catch(() => 0));
           }
-          const result = await fetchDesktopLatestRelease(cached?.etag);
+          const result = await fetchDesktopLatestRelease(cached?.etag, ownerDownload?.abort.signal);
+          if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
           const nextCheckedAt = Date.now();
           checkedAt = nextCheckedAt;
           const rawRelease = result.notModified ? (cached?.release ?? null) : result.release;
@@ -675,7 +705,8 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
           }
           await saveCache({ checkedAt: nextCheckedAt, etag: result.etag, release: availableInternal });
         } else {
-          const release = await fetchNpmLatestRelease();
+          const release = await fetchNpmLatestRelease(ownerDownload?.abort.signal);
+          if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
           const nextCheckedAt = Date.now();
           checkedAt = nextCheckedAt;
           if (release) {
@@ -689,6 +720,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
         }
         error = null;
       } catch (err) {
+        if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
         error = errorText(err);
         phase = availableInternal ? (ready ? 'ready' : 'available') : (prevPhase === 'up-to-date' ? 'up-to-date' : 'error');
         if (manual) {
@@ -696,11 +728,13 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
           throw err;
         }
       }
+      if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
       publish();
       await syncNotice();
       return snapshot(await getBusyCount().catch(() => 0));
-    })().finally(() => { activeCheck = null; });
-    activeCheck = run;
+    })().finally(() => { if (activeCheck === checkEntry) activeCheck = null; });
+    checkEntry = { promise: run, owner: ownerDownload };
+    activeCheck = checkEntry;
     return run;
   }
 
@@ -731,64 +765,91 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     if (mode !== 'desktop' || !desktopUpdater) {
       throw new HttpError(400, '当前运行形态不支持应用内下载安装包。');
     }
-    if (phase === 'downloading' || phase === 'verifying' || activeDownloadAbort) {
+    if (activeDownload || phase === 'downloading' || phase === 'verifying') {
       throw new HttpError(409, '更新包正在下载或校验中。');
     }
-    if (phase === 'installing') {
+    if (phase === 'installing' || claimedTaskId !== null) {
       throw new HttpError(409, '正在安装更新，请稍候。');
     }
-    const info = await refreshDesktopInfo();
-    if (!info || !info.isPackaged || info.installMode === 'none') {
-      throw new HttpError(400, '当前桌面形态不支持应用内升级。');
-    }
-    if (!availableInternal) {
-      await checkForUpdate({ manual: true });
-    }
-    const target = availableInternal;
-    if (!target) throw new HttpError(409, '当前已是最新版本。');
-    if (!target.canDownload || !target.assetName || !target.downloadUrl || !target.sha256 || !target.size) {
-      throw new HttpError(400, '该发行包缺少有效的平台资产或 SHA-256 校验值，已拒绝自动下载，请前往 GitHub Releases 手动核对。');
-    }
-    if (!deps.allowInsecureDownloadUrlForTest) validateReleaseDownloadUrl(target.downloadUrl);
 
-    const incomingDir = info.incomingDir;
-    mkdirSync(incomingDir, { recursive: true, mode: 0o700 });
-    const finalPath = join(incomingDir, target.assetName);
-    const partPath = `${finalPath}.part`;
+    // Synchronous atomic claim BEFORE any await: concurrent download requests immediately receive 409,
+    // and each attempt owns its own AbortController and isolated `.part` path.
+    const current: ActiveDownload = {
+      id: `dl_${randomBytes(8).toString('hex')}`,
+      abort: new AbortController(),
+    };
+    activeDownload = current;
+    const isCurrent = () => !disposed && activeDownload === current && !current.abort.signal.aborted;
+    const releasePreStream = () => {
+      if (activeDownload === current) activeDownload = null;
+    };
 
-    // Reuse an already verified file in incomingDir only if it is a regular file with matching size and SHA-256.
-    if (existsSync(finalPath)) {
-      try {
-        const st = lstatSync(finalPath);
-        if (st.isFile() && !st.isSymbolicLink() && st.size === target.size) {
-          const existingHash = await sha256File(finalPath);
-          if (existingHash === target.sha256) {
-            ready = {
-              taskId: `upd_${randomBytes(12).toString('hex')}`,
-              version: target.version,
-              assetName: target.assetName,
-              sha256: target.sha256,
-              verifiedAt: Date.now(),
-              installMode: info.installMode as 'nsis' | 'macos-replace' | 'macos-open-dmg',
-              recoveryPath: info.recoveryPath,
-            };
-            progress = { downloaded: target.size, total: target.size };
-            phase = 'ready';
-            error = null;
-            publish(true);
-            await syncNotice();
-            return { ...snapshot(await getBusyCount().catch(() => 0)), feedback: `v${target.version} 已校验就绪，确认后即可升级重启。` };
-          }
-        }
-        rmSync(finalPath, { force: true });
-      } catch {
-        rmSync(finalPath, { force: true });
+    let info: DesktopUpdaterInfo | null;
+    let target: InternalRelease | null;
+    let incomingDir: string;
+    let finalPath: string;
+    try {
+      info = await refreshDesktopInfo();
+      if (!isCurrent()) throw new HttpError(409, '更新包下载已取消。');
+      if (!info || !info.isPackaged || info.installMode === 'none') {
+        throw new HttpError(400, '当前桌面形态不支持应用内升级。');
       }
+      if (!availableInternal) {
+        await checkForUpdate({ manual: true, ownerDownload: current });
+        if (!isCurrent()) throw new HttpError(409, '更新包下载已取消。');
+      }
+      target = availableInternal;
+      if (!target) throw new HttpError(409, '当前已是最新版本。');
+      if (!target.canDownload || !target.assetName || !target.downloadUrl || !target.sha256 || !target.size) {
+        throw new HttpError(400, '该发行包缺少有效的平台资产或 SHA-256 校验值，已拒绝自动下载，请前往 GitHub Releases 手动核对。');
+      }
+      if (!deps.allowInsecureDownloadUrlForTest) validateReleaseDownloadUrl(target.downloadUrl);
+
+      incomingDir = info.incomingDir;
+      mkdirSync(incomingDir, { recursive: true, mode: 0o700 });
+      finalPath = join(incomingDir, target.assetName);
+
+      // Reuse an already verified file in incomingDir only if it is a regular file with matching size and SHA-256.
+      if (existsSync(finalPath)) {
+        try {
+          const st = lstatSync(finalPath);
+          if (st.isFile() && !st.isSymbolicLink() && st.size === target.size) {
+            const existingHash = await sha256File(finalPath);
+            if (!isCurrent()) throw new HttpError(409, '更新包下载已取消。');
+            if (existingHash === target.sha256) {
+              releasePreStream();
+              lastDownloadDone = null;
+              ready = {
+                taskId: `upd_${randomBytes(12).toString('hex')}`,
+                version: target.version,
+                assetName: target.assetName,
+                sha256: target.sha256,
+                verifiedAt: Date.now(),
+                installMode: info.installMode as HostUpdateReady['installMode'],
+                recoveryPath: info.recoveryPath,
+              };
+              progress = { downloaded: target.size, total: target.size };
+              phase = 'ready';
+              error = null;
+              publish(true);
+              await syncNotice();
+              return { ...snapshot(await getBusyCount().catch(() => 0)), feedback: `v${target.version} 已校验就绪，确认后即可升级重启。` };
+            }
+          }
+          rmSync(finalPath, { force: true });
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
+          rmSync(finalPath, { force: true });
+        }
+      }
+    } catch (err) {
+      releasePreStream();
+      throw err;
     }
 
-    const controller = new AbortController();
-    activeDownloadAbort = controller;
-    const timeout = setTimeout(() => controller.abort(new Error('下载超时')), DOWNLOAD_TIMEOUT_MS);
+    const partPath = `${finalPath}.${current.id}.part`;
+    current.partPath = partPath;
+    const timeout = setTimeout(() => current.abort.abort(new Error('下载超时')), DOWNLOAD_TIMEOUT_MS);
     timeout.unref?.();
 
     ready = null;
@@ -798,12 +859,21 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     publish(true);
     await syncNotice();
 
+    if (!isCurrent()) {
+      clearTimeout(timeout);
+      releasePreStream();
+      throw new HttpError(409, '更新包下载已取消。');
+    }
+
     const cleanupPart = () => { try { rmSync(partPath, { force: true }); } catch {} };
 
-    let job: Promise<HostUpdateSnapshot> | null = null;
-    job = (async (): Promise<HostUpdateSnapshot> => {
+    const job = (async (): Promise<HostUpdateSnapshot> => {
       try {
-        const res = await fetchDownloadStream(target.downloadUrl!, controller.signal);
+        const res = await fetchDownloadStream(target.downloadUrl!, current.abort.signal);
+        if (!isCurrent()) {
+          await res.body?.cancel().catch(() => {});
+          return snapshot(await getBusyCount().catch(() => 0));
+        }
         const declaredLength = Number(res.headers.get('content-length') ?? 0);
         if (declaredLength > MAX_INSTALLER_BYTES || (declaredLength > 0 && declaredLength !== target.size!)) {
           await res.body?.cancel().catch(() => {});
@@ -812,6 +882,13 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
 
         cleanupPart();
         const writer = createWriteStream(partPath, { flags: 'wx', mode: 0o600 });
+        let writerError: Error | null = null;
+        writer.on('error', (e) => { writerError = e; });
+        const closeWriter = () => new Promise<void>((resolveClose) => {
+          if (writer.closed) return resolveClose();
+          writer.once('close', () => resolveClose());
+          writer.destroy();
+        });
         const hash = createHash('sha256');
         let downloaded = 0;
         let lastPushAt = 0;
@@ -819,8 +896,12 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
         const reader = res.body!.getReader();
         try {
           for (;;) {
+            if (writerError) throw writerError;
+            if (!isCurrent()) throw new HttpError(409, '更新包下载已取消。');
             const { done, value } = await reader.read();
             if (done) break;
+            if (writerError) throw writerError;
+            if (!isCurrent()) throw new HttpError(409, '更新包下载已取消。');
             downloaded += value.byteLength;
             if (downloaded > MAX_INSTALLER_BYTES || downloaded > target.size!) {
               throw new HttpError(502, '下载体积超出预期上限，已中止。');
@@ -828,27 +909,38 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
             hash.update(value);
             if (!writer.write(value)) {
               await new Promise<void>((resolveDrain, rejectDrain) => {
-                writer.once('drain', resolveDrain);
-                writer.once('error', rejectDrain);
+                const onErr = (e: Error) => { writer.off('drain', onDrain); rejectDrain(e); };
+                const onDrain = () => { writer.off('error', onErr); resolveDrain(); };
+                writer.once('drain', onDrain);
+                writer.once('error', onErr);
               });
             }
             const now = Date.now();
             const ratio = target.size! > 0 ? downloaded / target.size! : 0;
-            if (now - lastPushAt >= PROGRESS_THROTTLE_MS || ratio - lastPushRatio >= 0.01) {
+            if (isCurrent() && (now - lastPushAt >= PROGRESS_THROTTLE_MS || ratio - lastPushRatio >= 0.01)) {
               lastPushAt = now;
               lastPushRatio = ratio;
               progress = { downloaded, total: target.size! };
               publish();
             }
           }
+          if (writerError) throw writerError;
           await new Promise<void>((resolveEnd, rejectEnd) => {
-            writer.once('error', rejectEnd);
-            writer.end(() => resolveEnd());
+            const onErr = (e: Error) => { writer.off('finish', onFinish); rejectEnd(e); };
+            const onFinish = () => { writer.off('error', onErr); resolveEnd(); };
+            writer.once('finish', onFinish);
+            writer.once('error', onErr);
+            writer.end();
           });
         } catch (streamErr) {
           reader.cancel().catch(() => {});
-          writer.destroy();
+          await closeWriter();
           throw streamErr;
+        }
+
+        if (!isCurrent()) {
+          cleanupPart();
+          return snapshot(await getBusyCount().catch(() => 0));
         }
 
         progress = { downloaded, total: target.size! };
@@ -862,6 +954,10 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
         if (actualHash !== target.sha256) {
           throw new HttpError(502, '更新包 SHA-256 校验失败，已删除损坏文件。');
         }
+        if (!isCurrent()) {
+          cleanupPart();
+          return snapshot(await getBusyCount().catch(() => 0));
+        }
 
         renameSync(partPath, finalPath);
         ready = {
@@ -870,8 +966,8 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
           assetName: target.assetName!,
           sha256: target.sha256!,
           verifiedAt: Date.now(),
-          installMode: info.installMode as 'nsis' | 'macos-replace' | 'macos-open-dmg',
-          recoveryPath: info.recoveryPath,
+          installMode: info!.installMode as HostUpdateReady['installMode'],
+          recoveryPath: info!.recoveryPath,
         };
         phase = 'ready';
         error = null;
@@ -880,9 +976,13 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
         return snapshot(await getBusyCount().catch(() => 0));
       } catch (err) {
         cleanupPart();
+        // Only the owning active download may touch shared state; a cancelled attempt unwinding after a retry must stay silent.
+        if (activeDownload !== current) {
+          return snapshot(await getBusyCount().catch(() => 0));
+        }
         progress = null;
-        if (controller.signal.aborted && !disposed) {
-          const abortedByUser = controller.signal.reason === 'cancelled';
+        if (current.abort.signal.aborted && !disposed) {
+          const abortedByUser = current.abort.signal.reason === 'cancelled';
           if (abortedByUser) {
             phase = availableInternal ? 'available' : 'idle';
             error = null;
@@ -898,25 +998,27 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
         return snapshot(await getBusyCount().catch(() => 0));
       } finally {
         clearTimeout(timeout);
-        if (activeDownloadAbort === controller) activeDownloadAbort = null;
-        if (activeDownloadDone === job) activeDownloadDone = null;
+        if (activeDownload === current) activeDownload = null;
       }
     })();
-    activeDownloadDone = job;
+    current.done = job;
+    lastDownloadDone = job;
     void job.catch(() => {});
     return { ...snapshot(await getBusyCount().catch(() => 0)), feedback: `已开始下载 Hostlet v${target.version}，可在「关于」页查看进度。` };
   }
 
   async function waitForDownload(): Promise<HostUpdateSnapshot> {
-    return activeDownloadDone ? activeDownloadDone : snapshot(await getBusyCount().catch(() => 0));
+    const pending = activeDownload?.done ?? lastDownloadDone;
+    return pending ? pending : snapshot(await getBusyCount().catch(() => 0));
   }
 
   function cancelDownload(): HostUpdateSnapshot {
-    if (activeDownloadAbort) {
-      activeDownloadAbort.abort('cancelled');
-      activeDownloadAbort = null;
+    const running = activeDownload;
+    activeDownload = null;
+    if (running) {
+      running.abort.abort('cancelled');
     }
-    if (phase === 'downloading' || phase === 'verifying') {
+    if (running || phase === 'downloading' || phase === 'verifying') {
       progress = null;
       phase = availableInternal ? 'available' : 'idle';
       error = null;
@@ -978,7 +1080,8 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     // Synchronous atomic claim before any await: prevents duplicate clicks, re-downloaded same version, or stale confirmations.
     const currentReady = ready;
     if (
-      phase !== 'ready'
+      activeDownload !== null
+      || phase !== 'ready'
       || !currentReady
       || claimedTaskId !== null
       || currentReady.taskId !== input.taskId
@@ -998,7 +1101,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     try {
       const result = await callDesktopSocket<{
         ok: true;
-        mode: 'restarting' | 'open-dmg' | 'open-dmg-failed';
+        mode: 'restarting' | 'open-dmg' | 'open-dmg-failed' | 'data-in-app';
         opened?: string;
         packagePath?: string;
         recoveryPath?: string;
@@ -1011,6 +1114,15 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
         expectedHomeDir: home.root,
         expectedTopicsDir: home.topicsDir,
       });
+
+      if (result.mode === 'data-in-app') {
+        claimedTaskId = null;
+        phase = availableInternal ? 'available' : 'idle';
+        error = `检测到数据或主题目录位于当前 Hostlet.app 内部，已保留校验通过的安装镜像（${result.packagePath}），未关闭或替换应用。请先在「设置 → 系统配置」把数据迁出应用目录，再退出并替换应用（指引：${result.recoveryPath}）。`;
+        publish(true);
+        await syncNotice();
+        return { ...result, feedback: error };
+      }
 
       if (result.mode === 'open-dmg') {
         claimedTaskId = null;
@@ -1087,9 +1199,9 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
   ctx.effect(() => {
     disposed = true;
     stopWatchdogTimer();
-    if (activeDownloadAbort) {
-      activeDownloadAbort.abort('shutdown');
-      activeDownloadAbort = null;
+    if (activeDownload) {
+      activeDownload.abort.abort('shutdown');
+      activeDownload = null;
     }
   });
 
@@ -1148,7 +1260,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
 
   return {
     snapshot,
-    checkForUpdate,
+    checkForUpdate: (opts: { manual: boolean }) => checkForUpdate(opts),
     downloadUpdate: startDownloadUpdate,
     waitForDownload,
     cancelDownload,
