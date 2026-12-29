@@ -28534,6 +28534,35 @@ test('a qualified mention never highlights the local prefix, and the next mentio
   assert.match(text, /^@ann\(old\) <span [^>]*>@bob<\/span> <span [^>]*>@ann\(kai\)<\/span>$/);
 });
 
+test('external hex colours follow the theme while local fixed colours stay fixed', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/theme.js');
+  await nav.run(`(async () => {
+    CSS.supports = (property, value) => property === 'color' && value !== 'invalid';
+    HL.topic = { id: 'room', messages: [], live: {} };
+    const peer = { id: 'desk:peer', kind: 'external', name: 'Kai', handle: 'kai', color: '#1f5f5b' };
+    const guest = { id: 'desk:guest', kind: 'external', name: 'Lin', color: '#171715' };
+    HL_RECIPIENTS.define({ scoped: true, read: () => [peer] });
+    await HL_RECIPIENTS.load('room');
+    HL_EXTERNAL.define({ readIds: () => [guest] });
+    await HL_EXTERNAL.ensure([guest.id]);
+  })()`);
+  for (const mode of ['light', 'dark']) {
+    nav.run(`S.tweaks.theme = '${mode}'`);
+    for (const [id, hex] of [['desk:peer', '#1f5f5b'], ['desk:guest', '#171715']]) {
+      const expected = `oklch(from var(--name-1) l c ${nav.run(`senderHue('${hex}')`)})`;
+      assert.equal(nav.run(`whoInfo({ kind: 'member', id: '${id}' }).color`), expected);
+      assert.equal(nav.run(`hlWho({ kind: 'agent', color: { primary: '${hex}' } }).color`), expected);
+      assert.equal(nav.run(`hlWho({ kind: 'agent', color: '${hex}' }).color`), hex);
+    }
+  }
+  const external = (color: string) => nav.run(`hlWho({ kind: 'external', color: ${JSON.stringify(color)} }).color`);
+  assert.equal(external('#AbC'), nav.run("hlWho({ color: { primary: '#aabbcc' } }).color"));
+  assert.equal(external('rebeccapurple'), 'rebeccapurple');
+  assert.equal(external('invalid'), undefined);
+  assert.equal(external('red"'), undefined);
+});
+
 test('external messages offer Reply, including a read-only visitor whose reply stays in the room', async () => {
   const nav = consoleNav(true);
   await nav.run(`(async () => {

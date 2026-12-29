@@ -7,9 +7,12 @@ function hlIdentities(topicId = HL.topic?.id) {
 function hlIdentity(id, topicId) { return id === HL.owner.id ? HL.owner : hlMember(id) || hlExternal(id, topicId); }
 function hlHasMemberSettings(member) { return member === HL.owner || !!member?.adapter; }
 function hlWho(m) {
+  /* External hex colours supply a hue. Local colour strings are explicit text overrides. */
+  const raw = typeof m.color === 'string' ? m.color : '';
+  const primary = m.kind === 'external' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw) ? raw : m.color?.primary;
   let color;
-  if (typeof m.color === 'string' && !m.color.includes('"') && CSS.supports('color', m.color)) color = m.color;
-  else if (m.color?.primary) color = 'oklch(from var(--name-1) l c ' + senderHue(m.color.primary) + ')';
+  if (primary) color = 'oklch(from var(--name-1) l c ' + senderHue(primary) + ')';
+  else if (raw && !raw.includes('"') && CSS.supports('color', raw)) color = raw;
   return { id: m.id, kind: m.kind, persona: m.persona, icon: m.icon, name: m.name || (m.id === 'owner' ? tc('hl.common.you') : ''), handle: m.handle ? '@' + m.handle : '', avatarPath: m.avatarPath || m.avatar, color: color, tint: m === HL.owner ? 6 : HL.members.indexOf(m) % 6 + 1 };
 }
 Object.assign(WHO_DATA, {
