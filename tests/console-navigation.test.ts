@@ -3220,7 +3220,7 @@ test('the tree toolbar keeps folding and locating in one menu, hidden while filt
   );
   assert.ok(menu);
   assert.equal(menu.when, '!$.filtering');
-  assert.deepEqual(menu.items.map((item: { label: string }) => tZh(item.label)), ['全部展开', '全部折叠', '定位到当前主题', '收起主题栏']);
+  assert.deepEqual(menu.items.map((item: { label: string }) => tZh(item.label)), ['全部展开', '全部折叠', '定位到当前主题', '清除全部未读计数', '收起主题栏']);
   assert.equal(menu.items[2].when, '!$.locateDisabled');
   assert.equal(menu.items.at(-1).act, 'hlNavCollapse');
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
@@ -3235,6 +3235,45 @@ test('the tree toolbar keeps folding and locating in one menu, hidden while filt
   nav.run("HU.topicQ = ''; go('system')");
   assert.equal(nav.run('VM.hlNavTop().locateDisabled'), true);
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
+});
+
+test('sidebar count menus track active unread paths including unloaded children and send one request per action', async () => {
+  const nav = topicNav();
+  await nav.run(`
+    const branchTopic = addTopic('root');
+    const closed = addTopic('archive', { parentId: 'root', archivedAt: 1 });
+    HL_NAV.children.set('root', true);
+    const requests = [], listeners = {};
+    const own = { type: 'set', path: ['root'], group: 'tree', values: { unread: 2, mentions: 1, cards: 1 } };
+    const child = { type: 'set', path: ['root', 'unloaded'], group: 'tree', values: { unread: 1 } };
+    const archive = { type: 'set', path: ['root', 'archive'], group: 'archive', values: { unread: 4 } };
+    hlFetch = async (method, path, body) => {
+      if (path === '/api/topics/status') return { epoch: 'test', seq: 0, operations: [own, child, archive] };
+      requests.push([method, path, body]);
+    };
+    hlNavListen({ addEventListener: (name, fn) => { listeners[name] = fn; } });
+    const dispatch = (name, seq, operations) => listeners['topic.status_' + name]({ data: JSON.stringify({ epoch: 'test', seq, operations }) });
+    const clear = op => ({ ...op, values: { unread: 0 } });
+    const toolbar = pdl.views['nav.topicsTop'].blocks[0].items.find(i => i.type === 'more');
+    const clearArgs = (items, data) => pvMenu(items, data, data).filter(i => i.act === 'hlClearUnread').map(i => i.data);
+    const topMenu = () => clearArgs(toolbar.items, VM.hlNavTop());
+    const row = (t, tree = true) => clearArgs(pdl.frags.topicRowActions[0].items, hlNavTopicRow(t, tree));
+    dispatch('ready', 0);
+    Promise.resolve();
+  `);
+  const topic = { scope: 'topic', id: 'root' }, branch = { scope: 'subtree', id: 'root' }, all = { scope: 'all' };
+  assert.deepEqual(nav.value('[topMenu(), row(branchTopic), row(branchTopic, false), row(closed)]'), [[all], [topic, branch], [topic, branch], []]);
+  await nav.run('A.hlClearUnread(row(branchTopic)[0])');
+  assert.deepEqual(nav.value('row(branchTopic)'), [topic, branch], 'only a versioned update changes counts');
+  nav.run('dispatch("changed", 1, [clear(own)])');
+  assert.deepEqual(nav.value('row(branchTopic)'), [branch]);
+  await nav.run('A.hlClearUnread(row(branchTopic)[0])');
+  nav.run('dispatch("changed", 2, [clear(child)])');
+  assert.deepEqual(nav.value('[topMenu(), row(branchTopic), HL_NAV.state.own(["root"])]'), [[], [], { mentions: 1, cards: 1 }]);
+  nav.run('dispatch("changed", 3, [child]); dispatch("changed", 2, [clear(child)])');
+  assert.deepEqual(nav.value('topMenu()'), [all]);
+  await nav.run('A.hlClearUnread(topMenu()[0])');
+  assert.deepEqual(nav.value('requests'), [topic, branch, all].map(args => ['POST', '/api/topics/read', args]));
 });
 
 test('following a different topic defaults on via host settings, waits for its tree row, and yields to filtering, disabling, and same-topic jumps', async () => {
@@ -22449,6 +22488,11 @@ test('touch devices do not expose hover-reveal rules that cause iOS Safari doubl
 
   assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-end > \.lr-acts/);
   assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.nav-row:hover \.nav-pin/);
+  const touch = /@media \(hover: none\)\s*\{([\s\S]*?)\n\}/.exec(hoverCss)?.[1] ?? '';
+  const singleMenu = '.lr.click:not([data-open]) > .lr-head > .lr-aside:has(> .lr-acts.swap > [data-act="menu"]:only-child)';
+  assert.ok(touch.includes(singleMenu + ' > .lr-acts.swap { grid-column: 2; visibility: visible;'), 'touch menus must be reachable before activating a row');
+  assert.ok(touch.includes(singleMenu + ' > .swap-d { opacity: 1;'), 'counts and mentions stay visible beside the menu');
+  assert.doesNotMatch(touch, /\.lr\.click(?::not\(\[data-open\]\))? > \.lr-head > \.lr-aside > \.lr-acts\.swap/, 'schedule and plan action groups must not reserve a second column');
   const hoverUnconditional = stripHoverOnly(hoverCss);
   assert.doesNotMatch(hoverUnconditional, /\.lr-head:hover/, 'lr-head:hover reveal must stay inside @media (hover: hover)');
   assert.doesNotMatch(hoverUnconditional, /\.nav-row:hover/, 'nav-row:hover reveal must stay inside @media (hover: hover)');

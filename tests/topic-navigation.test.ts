@@ -46,6 +46,79 @@ test('topic navigation returns one level, searches unloaded topics, and pages by
   await t.close();
 });
 
+test('clearing sidebar counts advances only active owner cursors and sends one sparse update per scope', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.config.set('settings', 'owner.handle', 'lang');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const from = { kind: 'member', id: ann.id } as const;
+  const add = (title: string, parentId?: string) => t.topics.create({ title, parentId }).id;
+  const root = add('A'), child = add('B', root), leaf = add('C', child), other = add('D');
+  const outside = add('Outside', other), archived = add('Archived', root), deleted = add('Trash', root);
+  const say = (topicId: string) => t.a2a.send({ topicId, from, content: 'ordinary', targets: [] });
+  for (const id of [root, child, leaf, other, outside, archived, deleted]) say(id);
+  t.topics.archive(archived);
+  t.topics.remove(deleted);
+
+  const mention = t.a2a.send({ topicId: child, from, content: '@lang 请看', targets: ['owner'] }).message;
+  t.a2a.send({ topicId: other, from, content: 'also for you', targets: ['owner'] });
+  const cards = t.host.runtime.get('cards'), notices = t.host.runtime.get('notices');
+  cards.send({ topicId: child, from, card: { kind: 'approval', title: 'approve', by: ann.id, items: [{ title: 'item' }] } });
+  cards.send({ topicId: other, from, card: { kind: 'choice', title: 'choose', options: [{ label: 'one' }] } });
+  notices.add({ from, key: 'test:keep', text: 'notice' });
+  t.topics.saveDraft(child, 0, 'unsent');
+  // Let pending delivery wake-ups from the fixtures publish before counting the request's pushes.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const unrelated = () => ({
+    inbox: t.inbox('owner'), cards: cards.pending(), notices: notices.list(), draft: t.topics.draft(child),
+    pending: [child, other].map(id => t.a2a.unread(id)), member: t.a2a.unreadCounts(ann.id),
+  });
+  const before = structuredClone(unrelated());
+  assert.ok(before.inbox.some(item => item.mentioned && item.messageId === mention.id));
+  assert.equal(before.cards.length, 2);
+  const counts = () => [root, child, leaf, other, archived, deleted].map(id => t.a2a.unreadCount(id, 'owner'));
+  const initial = counts();
+  assert.ok(initial.every(n => n > 0));
+
+  const events: Status[][] = [];
+  t.watchPush('topic.status_changed', payload => events.push((payload as { operations: Status[] }).operations));
+  let channelChanges = 0;
+  t.host.runtime._listen('channel.updated', () => { channelChanges++; });
+  const post = (body: object) => fetch(t.host.url + '/api/topics/read', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  for (const body of [{}, { scope: 'all', id: root }, { scope: 'topic' }, { scope: 'subtree' },
+    { scope: 'all', messageId: mention.id }, { scope: 'invalid' }]) assert.equal((await post(body)).status, 400);
+  assert.equal((await post({ scope: 'topic', id: archived })).status, 409);
+  assert.equal((await post({ scope: 'subtree', id: deleted })).status, 404);
+  assert.equal((await post({ scope: 'topic', id: 'missing' })).status, 404);
+  assert.deepEqual(counts(), initial);
+  assert.equal(events.length, 0);
+
+  const check = async (body: object, changed: string[]) => {
+    const version = t.topics.status.version();
+    assert.deepEqual(await (await post(body)).json(), { cleared: changed.length });
+    assert.equal(events.length, changed.length ? 1 : 0);
+    assert.equal(t.topics.status.version().seq, version.seq + events.length);
+    const operations = events.pop() ?? [];
+    assert.deepEqual(operations.map(op => op.path.at(-1)).sort(), changed.sort());
+    for (const op of operations) assert.deepEqual(op, {
+      type: 'set', group: 'tree', path: t.topics.path(op.path.at(-1)!).map(topic => topic.id), values: { unread: 0 },
+    });
+    assert.equal(channelChanges, 0);
+    assert.deepEqual(unrelated(), before);
+  };
+  await check({ scope: 'topic', id: root }, [root]);
+  assert.deepEqual(counts(), [0, ...initial.slice(1)]);
+  await check({ scope: 'subtree', id: root }, [child, leaf]);
+  assert.deepEqual(counts(), [0, 0, 0, ...initial.slice(3)]);
+  await check({ scope: 'all' }, [other, outside]);
+  await check({ scope: 'all' }, []);
+  assert.deepEqual(counts(), [0, 0, 0, 0, ...initial.slice(4)]);
+  say(child);
+  assert.equal(t.a2a.unreadCount(child, 'owner'), 1);
+});
+
 test('the sparse status snapshot and move notifications share a version and preserve archive membership', async () => {
   const t = await testHost();
   const a = t.topics.create({ title: 'A' }), d = t.topics.create({ title: 'D' });

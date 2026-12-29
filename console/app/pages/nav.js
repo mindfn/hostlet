@@ -58,7 +58,7 @@ VM.hlNavTop = function () {
   const rawTopic = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
   const hasNavTopic = !!(S.route === 'chat' && rawTopic && HL.topics.has(rawTopic.id));
   if (typeof HL_CHAT !== 'undefined') HL_CHAT.get('hasNavTopic');
-  return { q: HU.topicQ, filtering: hlTopicFiltering(), locateDisabled: !hasNavTopic };
+  return { q: HU.topicQ, filtering: hlTopicFiltering(), locateDisabled: !hasNavTopic, hasTreeUnread: HL_NAV_VER.get('hasTreeUnread') };
 };
 HU.navCollapsed = store.get('navCollapsed', null);
 /* Only the desktop column has a collapse preference. The drawer lives in S.navOpen. */
@@ -123,6 +123,9 @@ A.hlTopicFoldAll = function (d) {
   hlTopicFoldsSave();
   if (d.id && hlNavHidden()) A.hlNavShow();
   else render(true);
+};
+A.hlClearUnread = function (d) {
+  return hlFetch('POST', '/api/topics/read', { scope: d.scope, id: d.id }).catch(hlFail);
 };
 A.hlTopicExpand = function (d) { return A.hlTopicFoldAll({ v: 'expand', id: hlTid(d) }); };
 let HL_NAV_LOCATE = null, HL_NAV_SHOWN = false, HL_NAV_ARMED = false;
@@ -220,8 +223,13 @@ function hlNavTopicRow(t, isTree, key) {
     pinned: !archived && !!t.pinned, pinLabel: t.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'), reminder: own.cards ? tc('hl.nav.hasCards') : '',
     unreadCount: unreadCount, mentionHandle: own.mentions ? '@' + HL.owner.handle : '',
     unreadTip: unreadCount ? tc('hl.nav.unreadTip', unreadCount) : '', draft: !on && !!own.drafts, time: t.lastActiveAt };
-  if (isTree && item.dir && !treeFoldIsOpen('hl-tree', key)) {
-    item.collapsedTip = hlCollapsedTopicTip(HL_NAV.state.totals(path, 'tree', true), tc('hl.nav.subtopic'), path, false);
+  item.canClearUnread = !archived && unreadCount > 0;
+  if (!archived && item.dir) {
+    const descendants = HL_NAV.state.totals(path, 'tree', true);
+    item.canClearSubtree = descendants.unread > 0;
+    if (isTree && !treeFoldIsOpen('hl-tree', key)) {
+      item.collapsedTip = hlCollapsedTopicTip(descendants, tc('hl.nav.subtopic'), path, false);
+    }
   }
   return item;
 }

@@ -408,6 +408,26 @@ export const a2aPlugin: Plugin = {
     }));
 
     ctx.effect(entry.op({
+      name: 'channel.clear_unread', about: '清除活跃主题的普通未读计数，保留收件箱消息、待答卡和通知。',
+      input: object({
+        scope: { type: 'string', enum: ['topic', 'subtree', 'all'], description: '单个主题、本主题及子主题或全部活跃主题' },
+        id: { ...topicId, description: '单题或子树的根主题编号，全量时省略' },
+      }, ['scope']),
+      output: object({ cleared: { type: 'integer', description: '已推进游标的主题数' } }, ['cleared']),
+      http: ['POST', '/api/topics/read'],
+      run({ scope, id }) {
+        if (scope === 'all') {
+          if (id !== undefined) throw new ArgsError('清除全部未读计数时不能指定主题');
+        } else {
+          if (!id) throw new ArgsError('请指定主题');
+          if (requireTopic(topics, id).archivedAt !== null) throw new HttpError(409, '主题已归档');
+        }
+        const ids = topics.scopeIds(id ?? '', scope).filter((key) => topics.get(key)?.archivedAt === null);
+        return { cleared: delivery.clearOwnerUnread(new Set(ids)) };
+      },
+    }));
+
+    ctx.effect(entry.op({
       name: 'channel.read', about: '推进机主的频道已读位置，或只把指定的收件箱消息标为已读。',
       input: object({ id: topicId, messageId: { type: ['string', 'array', 'null'], items: { type: 'string' }, description: '消息编号或编号列表，空值推进普通频道游标' } }, ['id']), http: ['POST', '/api/topics/:id/read'],
       run({ id, messageId }) {

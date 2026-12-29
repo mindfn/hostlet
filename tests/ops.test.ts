@@ -542,6 +542,7 @@ test('channel, instances and files declare the console routes and member access'
     'POST /api/topics/{id}/stop': ['channel.stop', 'approve'],
     'POST /api/topics/{id}/read-now': ['channel.read_now', null],
     'POST /api/topics/{id}/read': ['channel.read', null],
+    'POST /api/topics/read': ['channel.clear_unread', null],
     'GET /api/drafts': ['channel.drafts', null],
     'GET /api/topics/{id}/drafts': ['channel.drafts_topic', null],
     'GET /api/topics/{id}/draft': ['channel.draft', null],

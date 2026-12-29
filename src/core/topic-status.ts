@@ -50,10 +50,13 @@ export function makeTopicStatus(ctx: Ctx, pathOf: (id: string, includeDeleted?: 
     }
     return data;
   }
-  function set(kind: string, id: string, value: TopicMetric) {
-    const path = pathOf(id);
-    if (!path.length) return;
-    publish([{ type: 'set', path: keys(path), group: groupOf(path.at(-1)!), values: { [kind]: value } }]);
+  function set(kind: string, ids: string | readonly string[], value: TopicMetric) {
+    const operations: StatusSet[] = [];
+    for (const id of typeof ids === 'string' ? [ids] : ids) {
+      const path = pathOf(id);
+      if (path.length) operations.push({ type: 'set', path: keys(path), group: groupOf(path.at(-1)!), values: { [kind]: value } });
+    }
+    publish(operations);
   }
   return {
     version,
