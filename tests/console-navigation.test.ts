@@ -22439,6 +22439,9 @@ test('touch devices do not expose hover-reveal rules that cause iOS Safari doubl
 
   assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-end > \.lr-acts/);
   assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.nav-row:hover \.nav-pin/);
+  const touch = hoverCss.split('@media (hover: none) {')[1].split('\n}')[0];
+  assert.match(touch, /\.lr\.click > \.lr-head > \.lr-aside > \.lr-acts\.swap\s*\{[^}]*grid-column: 2;[^}]*visibility: visible/, 'touch menus must be reachable before activating a row');
+  assert.match(touch, /\.lr\.click > \.lr-head > \.lr-aside > \.swap-d\s*\{[^}]*opacity: 1/, 'the count and mentions stay visible beside the menu');
   const hoverUnconditional = stripHoverOnly(hoverCss);
   assert.doesNotMatch(hoverUnconditional, /\.lr-head:hover/, 'lr-head:hover reveal must stay inside @media (hover: hover)');
   assert.doesNotMatch(hoverUnconditional, /\.nav-row:hover/, 'nav-row:hover reveal must stay inside @media (hover: hover)');
