@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { mentions } from '../console/sdk-browser/mentions.mjs';
 import { findMentions } from '../src/core/mentions.ts';
+import { migrate, pendingMigrations, SCHEMA_VERSION } from '../src/core/migrations.ts';
 import type { ExternalChannel, ExternalParticipant, Plugin } from '../src/sdk/index.ts';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
 
@@ -112,34 +113,83 @@ test('one invoke per plugin and message, pending is handed off, failures survive
   assert.deepEqual(next.messages.page(topicId).map(m => m.id), [id]);
 });
 
-test('cutover locks the home, backs up the exact member file, preserves history and can be rerun', () => {
-  const home = testDirectory('cutover-');
-  const file = join(home, 'plugin-members.json');
-  const local = { id: 'im', identity: { name: 'local' } };
-  const original = JSON.stringify([local, { id: 'desk:1', identity: { external: true } }]);
+test('v7 previews a v6 home without writing, then upgrades external identities and delivery receipts once on startup', async () => {
+  const t = await testHost(undefined, [{ name: 'desk', start(ctx) {
+    ctx.get('members').registerChannel(ctx, { members: () => [peer('desk:1', 'peer')], async invoke() {} });
+  } }]);
+  const topicId = t.topics.create({ title: 'Before upgrade' }).id;
+  const { message } = t.a2a.send({ topicId, from: owner, targets: ['desk:1'], content: 'already delivered' });
+  const receipt = (db: DatabaseSync) => db.prepare('SELECT * FROM a2a_addressed WHERE message_id = ?').get(message.id)!;
+  await until(() => receipt(t.host.runtime.get('store').db).read_at != null, 'delivered receipt');
+  await t.close(true);
+
+  const root = t.home, topicsDir = join(root, 'topics');
+  const file = join(root, 'plugin-members.json'), database = join(root, 'hostlet.db');
+  const history = join(topicsDir, topicId, 'channel.jsonl'), bytes = readFileSync(history);
+  const local = { id: 'desk:local', identity: { name: 'Local', handle: 'local', external: false }, receives: false };
+  const keep = [...JSON.parse(readFileSync(file, 'utf8')), local];
+  const original = JSON.stringify([...keep, { id: 'desk:1', identity: { external: true } }, { id: 'desk:2', external: true }]);
   writeFileSync(file, original);
-  writeFileSync(join(home, 'channel.jsonl'), 'untouched\n');
-  const db = new DatabaseSync(join(home, 'hostlet.db'));
-  db.exec("CREATE TABLE a2a_addressed(message_id TEXT); INSERT INTO a2a_addressed VALUES ('old')");
-  db.close();
-  const run = (...args: string[]) => spawnSync(process.execPath, ['scripts/clean-external-members.mjs', '--home', home, ...args], { encoding: 'utf8' });
-  assert.equal(run().status, 0);
-  const lock = new DatabaseSync(join(home, '.hostlet.lock'));
-  lock.exec('PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE;');
-  try { assert.notEqual(run('--apply').status, 0); } finally { lock.close(); }
+  const old = new DatabaseSync(database);
+  old.exec('ALTER TABLE a2a_addressed DROP COLUMN delivery_error; PRAGMA user_version = 6');
+  const before = receipt(old);
+  old.close();
+
+  const image = readFileSync(database);
+  const steps = pendingMigrations({ root, topicsDir });
+  const check = spawnSync(process.execPath, ['--conditions=source', 'src/main.ts', '--home', root, '--check'], { encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(steps.length, 2);
+  for (const step of steps) assert.ok(check.stdout.includes(step), check.stdout);
+  assert.deepEqual(readFileSync(database), image);
+  assert.deepEqual(readFileSync(history), bytes);
   assert.equal(readFileSync(file, 'utf8'), original);
-  for (let i = 0; i < 2; i++) {
-    const result = run('--apply');
-    assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(join(root, 'backups')), false);
+
+  const backups = () => readdirSync(join(root, 'backups')).filter(name => name.startsWith(`migration-v${SCHEMA_VERSION}-`));
+  for (let start = 0; start < 2; start++) {
+    const next = await testHost(root);
+    try {
+      const db = next.host.runtime.get('store').db;
+      assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, SCHEMA_VERSION);
+      assert.deepEqual({ ...receipt(db) }, { ...before, delivery_error: null });
+      assert.deepEqual(next.members.list().filter(m => m.id.startsWith('desk:')).map(m => m.id), [local.id]);
+      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), keep);
+      assert.deepEqual(readFileSync(history), bytes);
+    } finally { await next.close(true); }
+    assert.deepEqual(pendingMigrations({ root, topicsDir }), []);
+    assert.equal(backups().length, 1);
   }
-  const backups = readdirSync(home).filter(s => s.startsWith('backup-'));
-  assert.equal(backups.length, 1);
-  assert.equal(readFileSync(join(home, backups[0]!, 'plugin-members.json'), 'utf8'), original);
-  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), [local]);
-  assert.equal(readFileSync(join(home, 'channel.jsonl'), 'utf8'), 'untouched\n');
-  const updated = new DatabaseSync(join(home, 'hostlet.db'));
-  assert.equal(updated.prepare("SELECT delivery_error FROM a2a_addressed WHERE message_id='old'").get()?.delivery_error, null);
-  updated.close();
+  const backup = join(root, 'backups', backups()[0]!, 'home');
+  assert.equal(readFileSync(join(backup, 'plugin-members.json'), 'utf8'), original);
+  const copy = new DatabaseSync(join(backup, 'hostlet.db'), { readOnly: true });
+  try {
+    assert.equal(copy.prepare('PRAGMA user_version').get()?.user_version, 6);
+    assert.deepEqual(receipt(copy), before);
+  } finally { copy.close(); }
+});
+
+test('v7 skips an absent delivery table or a column already added, without copying the database', () => {
+  for (const ready of [false, true]) {
+    const root = testDirectory('partial-v7-'), topicsDir = join(root, 'topics');
+    const db = new DatabaseSync(join(root, 'hostlet.db'));
+    db.exec('PRAGMA user_version = 6');
+    if (ready) db.exec("CREATE TABLE a2a_addressed(delivery_error TEXT); INSERT INTO a2a_addressed VALUES ('offline')");
+    db.close();
+    const file = join(root, 'plugin-members.json');
+    const original = '[{"id":"local","identity":{"name":"Local"}}]';
+    writeFileSync(file, original);
+    assert.deepEqual(pendingMigrations({ root, topicsDir }), []);
+    migrate({ root, topicsDir });
+    assert.equal(readFileSync(file, 'utf8'), original);
+    assert.equal(existsSync(join(root, 'backups')), false);
+    const current = new DatabaseSync(join(root, 'hostlet.db'), { readOnly: true });
+    try {
+      assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, SCHEMA_VERSION);
+      if (ready) assert.equal(current.prepare('SELECT delivery_error FROM a2a_addressed').get()?.delivery_error, 'offline');
+      else assert.deepEqual(current.prepare('PRAGMA table_info(a2a_addressed)').all(), []);
+    } finally { current.close(); }
+  }
 });
 
 test('active read-only authors route replies through the topic, but a missing author never falls back', async (suite) => {

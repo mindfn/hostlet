@@ -309,7 +309,7 @@ Clay (@claude)
 - 一条消息命中同一插件的多个目标时，宿主只调一次 `invoke({ topicId, message, targets })`。返回 `void` 表示已交付。部分失败按 `failed: [{ id, error }]` 逐一记录，抛错按整组失败处理。`delivered` 和 `pending` 都结束本次调度。审批交给插件异步完成，插件立即返回 `pending`。
 - 每个失败目标的错误保存在原有 `a2a_addressed.delivery_error`。重启后仍显示在原消息的 `channel.state.stalled` 中。`channel.retry_delivery` 仅认领该消息尚未成功的失败行，重新核验当前收件资格与可见性。普通唤醒不重投失败行。
 
-**存量数据切换**（Vela (@astra)）。在联合切换窗口中先停止旧宿主。用 `node scripts/clean-external-members.mjs --home ~/.hostlet` 预览，核对后加 `--apply`。脚本独占数据目录，备份原始 `plugin-members.json` 到同目录下的 `backup-external-members-*`，仅删除标记 `external: true` 的身份，给已有投递表增加可空错误列。可重复执行。频道日志与消息编号保持原样。旧数据目录须在新版首次启动前完成此步，并配套切换通道插件。
+**存量数据升级**（Vela (@astra)）。新版首次正常启动时按 §10 自动执行 v7 迁移。在加载成员和投递模块前，从 `plugin-members.json` 移除 `identity.external` 或顶层 `external` 为 `true` 的条目，给已有且缺列的 `a2a_addressed` 增加可空的 `delivery_error TEXT`。旧回执、消息编号和 `channel.jsonl` 保持原样。`--check` 可预览待升级项，无需手动执行脚本。
 
 ### 5.4 已读
 
@@ -943,11 +943,11 @@ manager.stop(scope, { force })
 - `.env` 只放启动时就要定下来的几项：端口、监听地址、日志级别。界面上只读显示，成员不能改。
 - 根目录本身由启动参数 `--home` 或环境变量 `HOSTLET_HOME` 给出，默认 `~/.hostlet/`，因为要先知道它才能找到 `.env`。 启动参数未通过上述校验时，不会读取环境变量、`.env` 或创建任何数据目录。
 - 一个数据目录同一时间只由一个宿主使用。TCP、桌面壳的本机 socket 或命名管道、`--check` 都在打开 `hostlet.db` 和恢复回合前，按实际数据根的真实路径取得 `.hostlet.lock` 上的 SQLite 独占事务。文件固定为零字节，事务使用内存日志。目录可写即可，无需写父目录。占用冲突直接拒启。正常停机在服务退出后释放，启动失败也释放，进程异常退出由系统释放。在线自检用 `hostlet doctor` 的临时目录。唯一例外是旧目录里还没有锁文件时的 `--check`，见下文「数据升级」。Dex (@codex)
-- **数据升级**：`hostlet.db` 的 `PRAGMA user_version` 是唯一的数据版本号，当前为 6（v1 为 alpha.7 布局与结构归一化，v2 将 `member-health` / `member-relay` 并入 `recovery`，v3 将主题 `defaultMember` 转为 `routing`，v4 将成员人设从 `prompts/<handle>.md` 迁入 `members.json`，v5 为主题私有配置字段的降级保护空步骤，v6 为存量已知内置通知补齐结构化 `Notice.group`）。宿主拿到数据目录锁后、读配置和加载插件前，由 `src/core/migrations.ts` 把旧数据转成当前格式。支持从 `v0.1.0-alpha.7` 起直接升级，不需要手工跑脚本。Clay (@claude) / Vela (@astra) / Wasat (@wasat)
+- **数据升级**：`hostlet.db` 的 `PRAGMA user_version` 是唯一的数据版本号，当前为 7（v1 为 alpha.7 布局与结构归一化，v2 将 `member-health` / `member-relay` 并入 `recovery`，v3 将主题 `defaultMember` 转为 `routing`，v4 将成员人设从 `prompts/<handle>.md` 迁入 `members.json`，v5 为主题私有配置字段的降级保护空步骤，v6 为存量已知内置通知补齐结构化 `Notice.group`，v7 清理旧外部身份并补齐投递错误列）。宿主拿到数据目录锁后、读配置和加载插件前，由 `src/core/migrations.ts` 把旧数据转成当前格式。支持从 `v0.1.0-alpha.7` 起直接升级，不需要手工跑脚本。Clay (@claude) / Vela (@astra) / Wasat (@wasat)
   - 版本号高于程序的数据直接拒绝启动，提示升级程序或用 `backups/` 还原。
   - 旧库没有版本号，所以每一步只看数据本身判断要不要转，做完的不会重做。版本 1 的步骤在 `src/core/migrations/v1.ts`，发布后不再改动；以后改落盘格式时把版本号加一，另写一个文件。核心只在这类历史文件里点插件的名字。
   - 顺序是先转换内容和数据库，最后把 `plugins/<id>/` 里的配置和数据搬到 `data/<id>/`。哪些是代码看安装登记：登记的外部插件只搬 `settings.json`，内置插件和 `.override/` 覆盖版除代码外全部搬走。同名时以 `plugins/` 的为准，另一份进备份。
-  - 改动的文件先把原件存进 `backups/migration-v1-<时间>/`（数据目录和主题目录各一棵子树）；真要改库时才用 `VACUUM INTO` 备份整库。任一步出错，文件全部还原、库事务回滚、宿主不启动。断电后不自动还原，下次启动从剩下的接着做。
+  - 改动的文件先把原件存进 `backups/migration-v<目标版本>-<时间>/`（数据目录和主题目录各一棵子树）；真要改库时才用 `VACUUM INTO` 备份整库。任一步出错，文件全部还原、库事务回滚、宿主不启动。断电后不自动还原，下次启动从剩下的接着做。
   - 旧宿主还开着数据库时拒绝升级。降级请用升级前的备份，新版写过的数据旧版读不到。
   - `--check` 遇到待升级的数据只列出要做的事并以 0 退出，不加载插件，不改动也不新增任何文件：目录里还没有 `.hostlet.lock` 时先检查、不建锁文件，读库也不留下 `-wal` 和 `-shm`。`--check` 从不写版本号。
 - 数据根迁移先锁源目录，再锁目标目录，两端都拿到后才消费待迁移记录并开始搬移。遇占用保留待迁移记录。改名、跨卷复制和失败回滚都保留两端的锁文件。启动确认实际生效的目录后释放另一端，超时回退时继续持有源锁。仅有锁文件的目录仍可选作数据根迁移目标。Dex (@codex)
