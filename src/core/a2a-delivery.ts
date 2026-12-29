@@ -1547,6 +1547,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         channelUpdated(topicId);
       }
     },
+    clearOwnerUnread(ids: ReadonlySet<string>) {
+      const changed = store.tx(() => {
+        const unread = [...unreadCounts(OWNER_ID, ids).keys()];
+        for (const id of unread) setCursor(id, OWNER_ID, messages.lastSeq(id));
+        return unread;
+      });
+      // Only the navigation counts changed. Addressed deliveries and channel subscriptions stay untouched.
+      topics.status.set('unread', changed, 0);
+      return changed.length;
+    },
     ...methods,
     unreadCounts,
     get handoffs() { return handoffs; },

@@ -929,6 +929,9 @@
      "pin": "置顶",
      "unpin": "取消置顶",
      "unreadTip": "{0} 条未读消息",
+     "clearAllUnread": "清除全部未读计数",
+     "clearUnread": "清除本主题未读计数",
+     "clearSubtreeUnread": "清除本主题及子主题未读计数",
      "expandBranch": "全部展开",
      "retry": "重试加载",
      "otherRunners": "另有 {0} 位成员在跑",
@@ -2465,6 +2468,9 @@
      "pin": "Pin",
      "unpin": "Unpin",
      "unreadTip": "{0} unread message(s)",
+     "clearAllUnread": "Clear all unread counts",
+     "clearUnread": "Clear this topic’s unread count",
+     "clearSubtreeUnread": "Clear unread counts for this topic and its subtopics",
      "expandBranch": "Expand all",
      "retry": "Retry loading",
      "otherRunners": "{0} more running",
@@ -3428,6 +3434,24 @@
        "when": "@dir"
       },
       {
+       "label": "t:hl.nav.clearUnread",
+       "act": "hlClearUnread",
+       "args": {
+        "scope": "topic",
+        "id": "@id"
+       },
+       "when": "@canClearUnread"
+      },
+      {
+       "label": "t:hl.nav.clearSubtreeUnread",
+       "act": "hlClearUnread",
+       "args": {
+        "scope": "subtree",
+        "id": "@id"
+       },
+       "when": "@canClearSubtree"
+      },
+      {
        "label": "t:hl.pdl.s130",
        "act": "hlSubNew",
        "args": {
@@ -4030,6 +4054,14 @@
           "label": "t:hl.pdl.s076",
           "act": "hlTopicLocate",
           "when": "!$.locateDisabled"
+         },
+         {
+          "label": "t:hl.nav.clearAllUnread",
+          "act": "hlClearUnread",
+          "args": {
+           "scope": "all"
+          },
+          "when": "$.hasTreeUnread"
          },
          {
           "label": "t:hl.pdl.s237",

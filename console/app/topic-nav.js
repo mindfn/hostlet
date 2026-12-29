@@ -308,6 +308,11 @@ function hlNavTreePatched(tree) {
 }
 
 function hlNavListen(es) {
+  function statusApplied() {
+    HL_NAV_VER.set('hasTreeUnread', HL_NAV.state.totals([], 'tree').unread > 0);
+    hlReadViewed();
+    hlDrawSoon();
+  }
   es.addEventListener('topic.status_ready', function (event) {
     const ready = JSON.parse(event.data);
     const reconnecting = !!HL_NAV.epoch;
@@ -343,8 +348,7 @@ function hlNavListen(es) {
       HL_NAV.stateSeq = seq;
       HL_NAV.pendingState = null;
       HL_NAV_ROW.touchAll();
-      hlReadViewed();
-      hlDrawSoon();
+      statusApplied();
     }, function (error) {
       if (HL_NAV.pendingState !== loading) return;
       hlFail(error);
@@ -361,8 +365,7 @@ function hlNavListen(es) {
     HL_NAV.stateSeq = update.seq;
     affected.ids.forEach(hlNavTouch);
     if (affected.archive) hlNavTouch(HL_ARCHIVE_NODE);
-    hlReadViewed();
-    hlDrawSoon();
+    statusApplied();
   });
 }
 
