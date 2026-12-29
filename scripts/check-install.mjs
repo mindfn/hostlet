@@ -59,6 +59,8 @@ try {
   const address = (start) => until(() => [...output.matchAll(/hostlet is running at (http:\/\/127\.0\.0\.1:\d+)/g)][start]?.[1], 'host startup');
   const url = await address(0);
   assert.equal((await fetch(url)).status, 200);
+  const build = (await (await fetch(url + '/api/plugins/plans')).json()).code;
+  assert.match(build, /^build-[a-f0-9]{32}$/);
   const post = (path, input) => fetch(url + path, { method: 'POST',
     headers: { origin: url, 'content-type': 'application/json' }, body: JSON.stringify(input) });
   const topics = await post('/api/topics', { title: 'Installed package' });
@@ -75,6 +77,7 @@ try {
   const choose = await post('/api/host/restart/choose', { choice: 'now' });
   assert.equal(choose.status, 200, await choose.text());
   const next = await address(1);
+  assert.equal((await (await fetch(next + '/api/plugins/plans')).json()).code, build);
   assert.match(output, /\[keeper\] the host asked to be started again/);
   const receipt = await until(async () => {
     const notices = await (await fetch(next + '/api/notices')).json();

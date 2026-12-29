@@ -384,6 +384,55 @@ test('the built SDK serves its public contract over HTTP and in process, with us
   }
 });
 
+test('installed plans track the boot build separately from each reloaded built-in', async (t) => {
+  const marker = join(project, 'dist', 'build-id');
+  const original = readFileSync(marker, 'utf8');
+  const build = original.trim();
+  assert.match(build, /^build-[a-f0-9]{32}$/);
+  const { startHost } = await import(pathToFileURL(join(project, 'dist', 'main.js')).href) as typeof import('../src/main.ts');
+  const host = await startHost(['--home', join(sandbox, 'plans-home')]);
+  t.after(() => host.stop());
+  t.after(() => writeFileSync(marker, original));
+  assert.deepEqual(host.problems, []);
+  assert.equal(host.home.codeCommit, undefined);
+  assert.equal(host.home.codeId, build);
+  const { runtime, url } = host;
+  runtime.get('a2a').hold(true);
+  const entry = runtime.get('entry');
+  const ann = runtime.get('members').save({ name: 'Ann', handle: 'ann', adapter: 'codex' });
+  const { id: topic } = runtime.get('topics').create({ title: 'Deployment', summary: 'Delivery' });
+  const acceptance = [{ host: url }, { host: url, plugin: 'schedule' }].map((target, i) =>
+    ({ entry: 'app', action: 'open', result: 'ready ' + i, by: 'owner', target }));
+  const { id } = await entry.invoke('plans.note', { title: 'Build', topic, doc: { resource: `res:topic/${topic}/summary.md` }, acceptance }) as { id: string };
+  await entry.invoke('plans.start', { id, topic, member: ann.id });
+  await entry.invoke('plans.set', { id, waiting: { on: 'owner', why: 'Check deployment' } });
+  const card = () => runtime.get('cards').pending({ topicId: topic }).flatMap((m) => m.parts).find(
+    (p) => p.type === 'card' && p.kind === 'approval.plan-acceptance' && p.data?.plan === id);
+  const versions = () => {
+    const p = card();
+    return p?.type === 'card' ? p.data?.versions : undefined;
+  };
+  assert.deepEqual(await waitFor(versions, Array.isArray, 'deployment card'), [build, `host@${build}`]);
+  const reload = () => entry.invoke('host.plugin_reload', { name: 'schedule' });
+  const changed = 'build-' + '1'.repeat(32);
+  writeFileSync(marker, changed);
+  assert.deepEqual(versions(), [build, `host@${build}`]);
+  await reload();
+  assert.deepEqual(await waitFor(versions, (v) => Array.isArray(v) && v[1] === `host@${changed}`, 'updated plugin'), [build, `host@${changed}`]);
+  for (const invalid of ['abcdef01', undefined]) {
+    if (invalid) writeFileSync(marker, invalid);
+    else rmSync(marker);
+    await reload();
+    const plugins = await entry.invoke('host.plugins', {}) as { name: string; code?: string }[];
+    assert.equal(plugins.find((p) => p.name === 'schedule')!.code, undefined);
+    await waitFor(card, (p) => !p, 'unknown build retracts the card');
+  }
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'disable' });
+  writeFileSync(marker, original);
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'enable' });
+  assert.deepEqual(await waitFor(versions, Array.isArray, 're-enabled plugin'), [build, `host@${build}`]);
+});
+
 type PluginState = { name: string; state: string };
 type ConsolePdl = {
   ns?: string;

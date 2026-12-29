@@ -60,6 +60,8 @@ export interface Home {
   /** Host code actually loaded, independent of the data root and plugin installation directories. */
   readonly codeRoot: string;
   readonly codeMode: 'source' | 'package';
+  /** Startup revision: the source commit or the installed build ID. A package version alone cannot identify a build. */
+  readonly codeId?: string;
   /** The data root. Host runtime state lives under it. */
   root: string;
   /** Bootstrap root from `--home` / `HOSTLET_HOME` / default `~/.hostlet` before following `.env` `HOSTLET_HOME`. */
@@ -782,12 +784,23 @@ export async function prepareHome(argv: readonly string[] = process.argv.slice(2
 
 // Both src/core/home.ts and dist/core/home.js live two directories below the host root.
 const codeRoot = resolve(fileURLToPath(new URL('../../', import.meta.url)));
+const codeMode = import.meta.filename.endsWith('.ts') ? 'source' : 'package';
+
+/** Shared by startup and subsequent reads of bundled code. Never interpret a malformed ID as a Git commit. */
+export function readPackageBuildId(root: string): string | undefined {
+  try {
+    const id = readFileSync(join(root, 'dist', 'build-id'), 'utf8').trim();
+    return /^build-[0-9a-f]{32}$/.test(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Read with the startup modules, before a data migration can wait on I/O. */
 function readBootCode(): Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVersion'> {
   const packageJson = JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')) as { version?: unknown };
   const codeVersion = typeof packageJson.version === 'string' && packageJson.version.trim() ? packageJson.version.trim() : undefined;
-  if (!existsSync(join(codeRoot, '.git'))) {
+  if (codeMode === 'package' || !existsSync(join(codeRoot, '.git'))) {
     return { codeVersion };
   }
   const git = (...args: string[]) => runCommandSync('git', ['--no-optional-locks', '-C', codeRoot, ...args], {
@@ -803,6 +816,7 @@ function readBootCode(): Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVers
   return boot;
 }
 const bootCode = readBootCode();
+const codeId = codeMode === 'package' ? readPackageBuildId(codeRoot) : bootCode.codeCommit;
 
 /** `--home <dir>` wins over `HOSTLET_HOME`; the default is `~/.hostlet`. */
 export function openHome(argv: readonly string[] = process.argv.slice(2), migrations: readonly MigrationOutcome[] = []): Home {
@@ -849,7 +863,8 @@ function openResolvedHome(roots: ReturnType<typeof resolveRoots>, migrations: re
 
   return {
     codeRoot,
-    codeMode: import.meta.filename.endsWith('.ts') ? 'source' : 'package',
+    codeMode,
+    codeId,
     root,
     bootstrapRoot,
     topicsDir,

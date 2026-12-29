@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,3 +29,5 @@ try {
 }
 cpSync(source, dist, { recursive: true, filter: (path) => !path.endsWith('.ts') });
 execFileSync(process.execPath, ['scripts/gen-sdk.mjs'], { cwd: root, stdio: 'inherit' });
+// Issue one identity per finished build, shared by every installation of this tarball.
+writeFileSync(join(dist, 'build-id'), `build-${randomBytes(16).toString('hex')}\n`);

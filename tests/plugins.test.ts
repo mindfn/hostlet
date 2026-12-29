@@ -1154,7 +1154,7 @@ test('bundled packages share configuration, persistence and reloading with insta
   assert.deepEqual(JSON.parse(readFileSync(secret, 'utf8')), { token });
   assertPrivateFile(secret);
   await reloaded;
-  assert.equal((await get('/' + id)).code?.split('+changes@')[0], home.codeCommit ?? home.codeVersion, 'reload reads the current code from disk');
+  assert.equal((await get('/' + id)).code?.split('+changes@')[0], home.codeId, 'reload reads the current code from disk');
   const running = await state();
   assert.deepEqual([running.dir, running.endpoint, running.settings.targets, running.configured, running.revision],
     [dir, endpoint, targets, true, 2]);

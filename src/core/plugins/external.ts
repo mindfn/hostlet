@@ -7,7 +7,7 @@ import { canonicalPath, removePath, renamePath, runCommandSync } from '#platform
 import { extractPluginArchive, PLUGIN_ARCHIVE_LIMIT } from '../archive.ts';
 import { writeDocuments } from '../documents.ts';
 import { ArgsError, HttpError, sendUserFile, type Caller } from '../entry.ts';
-import { isSubpath, type Home } from '../home.ts';
+import { isSubpath, readPackageBuildId, type Home } from '../home.ts';
 import { object } from '../ops.ts';
 import { errorText, log, readJson } from '../util.ts';
 import type { Disposer, Plugin, PluginInfo, Runtime } from '../../runtime/runtime.ts';
@@ -60,7 +60,7 @@ interface Installation {
 
 type PluginSummary = PluginInfo & Partial<Omit<InstalledPlugin, 'id' | 'codeDir'>> & {
   external?: true; overrides?: 'builtin'; overrideStale?: true; overrideWarning?: string; hasConfig?: boolean; foundation?: true; implements?: string[]; enabled: boolean;
-  /** For a built-in plugin: the commit of the code it was last read from. */
+  /** For a built-in plugin: the commit or package build its running instance was read from. */
   code?: string };
 
 function applyManifest(info: PluginSummary, manifest?: PluginManifest): PluginSummary {
@@ -77,7 +77,6 @@ function applyManifest(info: PluginSummary, manifest?: PluginManifest): PluginSu
 }
 
 const builtinRoot = fileURLToPath(new URL('../../plugins/', import.meta.url));
-const codeRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
 function declaredHostlet(dir: string, pkg: PluginPackage): string | undefined {
   const identity = readJson<{ engines?: { hostlet?: unknown } }>(join(dir, 'package.json'), {});
@@ -354,15 +353,15 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
 
   /**
    * The code of the built-in plugin instance that runs now: set when an instance read from that code starts. The first
-   * read is the code the process started from; a later read takes the commit on disk at that moment (marked when the
-   * working tree had other changes too), and is unknown (null) when it cannot be told.
+   * read uses the startup revision. A later read takes the package build or source revision then on disk.
+   * A recorded null means unknown and must not fall back to the startup revision.
    */
   const loadedCode = new Map<string, string | null>();
-  const coreCommitNow = (): string | undefined => {
-    if (!existsSync(join(codeRoot, '.git'))) return JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version;
+  const hasCheckout = () => home.codeMode === 'source' && existsSync(join(home.codeRoot, '.git'));
+  const gitCommitNow = (): string | undefined => {
     try {
       const git = (...args: string[]) => runCommandSync('git', ['--no-optional-locks', ...args], {
-        cwd: codeRoot, env: process.env, timeout: 10_000,
+        cwd: home.codeRoot, env: process.env, timeout: 10_000,
       }).stdout.trim();
       const head = git('rev-parse', '--short', 'HEAD');
       return head && `${head}${git('status', '--porcelain') ? '+changes' : ''}`;
@@ -371,7 +370,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     }
   };
   const codeNow = () => {
-    const commit = coreCommitNow();
+    if (home.codeMode === 'package') return readPackageBuildId(home.codeRoot);
+    if (!hasCheckout()) return;
+    const commit = gitCommitNow();
     return commit?.includes('+changes') ? commit.replace('+changes', `+changes@${Date.now()}`) : commit;
   };
 
@@ -411,7 +412,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const baseInfo: PluginInfo = { ...info, ...(icon ? { icon } : {}) };
     if (!icon) delete baseInfo.icon;
     if (!item || item.record.source.kind === 'builtin') {
-      const code = loadedCode.has(name) ? loadedCode.get(name) : home.codeCommit;
+      const code = loadedCode.has(name) ? loadedCode.get(name) : home.codeId;
       return { ...applyManifest({ ...baseInfo, enabled, ...(code ? { code } : {}) }, manifest), hasConfig: config().hasVisibleConfig(`plugin:${name}`) };
     }
     const { version, source, installedAt, updatedAt } = item.record;
@@ -452,7 +453,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     let reads = 0;
     const read = async (pkg = readPluginPackage(dir, groups)): Promise<Plugin> => {
       // The code this read takes (told before reading), recorded for the instance that starts from it, and only then.
-      const code = source.kind !== 'builtin' ? null : reads++ === 0 && boot ? home.codeCommit ?? null : codeNow() ?? null;
+      const code = source.kind !== 'builtin' ? null : reads++ === 0 && boot ? home.codeId ?? null : codeNow() ?? null;
       const plugin = await readOnce(pkg);
       if (source.kind !== 'builtin') return plugin;
       return { ...plugin, stop: plugin.stop?.bind(plugin), async start(ctx) {
@@ -1763,7 +1764,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       }));
       const coreStatus = async () => {
         const running = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : home.codeVersion;
-        const disk = coreCommitNow();
+        const disk = hasCheckout() ? gitCommitNow() : JSON.parse(readFileSync(join(home.codeRoot, 'package.json'), 'utf8')).version;
         return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk ?? '未知'}。`;
       };
       ctx.effect(entry.op({

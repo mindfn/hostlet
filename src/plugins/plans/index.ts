@@ -40,7 +40,7 @@ import {
 import { migratePlansV2OnStart } from './migrate.ts';
 import { answeredBlockedWait, blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planMentions, planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
-import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
+import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CLEAN_COMMIT, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
 import { PlanLedger, readBookFile } from './ledger.ts';
 import {
   checkIntervalMs,
@@ -61,8 +61,6 @@ import {
 } from './external-check.ts';
 export { isExternalWaiting, isMemberWaiting };
 export type { ExternalWaiting, MemberWaiting, Waiting };
-
-const CLEAN_COMMIT = /^[0-9a-f]{7,40}$/;
 
 const stepKinds = ['noted', 'started', 'done', 'dropped', 'reopened', 'retitled', 'moved', 'mentioned', 'suspended', 'resumed', 'waiting', 'continued', 'reminded', 'checked', 'acceptanceAsked', 'sourceCorrected'] as const;
 /** One thing that happened to a plan: who, when, where it was said (the address of a message) and, in words, why. */
@@ -254,14 +252,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const tr = (key: string, args?: Record<string, unknown>) => i18n.render(ltext(`plansAttention.${key}`, args));
     const attentionMs = Number(ext.config.get('stallMinutes')) * 60_000;
     ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:plans' && key === 'stallMinutes') ext.reload(); });
-    /** Where an acceptance check is made: this host, the code it started with, and this plugin's version. */
-    /**
-     * What runs on this host now, for acceptance targets: its address, its code's commit, and each started plugin's
-     * version. Read again whenever a plugin is installed, updated, reloaded or switched.
-     */
-    // The host's code is what the process started from, not what is checked out on disk now. A built-in plugin is the
-    // host's code; an external one has its own version. The console plugin serves static files directly from disk, so
-    // its version tracks the served console assets plus its loaded server plugin digest, independent of hostHome.codeCommit.
+    // Deployment targets follow the process's startup revision and each plugin's last successful load.
     const repoDir = fileURLToPath(new URL('../../..', import.meta.url));
     const hasGitRepo = existsSync(join(repoDir, '.git'));
     const ancestorsByTip = new Map<string, Map<string, string[]>>();
@@ -315,7 +306,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       ancestryCache.set(key, ancestor);
       return ancestor;
     };
-    const running: Running = { host: entry.url, ...(hostHome.codeCommit ? { commit: hostHome.codeCommit } : {}), plugins: {}, isAncestor };
+    const running: Running = { host: entry.url, commit: hostHome.codeId, plugins: {}, isAncestor };
     let runningEpoch = 0;
     const bumpRunning = () => { runningEpoch++; };
     const localConsoleAssetsDir = fileURLToPath(new URL('../../../console', import.meta.url));
@@ -396,8 +387,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           consoleServerHash = undefined;
           stopConsoleWatcher();
         }
-        // A built-in plugin is the host's code as it was last read (the start commit until it is reloaded); an external
-        // one has its own version; console tracks its live served assets independently of hostHome.codeCommit.
+        // Built-ins report the revision they loaded. External plugins use their own versions and console tracks live assets.
         const plugins: Record<string, string | undefined> = {};
         const cleanTips = new Set<string>();
         if (running.commit && CLEAN_COMMIT.test(running.commit)) cleanTips.add(running.commit);
