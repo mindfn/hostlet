@@ -18505,7 +18505,8 @@ test('approvals page separates approval exceptions into a bounded searchable two
   assert.equal(sections[0].actions[0].act, 'hlApprovalRuleAdd');
   const rulesList = sections[0].blocks[0];
   assert.equal(rulesList.type, 'list');
-  assert.equal(rulesList.rows, 8);
+  assert.equal(rulesList.scroll, true);
+  assert.equal(rulesList.rows, undefined);
   assert.equal(rulesList.searchable, true);
   assert.deepEqual(rulesList.pagination, { mode: 'pages' });
   assert.equal(rulesList.row.layout, 'two');
@@ -18684,10 +18685,16 @@ test('approvals list groups by op, keeps original edit/delete indices, hides raw
     return PDL_BLOCKS.list(block, root, root);
   })()`);
 
-  // Render list block via PDL: bounded 8-row scrollbox, search input, and 2-page pagination.
+  // Render list block via PDL: viewport-bound independent scroll, search input, and 2-page pagination.
   const page1Html = renderList();
   assert.match(page1Html, /id="lq-hl-approval-rules"/);
-  assert.match(page1Html, /class="group lr-list scroll" data-rows style="--rows:8;--row-step:var\(--row-h\)"/);
+  assert.match(page1Html, /class="group lr-list vw-scroll scroll"[^>]*data-list="hl-approval-rules"/);
+  assert.doesNotMatch(page1Html, /data-rows/);
+  const blocksCss = read('pdl/library/css/blocks.css');
+  assert.match(blocksCss, /\.page:not\(:has\(\.vw-split\)\):has\(> \.section \+ \.section\):has\(> \.section > \.vw-scroll\)/);
+  assert.match(blocksCss, /> \.section:has\(> \.lr-list\.vw-scroll\):not\(:has\(> \.lr-list\.vw-scroll > \.lr:nth-child\(5\)\)\)/);
+  assert.match(blocksCss, /> \.section > \.lr-list\.vw-scroll:not\(:has\(> \.lr:nth-child\(5\)\)\)\s*\{\s*overflow:\s*visible;\s*overscroll-behavior:\s*auto;\s*\}/);
+  assert.match(blocksCss, /> \.section:has\(> \.lr-list\.vw-scroll > \.lr:nth-child\(5\)\)/);
   assert.match(page1Html, /class="list-pagination"/);
   assert.match(page1Html, />1 \/ 2</);
   assert.equal((page1Html.match(/data-layout="two"/g) || []).length, 20);
