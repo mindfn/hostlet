@@ -27015,6 +27015,16 @@ test('restricted messages render lock tag and data-restricted across local, list
     assert.match(html[key], /data-restricted/, `${key} carries data-restricted`);
     assert.match(html[key], /class="pdl-meta-tag"[\s\S]*data-i="lock"[\s\S]*仅本机可见/, `${key} renders lock badge`);
   }
+
+  const messageCss = read('pdl/library/css/message.css');
+  assert.match(messageCss, /\.stream-message\[data-restricted\] \.msg-head \.pdl-meta-tag\s*\{/);
+  assert.doesNotMatch(messageCss, /\.stream-message\[data-restricted\] \.peer-bubble\b/);
+  assert.doesNotMatch(messageCss, /\.stream-message\[data-restricted\] \.user-msg\s*>\s*\.bubble\b/);
+  assert.doesNotMatch(messageCss, /\.stream-message\[data-nested\]\[data-restricted\]::before\b/);
+
+  const streamCss = read('pdl/library/css/stream.css');
+  assert.match(streamCss, /\.msg-deliv-to\s*\{[^}]*transition:\s*opacity var\(--dur-fast\) ease calc\(var\(--reveal-hold\) \+ var\(--dur-med\)\);/);
+  assert.match(streamCss, /\.msg-deliv:has\(\.cap:is\(:hover,\s*:focus-within,\s*\.tap-on\),\s*\.rstack\.tap-on \.cap\.tap-cap,\s*\.cap-pill:is\(\[data-hot\],\s*:popover-open\)\)\s*>\s*\.msg-deliv-to\s*\{\s*opacity:\s*0;\s*transition-delay:\s*0s;\s*pointer-events:\s*none;\s*\}/);
 });
 
 test('composer live routing hint, bare-@ guard, one-click local toggle, and local floor lock match core truth table', async () => {

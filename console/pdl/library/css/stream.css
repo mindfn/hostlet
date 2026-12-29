@@ -35,7 +35,8 @@
 @keyframes msg-emph { 0%, 45% { opacity: 1; } 100% { opacity: 0; } }
 /* 投递状态：正文下面一排小胶囊（约 2/3 大小），收起只露头像，悬停展开“名字 · 待投递 / 已投递” */
 .msg-deliv { display: flex; align-items: center; gap: var(--sp-xs); margin-top: var(--sp-xs); }
-.msg-deliv-to { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--fg-muted); }
+.msg-deliv-to { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--fg-muted); transition: opacity var(--dur-fast) ease calc(var(--reveal-hold) + var(--dur-med)); }
+.msg-deliv:has(.cap:is(:hover, :focus-within, .tap-on), .rstack.tap-on .cap.tap-cap, .cap-pill:is([data-hot], :popover-open)) > .msg-deliv-to { opacity: 0; transition-delay: 0s; pointer-events: none; }
 .msg-deliv.end > .msg-deliv-to { order: -1; }
 .user-msg > .msg-deliv { justify-content: flex-end; }
 /* 状态胶囊的两档：cap-sm 在消息下方（头像 s，不抢注意力），cap-m 在输入框上（头像 m）；胶囊 = 头像 + 2px 边 */

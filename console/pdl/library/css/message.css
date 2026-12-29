@@ -75,22 +75,10 @@
 .hl-thumb > img { display: block; height: calc(3 * var(--ctl-m)); max-width: calc(6 * var(--ctl-m)); object-fit: cover; }
 .hl-thumb:hover { box-shadow: 0 0 0 1.5px var(--accent); }
 
-/* Restricted messages (local-only or list-scoped): quiet lock tag and subtle surface distinction. */
+/* Restricted messages (local-only or list-scoped): quiet lock tag only; message body reuses standard layout. */
 .stream-message[data-restricted] .msg-head .pdl-meta-tag {
   padding: 0 var(--sp-xs);
   border-radius: var(--r-xs);
   background: var(--bg-field);
   color: var(--fg-muted);
-}
-.stream-message[data-restricted] .peer-bubble {
-  background: color-mix(in srgb, var(--bg-field) 50%, transparent);
-  border-radius: var(--r-m);
-  padding-block: var(--sp-xs);
-  padding-inline-end: var(--sp-l);
-}
-.stream-message[data-restricted] .user-msg > .bubble {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line-strong) 75%, transparent);
-}
-.stream-message[data-nested][data-restricted]::before {
-  background: var(--line-strong);
 }
