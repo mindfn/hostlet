@@ -28660,6 +28660,51 @@ test('reorderedParent drops delayed page-2 cursor responses, reloads 80-item bat
   assert.equal(res.ids[2], 'k01');
   assert.deepEqual(res.next, { at: 80 * 1024, id: 'k78' });
   assert.equal(res.selectedRow, 'k80', 'selected topic stays visible and intact');
+
+  // Verify responseBeforePush (old-cursor read returns new treeVersion before SSE) and newerPush (another parent bumps treeVersion mid-reload).
+  await nav.run(`(async () => {
+    const out = [];
+    for (const mode of ['responseBeforePush', 'newerPush']) {
+      const pid = 'race_' + mode;
+      const base = HL_NAV.treeVersion, v = base + 1;
+      addTopic(pid, { title: pid, parentId: null });
+      const kids = Array.from({ length: 81 }, (_, i) => addTopic(pid + '_k' + i, { title: 'K' + i, parentId: pid, order: 1800000000000 + i }));
+      kids.slice(0, 80).forEach(k => hlRememberTopic(k));
+      const page = hlNavPageAt(pid, 1);
+      Object.assign(page, { ids: kids.slice(0, 80).map(k => k.id), loaded: true, version: base, next: { at: kids[79].order, id: kids[79].id } });
+      delete page.baseVersion;
+      const seq = [kids[0], kids[80], ...kids.slice(1, 80)].map((k, i) => ({ ...k, order: (i + 1) * 1024 }));
+      let calls = 0, release;
+      hlFetch = (method, path, body) => {
+        calls++;
+        const cur = body.parents[0].cursor;
+        const items = seq.filter(x => !cur || x.order > cur.at).slice(0, 80).map(t => ({ topic: t, hasChildren: false }));
+        const last = items.at(-1)?.topic;
+        const response = {
+          epoch: 'ep1', treeVersion: Math.max(HL_NAV.treeVersion, v), ancestors: [],
+          pages: [{ parent: pid, items, next: last && last !== seq.at(-1) ? { at: last.order, id: last.id } : null }],
+        };
+        if (mode === 'newerPush' && calls === 1) return new Promise(r => { release = () => r(response); });
+        return Promise.resolve(response);
+      };
+      if (mode === 'responseBeforePush') await hlNavRead([page], true, 'tree');
+      seq.forEach(k => hlRememberTopic(k));
+      hlNavTreePatched({ topicId: kids[80].id, version: v, oldParent: pid, totalDelta: 0, archiveDelta: 0, hasChildren: false, parents: [], reorderedParent: pid });
+      if (mode === 'newerPush') {
+        hlNavTreePatched({ topicId: 'other_' + mode, version: v + 1, oldParent: '', totalDelta: 0, archiveDelta: 0, hasChildren: false, parents: [] });
+        release();
+      }
+      await new Promise(r => setTimeout(r, 40));
+      await A.hlNavMore({ parent: pid });
+      await new Promise(r => setTimeout(r, 40));
+      out.push({ mode, n: page.ids.length, stale: !!page.stale, next: page.next, second: page.ids[1] });
+    }
+    globalThis.__raceResults = out;
+  })()`);
+  const races = nav.value('__raceResults');
+  assert.deepEqual(races.map((r: any) => r.n), [81, 81], 'both responseBeforePush and newerPush preserve full 81-item pagination');
+  assert.deepEqual(races.map((r: any) => r.stale), [false, false]);
+  assert.deepEqual(races.map((r: any) => r.second), ['race_responseBeforePush_k80', 'race_newerPush_k80']);
 });
 
 test('EDGE_DRAG touch long-press consumes click before TAP_HOST, sends zero PATCH on in-place release, and cancels on swipe or Escape', async () => {

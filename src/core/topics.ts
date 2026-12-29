@@ -711,18 +711,21 @@ export function topicsPlugin(home: Home): Plugin {
               : parentChanged ? { kind: 'end' } : undefined);
         let beforeAnchor: OrderAnchor | undefined;
         let rebalanced: { topic: Topic; nextOrder: number }[] = [];
+        let reordered = false;
         if (placement) {
-          beforeAnchor = anchorOf(topic);
           const planned = planPlacement(topic, targetParent, placement);
           if (!planned.noop) {
+            beforeAnchor = anchorOf(topic);
             patch.order = planned.order;
             rebalanced = planned.rebalanced;
+            reordered = true;
           }
         }
         const before: Partial<Editable> = {};
         const after: Partial<Editable> = {};
         for (const key of Object.keys(patch) as (keyof Editable)[]) {
-          if (patch[key] === undefined || JSON.stringify(patch[key]) === JSON.stringify(topic[key])) continue;
+          if (patch[key] === undefined) continue;
+          if (!(key === 'order' && reordered) && JSON.stringify(patch[key]) === JSON.stringify(topic[key])) continue;
           (before as Record<string, unknown>)[key] = topic[key] ?? null;
           (after as Record<string, unknown>)[key] = patch[key];
         }
@@ -1268,18 +1271,15 @@ export function topicsPlugin(home: Home): Plugin {
                 } else if (pIdx >= 0) placement = { kind: 'after', id: afterId };
                 else if (nIdx >= 0) placement = { kind: 'before', id: beforeId };
                 else if (sibs.length === 0) placement = { kind: 'end' };
-                else if (isReorderOnly) throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
-                else placement = { kind: 'end' };
+                else throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
               } else if (beforeId) {
                 if (nIdx >= 0) placement = { kind: 'before', id: beforeId };
                 else if (sibs.length === 0) placement = { kind: 'end' };
-                else if (isReorderOnly) throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
-                else placement = { kind: 'end' };
+                else throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
               } else if (afterId) {
                 if (pIdx >= 0) placement = { kind: 'after', id: afterId };
                 else if (sibs.length === 0) placement = { kind: 'end' };
-                else if (isReorderOnly) throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
-                else placement = { kind: 'end' };
+                else throw new HttpError(409, '原相邻主题已不在该层级，无法可靠撤销此排序');
               } else {
                 placement = { kind: 'end' };
               }

@@ -351,6 +351,40 @@ function hlTreeDirectChildUnits(container, skipUnit, slot) {
   }
   return out;
 }
+function hlTreeReconcileParent(parentId) {
+  if (HL_TREE_DRAG) return;
+  const treeEl = document.querySelector('#hl-nav-scroll .lr-tree[data-tree="hl-tree"]');
+  if (!treeEl) return;
+  let container = null;
+  if (!parentId) container = treeEl;
+  else {
+    const pRow = hlTreeFindRow(treeEl, parentId), pUnit = pRow && hlTreeUnit(pRow);
+    container = pUnit?.querySelector(':scope > .lr-kids') || null;
+  }
+  if (!container) return;
+  const confirmedIds = hlNavRows(parentId).map(function (t) { return t.id; });
+  const unitById = new Map();
+  let tailRef = null;
+  for (const child of Array.from(container.children)) {
+    const row = child.classList.contains('lr-node') ? child.querySelector(':scope > .lr') : child.classList.contains('lr') ? child : null;
+    const id = row ? hlTreeRowId(row) : '';
+    const topic = id && hlTopic(id);
+    if (!topic || topic.archivedAt != null || topic.deletedAt != null) {
+      if (!tailRef) tailRef = child;
+      continue;
+    }
+    unitById.set(id, child);
+  }
+  const ordered = confirmedIds.map(function (id) { return unitById.get(id); }).filter(Boolean);
+  if (!ordered.length) return;
+  const current = Array.from(container.children).filter(function (c) { return ordered.includes(c); });
+  let needsFix = false;
+  for (let i = 0; i < ordered.length; i++) if (current[i] !== ordered[i]) { needsFix = true; break; }
+  if (!needsFix) return;
+  hlTreeFlip(treeEl, function () {
+    for (const unit of ordered) container.insertBefore(unit, tailRef);
+  });
+}
 onRender(function () {
   const d = HL_TREE_DRAG;
   if (!d) return;
@@ -416,7 +450,7 @@ EDGE_DRAG.push({
     origContainer.insertBefore(slot, nodeEl);
 
     let target = { mode: 'gap', parentId: origParent, depth: origDepth, anchor: null, container: origContainer, refNode: nodeEl, noop: true };
-    let overHead = null, expandTimer = 0, expandPath = '', scrollRaf = 0, lastEvent = e0;
+    let overHead = null, insideLock = null, expandTimer = 0, expandPath = '', scrollRaf = 0, lastEvent = e0;
 
     function clearOver() {
       if (overHead) { overHead.classList.remove('pdl-over'); overHead = null; }
@@ -473,6 +507,7 @@ EDGE_DRAG.push({
       target = next;
       clearOver();
       if (!next) {
+        insideLock = null;
         clearExpand();
         ghost.style.setProperty('--d', String(origDepth));
         if (slot.isConnected) hlTreeFlip(state.treeEl, function () { slot.remove(); }, state.nodeEl);
@@ -480,6 +515,13 @@ EDGE_DRAG.push({
       }
       ghost.style.setProperty('--d', String(next.depth));
       if (next.mode === 'inside') {
+        insideLock = next.band ? {
+          targetId: next.targetId,
+          top: next.band.top,
+          bottom: next.band.bottom,
+          scrollTop: next.band.scrollTop,
+          wasOpen: next.band.wasOpen,
+        } : null;
         if (slot.isConnected) hlTreeFlip(state.treeEl, function () { slot.remove(); }, state.nodeEl);
         const r = hlTreeFindRow(state.treeEl, next.targetId);
         const hEl = r?.querySelector(':scope > .lr-head');
@@ -495,6 +537,7 @@ EDGE_DRAG.push({
               expandTimer = 0; expandPath = '';
               if (HL_TREE_DRAG !== state) return;
               if (!treeFoldIsOpen('hl-tree', path)) {
+                insideLock = null;
                 foldTree({ l: 'hl-tree', p: path }, u.querySelector(':scope > .lr > .lr-head > .tw') || r);
                 if (lastEvent) updateAt(lastEvent);
               }
@@ -503,6 +546,7 @@ EDGE_DRAG.push({
         } else clearExpand();
         return;
       }
+      insideLock = null;
       clearExpand();
       const place = resolvePlacement(next);
       slot.style.setProperty('--d', String(next.depth));
@@ -539,6 +583,20 @@ EDGE_DRAG.push({
       if (target?.mode === 'gap' && slot.isConnected) {
         const sb = hlTreeLayoutY(slot, scroller, navRect, scrollerDocTop);
         if (y >= sb.top - 4 && y <= sb.bottom + 4) return target;
+      }
+      // Keep an active inside-parent target stable across slot collapse until the list scrolls,
+      // the parent expands/collapses, or the pointer actively leaves its hit band.
+      if (target?.mode === 'inside' && insideLock && insideLock.targetId === target.targetId) {
+        const lockRow = hlTreeFindRow(curTree, insideLock.targetId);
+        const lockUnit = lockRow && hlTreeUnit(lockRow);
+        const lockOpen = !!(lockUnit?.classList.contains('lr-node') && lockUnit.dataset.open === 'true');
+        if (!lockRow || Math.abs(scroller.scrollTop - insideLock.scrollTop) >= 1 || lockOpen !== insideLock.wasOpen) {
+          insideLock = null;
+        } else if (y >= insideLock.top && y <= insideLock.bottom) {
+          return target;
+        } else {
+          insideLock = null;
+        }
       }
       const candidates = [];
       for (const r of Array.from(curTree.querySelectorAll('.lr[data-layout="tree"]'))) {
@@ -592,7 +650,18 @@ EDGE_DRAG.push({
       }
       // Middle band (or lower band of an expanded parent): drop INSIDE yId.
       if (yId === origParent || yDepth + 1 >= hlTreeMaxDepth()) return null;
-      return { mode: 'inside', parentId: yId, targetId: yId, depth: yDepth + 1 };
+      return {
+        mode: 'inside',
+        parentId: yId,
+        targetId: yId,
+        depth: yDepth + 1,
+        band: {
+          top: hit.box.top + hit.box.height * 0.22,
+          bottom: hit.box.bottom - (isOpen ? 0 : hit.box.height * 0.22),
+          scrollTop: scroller.scrollTop,
+          wasOpen: isOpen,
+        },
+      };
     }
     function updateAt(e) {
       lastEvent = e;
@@ -689,7 +758,11 @@ EDGE_DRAG.push({
           }
           curNode?.classList.remove('tree-drag-source');
           settleGhost(landTop, origDepth, false, ms('--dur-fast'));
-          hlPatch(dragId, patch).catch(function (err) { hlFail(err); render(true); });
+          hlPatch(dragId, patch).catch(function (err) {
+            hlTreeReconcileParent(origParent);
+            hlFail(err);
+            render(true);
+          });
           return;
         }
         // Cross-level reparent: close the temporary gap so pushed siblings FLIP back up while ghost glides to target level's end.

@@ -1036,8 +1036,62 @@ test('sibling ordering, cross-level append, rebalance rollback, 13th midpoint ha
             const disk = JSON.parse(readFileSync(join(t.home, 'topics', id, 'topic.json'), 'utf8'));
             assert.equal(disk.order, undefined, `disk order rolled back for ${id}`);
           }
+
+          // Rename with no-op adjacent anchor must NOT record beforeAnchor or revert a later drag when undone.
+          const noOpP = t4.topics.create({ title: 'NoOpRename' });
+          const na = t4.topics.create({ title: 'NA', parentId: noOpP.id });
+          const nb = t4.topics.create({ title: 'NB', parentId: noOpP.id });
+          const nc = t4.topics.create({ title: 'NC', parentId: noOpP.id });
+          const renameRes = t4.topics.updateWithChange(nb.id, { title: 'NB2', afterId: na.id });
+          assert.equal(renameRes.change?.beforeAnchor, undefined, 'no-op anchor is not recorded on rename');
+          t4.topics.update(nb.id, { afterId: nc.id });
+          t4.topics.undo(renameRes.change!.id);
+          assert.deepEqual(t4.topics.page('tree', noOpP.id, '', null, 50).map((x) => x.title), ['NA', 'NC', 'NB']);
+
+          // Cross-level undo when all recorded original neighbors disappeared and new occupants exist rejects with 409.
+          const cxFrom = t4.topics.create({ title: 'CxFrom' });
+          const cxTo = t4.topics.create({ title: 'CxTo' });
+          const ca = t4.topics.create({ title: 'CA', parentId: cxFrom.id });
+          const cb = t4.topics.create({ title: 'CB', parentId: cxFrom.id });
+          const cc = t4.topics.create({ title: 'CC', parentId: cxFrom.id });
+          const cxMove = t4.topics.updateWithChange(cb.id, { parentId: cxTo.id }).change!;
+          t4.topics.archive(ca.id);
+          t4.topics.archive(cc.id);
+          t4.topics.create({ title: 'CD', parentId: cxFrom.id });
+          assert.throws(() => t4.topics.undo(cxMove.id), { status: 409 });
+
+          // Rebalance where the moved topic's numeric order stays identical (2048 -> 2048) while its rank changes still logs one undoable change.
+          const colP = t4.topics.create({ title: 'Collision' });
+          const cx = t4.topics.create({ title: 'X', parentId: colP.id });
+          const ca2 = t4.topics.create({ title: 'A', parentId: colP.id });
+          const cb2 = t4.topics.create({ title: 'B', parentId: colP.id });
+          await t4.close(true);
+          for (const one of [cx, ca2, cb2]) {
+            const file = join(one.dir, 'topic.json');
+            const disk = JSON.parse(readFileSync(file, 'utf8'));
+            disk.createdAt = 1800000000000;
+            delete disk.order;
+            if (one.id === cx.id) disk.order = 2048;
+            writeFileSync(file, `${JSON.stringify(disk, null, 2)}\n`);
+          }
+          const t5 = await testHost(t.home);
+          try {
+            const colOrder = () => t5.topics.page('tree', colP.id, '', null, 50).map((x) => x.title);
+            const prevTitles = colOrder();
+            const logBefore = t5.topics.log(500).length;
+            const secondSibling = t5.topics.page('tree', colP.id, '', null, 50)[2]!;
+            const colRes = t5.topics.updateWithChange(cx.id, { beforeId: secondSibling.id });
+            assert.equal(t5.topics.log(500).length - logBefore, 1, 'same-number rebalance still records one undoable tree-log entry');
+            assert.equal(t5.topics.log(1)[0]?.id, colRes.change?.id);
+            assert.ok(colRes.change?.beforeAnchor);
+            assert.notDeepEqual(colOrder(), prevTitles);
+            t5.topics.undo(colRes.change!.id);
+            assert.deepEqual(colOrder(), prevTitles);
+          } finally {
+            await t5.close();
+          }
         } finally {
-          await t4.close();
+          await t4.close(true).catch(() => {});
         }
       } finally {
         await t3.close(true).catch(() => {});
