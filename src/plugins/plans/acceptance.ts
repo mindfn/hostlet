@@ -176,6 +176,7 @@ export type AcceptanceState = typeof acceptanceStates[number];
 /** Where a check was made: the host, the code it ran and the plugin version, and when and by whom. */
 export interface AcceptanceEnv {
   host: string;
+  /** Host commit or package build ID. Only clean Git commits support ancestry. */
   commit?: string;
   /** The version of the component checked, when the item targets a plugin. */
   plugin?: string;
@@ -187,7 +188,7 @@ export interface AcceptanceTarget {
   host: string;
   plugin?: string;
 }
-/** What runs now on this host: its address, its code's commit, and each started plugin's version. */
+/** What runs now on this host: its address, startup revision and each started plugin's version. */
 export interface Running {
   host: string;
   commit?: string;
@@ -374,7 +375,7 @@ export function checkAcceptance(
  * already contained in the running clean commit. Passes from another host, dirty trees, rollbacks, diverged branches,
  * stopped plugins, or updated external/console assets stay pending. Any item without a target counts when passed.
  */
-const CLEAN_COMMIT = /^[0-9a-f]{7,40}$/;
+export const CLEAN_COMMIT = /^[0-9a-f]{7,40}$/;
 const cleanCommit = (version?: string, prefixed = false): string | undefined => {
   if (!version) return undefined;
   const raw = prefixed ? (version.startsWith('host@') ? version.slice(5) : undefined) : version;

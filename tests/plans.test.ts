@@ -1938,9 +1938,19 @@ test('the closeout card carries the statement, returns work to the assignee and 
   assert.ok(early.part.title?.startsWith('确认结项'));
   assert.match(early.part.body!, /还有 2 项验收未通过/, 'every open item is on the card, the owner one included');
   await set({ check: { id: self, state: 'passed' } });
+  assert.equal(t.host.home.codeId, t.host.home.codeCommit);
+  if (!t.host.home.codeCommit) {
+    // An unpacked source tree without Git has no verifiable deployment. Check that gate, then test the card without a target.
+    await until(() => currentCard().part.rev > early.part.rev, 'self check reflected on the card');
+    assert.match(currentCard().part.title!, /^确认结项/);
+    assert.match(currentCard().part.body!, /还有 1 项验收未通过/);
+    delete acceptance[1]!.target;
+    await set({ acceptance: [{ ...acceptance[0], id: self }, { ...acceptance[1], id: owner }] });
+  }
   await until(() => currentCard().part.title?.startsWith('结项验收'), 'the same card turns into the closeout card');
   const first = currentCard();
   assert.equal(first.message.id, early.message.id);
+  assert.deepEqual(first.part.data?.versions, [t.host.home.codeId ?? null]);
   assert.deepEqual(first.message.to, ['owner']);
   assert.equal(first.message.thread, null);
   assert.ok(first.message.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === handoff.body.jump.url));
@@ -2007,6 +2017,25 @@ test('acceptance items keep their result while unchanged, and a pass on another 
   const build = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'self' }], () => 'acc_b').items;
   const built = checkAcceptance(build, { id: 'acc_b', state: 'passed', on: { host: 'worktree', commit: 'aaa' } }, { id: 'mem', owner: false }, at('bbb')).items;
   assert.deepEqual([staleChecks(built, at('ccc')).length, unmet(built, at('ccc')).length], [0, 0], 'a build item stands by the commit it was checked at');
+});
+
+test('package passes require the exact build, even with Git ancestry available', async () => {
+  const { withAcceptance, checkAcceptance, staleChecks, unmet } = await import('../src/plugins/plans/acceptance.ts');
+  const a = 'build-' + 'a'.repeat(32), b = 'build-' + 'b'.repeat(32);
+  const at = (commit?: string) => ({ host: 'h', commit, plugins: { plans: commit && `host@${commit}` },
+    isAncestor: () => assert.fail('a package build is never a Git revision') });
+  for (const target of [{ host: 'h' }, { host: 'h', plugin: 'plans' }]) {
+    const { items } = withAcceptance([], [{ entry: 'app', action: 'open', result: 'ready', by: 'owner', target }], () => 'acc_1', at(a));
+    const who = { id: 'owner', owner: true };
+    const check = { id: 'acc_1', state: 'passed' } as const;
+    const passed = checkAcceptance(items, check, who, at(a));
+    assert.equal(unmet(passed.items, at(a)).length, 0);
+    for (const current of [at(b), at('abcdef01'), at()]) {
+      assert.deepEqual(staleChecks(passed.items, current), [passed.item]);
+      assert.equal(unmet(passed.items, current).length, 1);
+      assert.throws(() => checkAcceptance(items, { ...check, on: passed.item.checked }, who, current), /当前运行版本不符/);
+    }
+  }
 });
 
 test('an owner pass survives a stale reset as protected, and a wrong manual on is rejected for failed too', async () => {
