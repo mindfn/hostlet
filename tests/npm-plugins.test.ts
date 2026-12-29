@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { tarArchive, testDirectory, testHost, useIsolatedNpmConfig } from './helpers.ts';
 
 const name = '@fixture/npm-fixture';
@@ -51,17 +51,14 @@ ${includeVersion ? `version: ${version}\n` : ''}configuration:
   ]);
 }
 
-test('npm plugins use the configured scope registry, verify archives and keep data on confirmed hot upgrades', async (t) => {
+async function npmUpgradeFixture(t: TestContext, installedVersion = first) {
+  const hostletRange = '>=99.0.0';
   const files = new Map([
     [first, npmFixture(first, { includeVersion: false })], [next, npmFixture(next)],
-    [incompatible, npmFixture(incompatible, { hostlet: '>=99.0.0' })],
+    [incompatible, npmFixture(incompatible, { hostlet: hostletRange })],
     ['1.0.0', npmFixture('1.0.0', { throws: true })], ['1.0.1', npmFixture('1.0.1', { manifestId: 'different' })],
   ]);
-  const hostletByVersion = new Map([[incompatible, '>=99.0.0']]);
-  let latest = first;
-  let rejectedIntegrity: string | undefined;
-  let wrongArchive: Buffer | undefined;
-  let useWeakHash = false;
+  const release: { latest: string; integrity?: string; archive?: Buffer } = { latest: installedVersion };
   const requests: string[] = [];
   let registry: string;
   const server = createServer((request, response) => {
@@ -70,17 +67,17 @@ test('npm plugins use the configured scope registry, verify archives and keep da
     if (path === '/scoped/' + name) {
       response.setHeader('content-type', 'application/json');
       const versions = Object.fromEntries(Array.from(files, ([version, archive]) => [version, { name, version,
-        ...(hostletByVersion.has(version) ? { engines: { hostlet: hostletByVersion.get(version) } } : {}), dist: {
+        ...(version === incompatible ? { engines: { hostlet: hostletRange } } : {}), dist: {
         tarball: `${registry}/scoped/fixture-${version}.tgz`,
-        integrity: useWeakHash ? 'sha1-x' : rejectedIntegrity ?? sum(archive),
+          integrity: release.integrity ?? sum(archive),
       } }]));
-      response.end(JSON.stringify({ name, 'dist-tags': { latest }, versions }));
+      response.end(JSON.stringify({ name, 'dist-tags': { latest: release.latest }, versions }));
       return;
     }
     const version = /^\/scoped\/fixture-(.+)\.tgz$/.exec(path)?.[1];
     const archive = version && files.get(version);
     response.statusCode = archive ? 200 : 404;
-    response.end(archive ? wrongArchive ?? archive : 'missing');
+    response.end(archive ? release.archive ?? archive : 'missing');
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -89,11 +86,14 @@ test('npm plugins use the configured scope registry, verify archives and keep da
 
   let lab = await testHost();
   t.after(() => lab.close());
-  const packageDir = join(lab.home, 'plugins', pluginId);
   const api = (path: string, init?: RequestInit) => fetch(lab.host.url + '/api/plugins' + path, init);
   const detail = async () => (await api('/' + pluginId)).json();
   const state = async () => (await api('/' + pluginId + '/state')).json();
-  const install = async (pkg = name) => settled(lab.host.url, await api('/install', json('POST', { source: { kind: 'npm', package: pkg } })));
+  const install = async () => {
+    const accepted = await api('/install', json('POST', { source: { kind: 'npm', package: name } }));
+    const result = await settled(lab.host.url, accepted);
+    assert.equal(result.status, 200, await result.text());
+  };
   const url = '/' + pluginId + '/update';
   const check = async () => {
     const res = await api(url);
@@ -101,11 +101,24 @@ test('npm plugins use the configured scope registry, verify archives and keep da
     return res.json();
   };
   const upgrade = async (data: { version?: string; integrity?: string }) => settled(lab.host.url, await api(url, json('POST', data)));
+  return {
+    release, requests, api, detail, state, install, check, upgrade, url, home: lab.home,
+    integrity: (version: string) => sum(files.get(version)!),
+    async restart() {
+      const home = lab.home;
+      await lab.close(true);
+      lab = await testHost(home);
+    },
+  };
+}
 
-  assert.equal((await install('https://example.invalid/plugin.tgz')).status, 400);
+test('npm plugins use the configured scope registry and keep data on confirmed hot upgrade and restart', async (t) => {
+  const { release, requests, api, detail, state, install, check, upgrade, home, integrity, restart } = await npmUpgradeFixture(t);
+
+  const invalid = await api('/install', json('POST', { source: { kind: 'npm', package: 'https://example.invalid/plugin.tgz' } }));
+  assert.equal(invalid.status, 400);
   assert.equal(requests.length, 0);
-  const installed = await install();
-  assert.equal(installed.status, 200, await installed.text());
+  await install();
   assert.deepEqual((await detail()).source, { kind: 'npm', package: name });
   assert.equal((await detail()).version, first);
   const again = await api('/install', json('POST', { source: { kind: 'npm', package: name } }));
@@ -113,50 +126,67 @@ test('npm plugins use the configured scope registry, verify archives and keep da
   assert.deepEqual(await check(), { installed: first, available: null });
   assert.ok(requests.length > 0 && requests.every((path) => path.startsWith('/scoped/')));
 
-  const setting = join(lab.home, 'data', pluginId, 'settings.json');
-  const secret = join(lab.home, 'secrets', pluginId + '.json');
-  mkdirSync(join(lab.home, 'secrets'), { recursive: true });
-  mkdirSync(join(lab.home, 'data', pluginId), { recursive: true });
+  const setting = join(home, 'data', pluginId, 'settings.json');
+  const secret = join(home, 'secrets', pluginId + '.json');
+  mkdirSync(join(home, 'secrets'), { recursive: true });
+  mkdirSync(join(home, 'data', pluginId), { recursive: true });
   writeFileSync(setting, '{"note":"from the current package"}\n');
   writeFileSync(secret, '{"token":"test-only-token"}\n', { mode: 0o600 });
-  latest = next;
+  release.latest = next;
   const offer = (await check()).available;
-  assert.deepEqual(offer, { package: name, version: next, integrity: sum(files.get(next)!) });
+  assert.deepEqual(offer, { package: name, version: next, integrity: integrity(next) });
   assert.equal((await state()).version, first);
-  assert.equal((await upgrade({})).status, 400);
-  const args = { version: offer.version, integrity: offer.integrity };
-  rejectedIntegrity = sum(Buffer.from('different registry digest'));
-  assert.equal((await upgrade(args)).status, 409);
-  rejectedIntegrity = undefined;
-  wrongArchive = Buffer.from('wrong bytes');
-  assert.equal((await upgrade(args)).ok, false);
-  assert.equal((await state()).version, first);
-  wrongArchive = undefined;
-  assert.equal((await upgrade(args)).status, 200);
-  assert.deepEqual(await state(), { version: next, note: 'from the current package', hasToken: true });
+  const result = await upgrade({ version: offer.version, integrity: offer.integrity });
+  assert.equal(result.status, 200, await result.text());
+  const upgraded = { version: next, note: 'from the current package', hasToken: true };
+  assert.deepEqual(await state(), upgraded);
   assert.equal(readFileSync(setting, 'utf8'), '{"note":"from the current package"}\n');
   assert.equal(readFileSync(secret, 'utf8'), '{"token":"test-only-token"}\n');
 
-  latest = '1.0.0';
-  assert.equal((await upgrade({ version: latest, integrity: (await check()).available.integrity })).status, 400);
+  await restart();
+  assert.equal((await detail()).version, next);
+  assert.deepEqual((await detail()).source, { kind: 'npm', package: name });
+  assert.deepEqual(await state(), upgraded);
+});
+
+test('npm upgrades require confirmed integrity and reject inconsistent metadata or archives', async (t) => {
+  const { release, api, state, install, check, upgrade, url } = await npmUpgradeFixture(t);
+  await install();
+  release.latest = next;
+  const offer = (await check()).available;
+  assert.equal((await upgrade({})).status, 400);
+  const args = { version: offer.version, integrity: offer.integrity };
+  release.integrity = sum(Buffer.from('different registry digest'));
+  assert.equal((await upgrade(args)).status, 409);
+  delete release.integrity;
+  release.archive = Buffer.from('wrong bytes');
+  assert.equal((await upgrade(args)).ok, false);
+  assert.equal((await state()).version, first);
+
+  release.integrity = 'sha1-x';
+  assert.equal((await api(url)).status, 502);
+});
+
+test('npm upgrade keeps the running plugin when the replacement fails to start or changes its ID', async (t) => {
+  const { release, state, install, check, upgrade } = await npmUpgradeFixture(t, next);
+  await install();
+  release.latest = '1.0.0';
+  assert.equal((await upgrade({ version: release.latest, integrity: (await check()).available.integrity })).status, 400);
   assert.equal((await state()).version, next, 'a start failure keeps the running version');
-  latest = '1.0.1';
-  assert.equal((await upgrade({ version: latest, integrity: (await check()).available.integrity })).status, 400);
+  release.latest = '1.0.1';
+  assert.equal((await upgrade({ version: release.latest, integrity: (await check()).available.integrity })).status, 400);
   assert.equal((await state()).version, next, 'an upgrade cannot change the plugin ID');
-  latest = incompatible;
+});
+
+test('npm upgrade rejects a release incompatible with the running host', async (t) => {
+  const { release, state, install, check, upgrade, integrity } = await npmUpgradeFixture(t, next);
+  await install();
+  release.latest = incompatible;
   const noCompatible = await check();
   assert.equal(noCompatible.available, null);
   assert.match(noCompatible.message, /latest 不兼容、无兼容更新/);
-  assert.equal((await upgrade({ version: incompatible, integrity: sum(files.get(incompatible)!) })).status, 409);
+  assert.equal((await upgrade({ version: incompatible, integrity: integrity(incompatible) })).status, 409);
   assert.equal((await state()).version, next, 'an incompatible upgrade is rejected before replacing the package');
-  useWeakHash = true;
-  assert.equal((await api(url)).status, 502);
-
-  await lab.close(true);
-  lab = await testHost(lab.home);
-  assert.equal((await detail()).version, next);
-  assert.deepEqual((await detail()).source, { kind: 'npm', package: name });
-  assert.equal((await state()).version, next);
 });
 
 test('configured plugin catalogs are independent and can be disabled', async (t) => {
