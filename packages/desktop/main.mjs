@@ -11,6 +11,9 @@ import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { createBrowserPool, limitSessionPermissions } from './browser-pool.mjs';
+import { createCdpBridge } from './cdp-bridge.mjs';
+import { CONSOLE_PERMISSIONS, isHostPage, isWebUrl, resolveBrowserSocketPath } from './cdp-policy.mjs';
 import { tcpListeners } from './listening.mjs';
 import { readPasteImage } from './paste-image.mjs';
 
@@ -34,17 +37,19 @@ if (!app.requestSingleInstanceLock()) app.quit();
 let socket = '';
 /** A new key each start: every request to the host over its socket carries it (required on Windows, see below). */
 const KEY = randomBytes(32).toString('base64url');
+/** Separate 32B key for the private desktop built-in browser bridge (least privilege from the host socket key). */
+const BROWSER_KEY = randomBytes(32).toString('base64url');
 const WINDOWS = process.platform === 'win32';
 let host;
 let quitting = false;
 let mainWindow;
-let browserWindow;
-let browserPage;
-let browserBar;
+let browserPool;
+let browserBridge;
 let startupWindow;
 let hostReady = false;
 /** In a smoke run: every forwarded request with the Origin it carried and the host's answer. */
 const forwarded = [];
+const downloadTelemetry = [];
 let tray;
 
 /** One private directory for the socket (the host refuses anything else). A socket left there by a run that did not
@@ -237,27 +242,29 @@ async function forward(req) {
   });
 }
 
-// (Node's URL gives a custom scheme an opaque origin, so compare scheme and host.)
-const isHostPage = (address) => { try { const u = new URL(address); return u.protocol === 'hostlet:' && u.host === 'app'; } catch { return false; } };
-const isWeb = (address) => { try { return /^https?:$/.test(new URL(address).protocol); } catch { return false; } };
-
 /** Pages of the host stay in its windows; anything else leaves through the system browser. */
 function guard(contents) {
-  // Registered only on console windows. A preview, a subframe or a background window cannot read a paste.
+  // Registered only on console windows. A preview, a subframe or a background window cannot read a paste
+  // or control the built-in browser.
   contents.ipc.handle('desktop:paste-image', async ({ senderFrame }) => {
     if (!senderFrame || senderFrame !== contents.mainFrame || !isHostPage(senderFrame.url)
         || new URL(senderFrame.url).pathname !== '/' || !contents.isFocused()) return null;
     try { return await readPasteImage(clipboard); }
     catch { return null; }
   });
+  contents.ipc.handle('desktop:open-view', ({ senderFrame }, address) => {
+    if (!senderFrame || senderFrame !== contents.mainFrame || !isHostPage(senderFrame.url)
+        || new URL(senderFrame.url).pathname !== '/') return;
+    browserPool?.openStandaloneView(String(address));
+  });
   contents.on('will-navigate', (event, address) => {
     if (isHostPage(address)) return;
     event.preventDefault();
-    if (isWeb(address)) void shell.openExternal(address);
+    if (isWebUrl(address)) void shell.openExternal(address);
   });
   contents.setWindowOpenHandler(({ url }) => {
     if (isHostPage(url)) return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: consolePreferences() } };
-    if (isWeb(url)) void shell.openExternal(url);
+    if (isWebUrl(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
 }
@@ -287,77 +294,9 @@ function openConsole() {
   void mainWindow.loadURL(`${ORIGIN}/`);
 }
 
-/** The built-in browser: one window, a toolbar view and the page view, the page in its own persistent session so
- * that logins are kept and never mix with the console's. Response headers are left as the sites send them. */
-function openView(address) {
-  if (!isWeb(address)) return;
-  if (!browserWindow) {
-    browserWindow = new BaseWindow({ width: 1280, height: 860, title: 'Hostlet', show: !SMOKE });
-    const toolbar = new WebContentsView({ webPreferences: { preload: join(HERE, 'browser', 'toolbar-preload.cjs'), contextIsolation: true, sandbox: true } });
-    const page = new WebContentsView({ webPreferences: { partition: 'persist:browser', contextIsolation: true, sandbox: true } });
-    browserWindow.contentView.addChildView(toolbar);
-    browserWindow.contentView.addChildView(page);
-    const BAR = 44;
-    const layout = () => {
-      const { width, height } = browserWindow.getContentBounds();
-      toolbar.setBounds({ x: 0, y: 0, width, height: BAR });
-      page.setBounds({ x: 0, y: BAR, width, height: Math.max(0, height - BAR) });
-    };
-    layout();
-    browserWindow.on('resize', layout);
-    const contents = page.webContents;
-    const state = () => toolbar.webContents.send('browser:state', {
-      url: contents.getURL(), title: contents.getTitle(), loading: contents.isLoading(),
-      back: contents.navigationHistory.canGoBack(), forward: contents.navigationHistory.canGoForward(),
-    });
-    for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated', 'did-start-loading', 'did-stop-loading']) contents.on(event, state);
-    // Pop-ups (sign-in windows) keep the page's session.
-    contents.setWindowOpenHandler(({ url }) => isWeb(url) ? { action: 'allow' } : { action: 'deny' });
-    browserPage = contents;
-    browserBar = toolbar.webContents;
-    // A view's page is not destroyed with its window.
-    browserWindow.on('closed', () => {
-      toolbar.webContents.close();
-      page.webContents.close();
-      browserWindow = browserPage = browserBar = undefined;
-    });
-    void toolbar.webContents.loadFile(join(HERE, 'browser', 'toolbar.html'));
-  }
-  void browserPage.loadURL(address);
-  browserWindow.show();
-  browserWindow.focus();
-}
-
-ipcMain.handle('desktop:open-view', (event, address) => {
-  if (!isHostPage(event.senderFrame?.url ?? '')) return;
-  openView(String(address));
-});
 ipcMain.on('browser:command', (event, command, value) => {
-  if (!browserPage || event.sender !== browserBar) return;
-  const contents = browserPage;
-  if (command === 'back') contents.navigationHistory.goBack();
-  else if (command === 'forward') contents.navigationHistory.goForward();
-  else if (command === 'reload') { if (contents.isLoading()) contents.stop(); else contents.reload(); }
-  else if (command === 'go') {
-    const text = String(value ?? '').trim();
-    const address = /^[a-z]+:\/\//i.test(text) ? text : `https://${text}`;
-    if (isWeb(address)) void contents.loadURL(address);
-  } else if (command === 'external' && isWeb(contents.getURL())) void shell.openExternal(contents.getURL());
+  browserPool?.handleToolbarCommand(event.sender, command, value);
 });
-
-/**
- * Permissions are refused unless listed: the console (only its own pages, not what its preview frames show) may notify,
- * use the clipboard and go full screen; sites in the built-in browser may only go full screen and write to the
- * clipboard. No camera, microphone, location, devices or anything else.
- */
-const CONSOLE_PERMISSIONS = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen']);
-const SITE_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen']);
-function limitPermissions(target, allowed, fromHost) {
-  const may = (permission, origin) => allowed.has(permission) && (!fromHost || isHostPage(origin ?? ''));
-  target.setPermissionRequestHandler((_contents, permission, done, details) => done(may(permission, details.requestingUrl)));
-  target.setPermissionCheckHandler((_contents, permission, origin) => may(permission, origin));
-  target.setDevicePermissionHandler(() => false);
-}
 
 /**
  * Ask the host to restart. The console opens its restart dialog for a request of the owner's: when to go, and what is
@@ -429,6 +368,8 @@ function openStartup() {
 app.on('before-quit', (event) => {
   if (quitting && !host) return;
   quitting = true;
+  void browserBridge?.close().catch(() => {});
+  browserPool?.dispose();
   if (!host) return;
   event.preventDefault();
   const running = host;
@@ -529,6 +470,7 @@ async function smoke() {
   const crossOriginPost = () => forwarded.some((one) => one.path === '/api/topics' && one.method === 'POST' && one.origin === otherOrigin);
   await until(async () => crossOriginPost(), 30_000, 'the post from another origin never reached the host');
   // Permissions: the console's own page may notify; a frame of another origin and a site in the built-in browser may not.
+  const { window: browserWindow, page: browserPage, toolbar: browserBar } = browserPool.getStandaloneRefs();
   result.permissions = {
     console: await mainWindow.webContents.executeJavaScript('Notification.permission'),
     frame: framePermission,
@@ -540,6 +482,9 @@ async function smoke() {
   result.builtinBrowser = browserPage?.getURL() ?? null;
   // Only hostlet://app is forwarded.
   result.otherHost = (await forward(new Request('hostlet://other/api/openapi.json'))).status;
+  // Built-in browser pool & private CDP bridge security gate (runs while standalone window is open to check non-topic isolation).
+  const { smokeBrowserBridge } = await import('./smoke-browser.mjs');
+  result.browserBridge = await smokeBrowserBridge({ bridge: browserBridge, pool: browserPool, key: BROWSER_KEY, session, downloadTelemetry });
   // Closing the built-in browser destroys its pages.
   const pages = [browserPage, browserBar];
   browserWindow?.close();
@@ -567,7 +512,10 @@ async function smoke() {
     req.once('error', (error) => resolve(`error ${error.code ?? error.message}`));
     req.end();
   });
-  other.close();
+  other.closeAllConnections?.();
+  await new Promise((resolve) => other.close(resolve));
+  // With the smoke test page closed, the Electron shell itself listens on no TCP port either.
+  result.shellAfterCloseListening = listeners([process.pid]);
   // Restart from the tray menu: the console opens its restart dialog. After "now" there, the host goes and comes back by
   // itself, and an event stream the console opens while it is away connects once it is back.
   requestRestart();
@@ -584,9 +532,10 @@ async function smoke() {
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
     && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
-    && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
+    && result.otherHost === 404 && result.browserBridge?.ok === true && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
     && result.eventsAfterRestart === 'open'
     && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
+    && Array.isArray(result.shellAfterCloseListening) && result.shellAfterCloseListening.length === 0
     && Array.isArray(result.tcpListening) && result.tcpListening.length === 0
     // scripts/smoke.mjs starts the app the way Finder does (bare PATH) with a stand-in codex only its login shell's
     // profile puts on PATH: the host has to find it there.
@@ -606,8 +555,26 @@ app.whenReady().then(async () => {
   try { socket = await prepareSocket(); }
   catch (error) { return fail(error.message); }
   protocol.handle('hostlet', forward);
-  limitPermissions(session.defaultSession, CONSOLE_PERMISSIONS, true);
-  limitPermissions(session.fromPartition('persist:browser'), SITE_PERMISSIONS, false);
+  limitSessionPermissions(session.defaultSession, CONSOLE_PERMISSIONS, { fromHost: true, isHostPage });
+  browserPool = createBrowserPool({
+    BaseWindow,
+    WebContentsView,
+    session,
+    shell,
+    here: HERE,
+    smoke: SMOKE,
+    onDownloadTelemetry: (entry) => { if (SMOKE) downloadTelemetry.push(entry); },
+  });
+  try {
+    browserBridge = createCdpBridge({
+      pool: browserPool,
+      key: BROWSER_KEY,
+      socketPath: resolveBrowserSocketPath(app.getPath('userData')),
+    });
+    await browserBridge.start();
+  } catch (error) {
+    return fail(error.message);
+  }
   const [environment, recorded] = await Promise.all([shellEnv, recordedDataDir]);
   startHost(environment, recorded);
   try { if (!await untilListening()) return; }

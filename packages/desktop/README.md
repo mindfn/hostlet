@@ -18,6 +18,11 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
 - **Built-in browser.** With the host on the shell's socket, Settings → External link browser offers “Built-in browser”.
   Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
   which keeps logins and never shares the console's. No response header is changed.
+  `browser-pool.mjs`, `cdp-bridge.mjs` and `cdp-policy.mjs` also expose a private-socket (`<userData>/run/browser.sock`,
+  falling back to a short `0700` tmpdir path when the UTF-8 path reaches 100 bytes) / Windows named-pipe
+  (`\\.\pipe\hostlet-browser-<32hex>`) CDP bridge gated by a separate 32-byte per-start key, per-connection `topicId`
+  binding, per-call file-root leases, exact per-command/per-event allowlists (never `--remote-debugging-port` and never
+  exposing `hostlet://app` or `session.defaultSession` cookies), and `will-download` attribution.
 - Closing the window keeps the host running in the tray; Quit stops it.
 - The tray and a small startup window appear immediately while the login shell and host are prepared, so a slow shell does not look like a frozen app.
 - **The terminal's environment.** Opened from Finder or the Dock, an app gets launchd's bare environment (PATH
