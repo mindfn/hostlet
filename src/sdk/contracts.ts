@@ -61,7 +61,7 @@ export interface PluginManifest {
   visibility?: 'system' | 'private';
   approvalRisk?: LocalizedText;
   /** The one topic this plugin owns, created only when the plugin asks for it. */
-  topic?: { title: string; summary: string; pinned?: boolean; view?: PluginTopicView };
+  topic?: { title: string; summary: string; /** @deprecated Ignored at runtime; topic ordering replaces pinning. */ pinned?: boolean; view?: PluginTopicView };
   runtime?: { entrypoint?: string };
 }
 

@@ -74,9 +74,9 @@ function hlNavPageAt(parent, depth) {
   return page;
 }
 function hlNavOrder(t, view) {
-  return { rank: view === 'tree' && t.pinned ? -1 : 0, at: view === 'tree' ? t.createdAt : -t.lastActiveAt, id: t.id };
+  return { at: view === 'tree' ? (t.order ?? t.createdAt) : -t.lastActiveAt, id: t.id };
 }
-function hlNavCompare(a, b) { return (a.rank - b.rank) || (a.at - b.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); }
+function hlNavCompare(a, b) { return (a.at - b.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); }
 function hlNavSetPageIds(page, ids) {
   if (page.ids.length !== ids.length || ids.some(function (id, i) { return page.ids[i] !== id; })) {
     page.ids = ids;
@@ -135,6 +135,56 @@ function hlNavRead(pages, more = false, view = 'tree') {
   }).finally(function () {
     HL_NAV.requests.delete(job);
     for (const page of pages) if (page.request === job) page.request = null;
+    if (HL.ready && !controller.signal.aborted) hlDrawSoon();
+  });
+}
+function hlNavReloadParent(parent, minVersion, wantCount) {
+  const page = HL_NAV.pages.get(parent);
+  if (!page) return Promise.resolve();
+  const prevJob = page.request;
+  page.request = null;
+  if (prevJob && prevJob.pages.length === 1) prevJob.controller.abort();
+  const controller = new AbortController();
+  const job = { controller: controller, pages: [page] };
+  page.request = job;
+  hlNavFailed(page, false);
+  HL_NAV.requests.add(job);
+  const targetCount = Math.max(80, wantCount || page.ids.length);
+  return (async function () {
+    let cursor = null, next = null, version = minVersion;
+    const seen = new Set(), collected = [];
+    while (true) {
+      const data = await hlNavQuery({ view: 'tree', parents: [{ id: parent, ...(cursor ? { cursor: cursor } : {}) }] }, controller.signal);
+      if (controller.signal.aborted || page.request !== job || (HL_NAV.epoch && data.epoch !== HL_NAV.epoch)) return;
+      if (data.treeVersion < HL_NAV.treeVersion || data.treeVersion < minVersion) return;
+      version = data.treeVersion;
+      hlNavRemember(data.ancestors);
+      const item = data.pages[0];
+      if (!item) break;
+      hlNavRemember(item.items);
+      for (const row of item.items) {
+        if (seen.has(row.topic.id)) continue;
+        seen.add(row.topic.id);
+        collected.push(row.topic.id);
+      }
+      next = item.next;
+      if (!next || collected.length >= targetCount) break;
+      cursor = next;
+    }
+    if (controller.signal.aborted || page.request !== job || version < HL_NAV.treeVersion) return;
+    hlNavSetPageIds(page, collected);
+    if (!page.loaded || page.stale || !!page.next !== !!next) HL_NAV_BRANCH.touch(parent);
+    page.next = next;
+    page.version = version;
+    page.loaded = true;
+    page.stale = false;
+  })().catch(function (error) {
+    if (controller.signal.aborted || page.request !== job) return;
+    hlNavFailed(page, true);
+    hlFail(error);
+  }).finally(function () {
+    HL_NAV.requests.delete(job);
+    if (page.request === job) page.request = null;
     if (HL.ready && !controller.signal.aborted) hlDrawSoon();
   });
 }
@@ -284,11 +334,13 @@ function hlNavTreePatched(tree) {
     state.children.set(parentId, hasChildren);
     if (prev !== hasChildren) hlNavTouch(parentId);
   }
+  const reorderedParent = tree.reorderedParent;
   const current = !!topic && topic.deletedAt === null && (topic.archivedAt === null ? topic.parentId || '' : HL_ARCHIVE_NODE);
   const update = new Set([tree.oldParent || '', current, HL_ARCHIVE_NODE]);
   for (const parent of update) {
     const page = state.pages.get(parent);
     if (!page || page.version >= tree.version) continue;
+    if (reorderedParent !== undefined && parent === reorderedParent) continue;
     const ids = page.ids.filter(function (one) { return one !== id; });
     const view = parent === HL_ARCHIVE_NODE ? 'archive' : 'tree';
     if (current === parent && hlNavAcceptTopic(topic)) {
@@ -296,6 +348,20 @@ function hlNavTreePatched(tree) {
       ids.sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), view), hlNavOrder(hlTopic(b), view)); });
     }
     hlNavSetPageIds(page, ids);
+  }
+  if (reorderedParent !== undefined) {
+    const page = state.pages.get(reorderedParent);
+    if (page && page.version < tree.version) {
+      const wantCount = Math.max(80, page.ids.length);
+      if (!page.next && page.loaded) {
+        const ids = page.ids.filter(function (one) { return one !== id; });
+        if (current === reorderedParent && topic) ids.push(id);
+        ids.sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), 'tree'), hlNavOrder(hlTopic(b), 'tree')); });
+        hlNavSetPageIds(page, ids);
+      }
+      page.next = null;
+      hlNavReloadParent(reorderedParent, tree.version, wantCount);
+    }
   }
   if (hlTopicFiltering()) hlNavSearch();
   const selected = HL.topic?.id;

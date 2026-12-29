@@ -13,14 +13,15 @@ import { steps as v3 } from './migrations/v3.ts';
 import { steps as v4 } from './migrations/v4.ts';
 import { steps as v6 } from './migrations/v6.ts';
 import { steps as v7 } from './migrations/v7.ts';
+import { steps as v8 } from './migrations/v8.ts';
 import { errorText, log } from './util.ts';
 
 /** What `PRAGMA user_version` of hostlet.db says once the data has the shape this host reads. The only version there is. */
 // v5 adds optional, private topic fields. Old topics need no rewrite. Prevent an older
 // reader from spreading the new fields into its public Topic projection on downgrade.
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
-const VERSIONS: readonly (readonly Step[])[] = [v1, v2, v3, v4, [], v6, v7];
+const VERSIONS: readonly (readonly Step[])[] = [v1, v2, v3, v4, [], v6, v7, v8];
 export const allSteps: readonly Step[] = VERSIONS.flat();
 
 /** Where the data is. The topics may lie outside the root, even on another disk. */

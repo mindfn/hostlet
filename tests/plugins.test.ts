@@ -1586,12 +1586,11 @@ runtime: { entrypoint: index.mjs }
   assert.ok(system, 'the host creates the system parent topic on demand');
   assert.equal(system.title, '系统');
   assert.equal(system.parentId, null);
-  assert.equal(system.pinned, false);
   assert.equal(system.plugin, undefined);
   assert.equal(first.title, 'Fixture Hub');
   assert.equal(first.plugin, 'topicfix');
   assert.equal(first.parentId, system.id);
-  assert.equal(first.pinned, true);
+  assert.equal('pinned' in first, false, 'legacy manifest topic.pinned is tolerated on load and ignored at runtime');
   assert.deepEqual(first.view, { main: 'fixture.board', panel: 'chat', args: { defaultScope: 'all' } });
   assert.equal(t.topics.summary(first.id), 'Owned by the fixture.');
   assert.equal(JSON.parse(readFileSync(join(t.home, 'topics', first.id, 'topic.json'), 'utf8')).plugin, 'topicfix');
@@ -1800,7 +1799,6 @@ runtime: { entrypoint: index.mjs }
   assert.ok(system);
   assert.equal(system.title, '系统');
   assert.equal(system.parentId, null);
-  assert.equal(system.pinned, false);
   assert.equal(system.plugin, undefined);
   assert.equal(JSON.parse(readFileSync(join(t.home, 'topics', system.id, 'topic.json'), 'utf8')).system, true);
   assert.equal(t.topics.all().filter((topic) => topic.system === true).length, 1);
@@ -1819,13 +1817,13 @@ runtime: { entrypoint: index.mjs }
   assert.throws(() => { (t.topics.get(system.id) as unknown as { system: boolean }).system = false; }, TypeError);
   assert.equal(t.topics.get(system.id)!.system, true);
 
-  // Renaming, moving, and pinning the system topic keeps its system marker; newly created plugin topics land under it.
+  // Renaming and moving the system topic keeps its system marker; newly created plugin topics land under it.
   const container = t.topics.create({ title: 'Workspace' });
-  t.topics.update(system.id, { title: 'System', parentId: container.id, pinned: true });
+  t.topics.update(system.id, { title: 'System', parentId: container.id });
   await installFixture(t, makePlugin('alpha', 'Alpha Hub', true));
   const alpha = await readTopic('alpha');
   assert.equal(alpha.parentId, system.id);
-  assert.equal(alpha.pinned, true);
+  assert.equal('pinned' in alpha, false);
 
   // Moving a plugin topic out to root is preserved across subsequent ext.topic() calls.
   t.topics.update(alpha.id, { parentId: null });

@@ -2964,7 +2964,7 @@ test('the tree of topics is the same operations for the console and for members;
   assert.equal(firstSummaries.get(b.id), '先做这个', 'the first notification has the summary supplied by the console');
   assert.equal((await json('POST', '/api/topics', { title: 'x', parentId: 'top_nope' })).status, 400);
   assert.equal((await json('POST', '/api/topics', { title: 'x', color: 'red' })).status, 400, 'what the declaration does not name is refused');
-  assert.equal((await json('PATCH', `/api/topics/${b.id}`, { parentId: 'root', pinned: true, tags: ['t'], members: [ann.id], routing: { mode: 'fix', target: ann.id } })).body.parentId, null);
+  assert.equal((await json('PATCH', `/api/topics/${b.id}`, { parentId: 'root', tags: ['t'], members: [ann.id], routing: { mode: 'fix', target: ann.id } })).body.parentId, null);
   assert.equal((await json('PATCH', `/api/topics/${b.id}`, { parentId: a.id })).body.parentId, a.id);
   assert.equal((await json('PATCH', `/api/topics/${a.id}`, { parentId: b.id })).body.error, '不能把一个主题放到它自己的下面');
   assert.equal((await json('PATCH', '/api/topics/top_nope', { title: 'x' })).status, 404);
@@ -2986,7 +2986,7 @@ test('the tree of topics is the same operations for the console and for members;
   const listed = (await topicTool('tools/list')) as { name: string; inputSchema: { properties: object; required: string[] } }[];
   const topicTools = listed.filter((one) => one.name.startsWith('topic_') && one.name !== 'topic_read');
   assert.deepEqual(topicTools.map((one) => [one.name, Object.keys(one.inputSchema.properties).join(' '), one.inputSchema.required.join(' ')]), [
-    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'id title parentId refs topicRefs tags summary members routing', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members options optionVersions routing visibility view', ''],
+    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'id title parentId refs topicRefs tags summary members routing', ''], ['topic_update', 'id title parentId beforeId afterId tags refs topicRefs members options optionVersions routing visibility view', ''],
     ['topic_about', 'id', ''], ['topic_summary', 'text expectedVersion', 'text'],
   ]);
   assert.equal(await topicTool('topic_tree'), `${initialTree}\n- 新主题（${top.id}）\n- a（${a.id}）\n  - b（${b.id}） #t`);

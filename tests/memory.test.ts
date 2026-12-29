@@ -896,8 +896,7 @@ test('switching back reconciles old cards, deletions, direct file writes and not
   };
   const t = await testHost(undefined, [gatePlugin]);
   const root = t.topics.create({ title: 'Memory root' });
-  const child = t.topics.create({ title: 'Pinned child', parentId: root.id });
-  t.topics.update(child.id, { pinned: true });
+  const child = t.topics.create({ title: 'Ordered child', parentId: root.id });
   const cards = t.host.runtime.get('cards');
   consumeCards(t, 'fixture', () => undefined);
   const { sender } = await registerTestNotifier(t, 'fixture');

@@ -74,6 +74,7 @@ const manifestSchema: Schema = { ...object({
   steps: array(localizedStep),
   configuration: array(configField), configurationVariants: variants,
   visibility: { type: 'string' as const, enum: ['system', 'private'] }, approvalRisk: localizedTextSchema,
+  // `topic.pinned` is a legacy manifest key tolerated and ignored at runtime so installed external plugins still load.
   topic: object({ title: str, summary: str, pinned: bool, view: pluginTopicView }, ['title', 'summary']),
   runtime: { ...object({ entrypoint: str }), additionalProperties: true },
 }, ['pluginId']), additionalProperties: true };

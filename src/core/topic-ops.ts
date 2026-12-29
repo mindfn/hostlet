@@ -43,14 +43,15 @@ const routingInput = {
   description: `机主在这里没点名、也不是回复时发给谁：{ mode: 'recent' } 跟最近交谈的成员（没有就交全局默认成员），{ mode: 'fix', target } 固定交给 target`,
 } as const;
 const editableTopic = {
-  title: fields.title, parentId: fields.parentId, tags: fields.tags, refs: fields.refs, pinned: fields.pinned, caps: fields.caps,
+  title: fields.title, parentId: fields.parentId, tags: fields.tags, refs: fields.refs,
+  order: { type: ['number', 'null'] as const }, caps: fields.caps,
   view: topicView,
   // The tree log uses null for absent values, and undo restores them.
   members: { ...fields.members, type: ['array', 'null'] },
   routing: { oneOf: [...fields.routing.oneOf, { type: 'null' }] }, visibility: { type: ['string', 'null'], enum: ['all', 'local', null] },
   archivedAt, deletedAt: fields.deletedAt,
 } as const;
-export const topicOutput = { ...topicSchema, properties: { ...fields, ...editableTopic } };
+export const topicOutput = { ...topicSchema, properties: { ...fields, ...editableTopic, order: fields.order } };
 const topicGetOutput = object(
   { ...topicOutput.properties, summaryVersion: stringValue },
   [...topicOutput.required, 'summaryVersion'],
@@ -75,9 +76,13 @@ const topicCapsOutput = array(object({
   labels: array(stringValue), installed: booleanValue,
   enable: object({ op: stringValue, args: { type: 'object', additionalProperties: true } }, ['op', 'args']),
 }, ['id', 'title', 'group', 'default', 'on', 'own']));
+const orderAnchorSchema = object({
+  parentId: fields.parentId, beforeId: fields.parentId, afterId: fields.parentId,
+}, ['parentId', 'beforeId', 'afterId']);
 const treeLogOutput = array(object({
   id: stringValue, at: numberValue, by: stringValue, topicId: stringValue,
   before: object(editableTopic), after: object(editableTopic), affected: array(stringValue),
+  beforeAnchor: orderAnchorSchema,
 }, ['id', 'at', 'by', 'topicId', 'before', 'after']));
 const SUMMARY_SOFT_CHARS = 1500;
 const okOutput = object({ ok: { type: 'boolean', enum: [true] } }, ['ok']);
@@ -290,7 +295,7 @@ export function topicOps(ctx: Ctx): void {
     ];
   };
 
-  const navigationCursor = object({ rank: { type: 'integer' }, at: numberValue, id: stringValue }, ['rank', 'at', 'id']);
+  const navigationCursor = object({ at: numberValue, id: stringValue }, ['at', 'id']);
   const navigationRow = (topic: Topic) => ({
     topic, hasChildren: topic.archivedAt === null && topics.hasActiveChildren(topic.id),
   });
@@ -312,12 +317,12 @@ export function topicOps(ctx: Ctx): void {
       const wanted = parents ?? [{ id: '', cursor }];
       if (wanted.length > 64) throw new HttpError(400, '一次最多读取 64 个父级');
       const pages = wanted.map(({ id, cursor }) => {
-        const key = cursor ? [cursor.rank, cursor.at, cursor.id] as const : null;
+        const key = cursor ? [cursor.at, cursor.id] as const : null;
         const page = topics.page(view, id, q.trim().toLowerCase(), key && [...key], 81);
         const items = page.slice(0, 80).map(navigationRow);
         const last = page.length > 80 && items.at(-1);
         const next = last ? topicOrder(last.topic, view) : null;
-        return { parent: id, items, next: next && { rank: next[0], at: next[1], id: next[2] } };
+        return { parent: id, items, next: next && { at: next[0], id: next[1] } };
       });
       const ancestors = new Map<string, Topic>();
       if (view !== 'tree') {
@@ -369,7 +374,10 @@ export function topicOps(ctx: Ctx): void {
         return `- ${label}（${t.id}）${t.tags.length ? ` #${t.tags.join(' #')}` : ''}${summary ? ` — ${summary}` : ''}`;
       };
       const active = all.filter((t) => t.archivedAt === null);
-      const walk = (parent: string | null, depth: number) => active.filter((t) => t.parentId === parent).sort((a, b) => a.createdAt - b.createdAt).forEach((t) => {
+      const posOf = (t: Topic) => t.order ?? t.createdAt;
+      const walk = (parent: string | null, depth: number) => active.filter((t) => t.parentId === parent)
+        .sort((a, b) => (posOf(a) - posOf(b)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .forEach((t) => {
         lines.push('  '.repeat(depth) + row(t, t.title));
         walk(t.id, depth + 1);
       });
@@ -437,11 +445,13 @@ export function topicOps(ctx: Ctx): void {
     },
   });
   op({
-    name: 'topics.update', about: '增量修改主题的标题、父主题、标签、引用的目录、成员、投递策略（routing）、默认可见性和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行。',
+    name: 'topics.update', about: '增量修改主题的标题、父主题、同级顺序、标签、引用的目录、成员、投递策略（routing）、默认可见性和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行且落在目标父级末尾。',
     input: object({
-      id, title: { type: 'string' }, parentId: { type: ['string', 'null'], description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 或 null 是顶层` }, tags: strings(),
+      id, title: { type: 'string' }, parentId: { type: ['string', 'null'], description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 或 null 是顶层（自动放在末尾，不能与 beforeId/afterId 同传）` },
+      beforeId: { type: 'string', description: '同级排序：把主题放到这个同级主题之前（不能与 parentId 或 afterId 同传）' },
+      afterId: { type: 'string', description: '同级排序：把主题放到这个同级主题之后（不能与 parentId 或 beforeId 同传）' },
+      tags: strings(),
       refs: strings('整份替换这个主题自己引用的目录'), topicRefs: strings('整份替换这个主题自己引用的主题编号'),
-      pinned: { type: 'boolean', description: '人在侧栏里把它置顶' },
       members: { ...membersInput, type: ['array', 'null'], description: '在这个主题里干活的成员。null 或空数组表示所有成员' },
       options: { type: 'object', additionalProperties: { type: 'object', additionalProperties: true }, description: '按插件编号分组的主题选项改动，省略保留，单键 null 清除。' },
       optionVersions: { type: 'object', additionalProperties: { type: 'integer' }, description: '各改动组编辑时的版本。' },
@@ -468,13 +478,15 @@ export function topicOps(ctx: Ctx): void {
         ...(parent !== undefined ? { impact: `将主题放到${parent ? topicLabel(parent) + '下' : '顶层'}。移动时子主题随行，继承的引用和能力可能改变` } : {}),
       };
     },
-    async run({ id: which, title, parentId, refs, topicRefs, members, routing, options, optionVersions, ...rest }: { id: string; title?: string; parentId?: string | null; tags?: string[]; pinned?: boolean; members?: string[] | null; routing?: TopicRouting; visibility?: 'all' | 'local'; view?: TopicView | null } & RefLists & OptionEdit, caller) {
+    async run({ id: which, title, parentId, beforeId, afterId, refs, topicRefs, members, routing, options, optionVersions, ...rest }: { id: string; title?: string; parentId?: string | null; beforeId?: string; afterId?: string; tags?: string[]; members?: string[] | null; routing?: TopicRouting; visibility?: 'all' | 'local'; view?: TopicView | null } & RefLists & OptionEdit, caller) {
       const found = need(which);
       const parent = parentOf(parentId);
       const by = caller.member?.id;
       const had = by && parent !== undefined && parent !== found.parentId ? await given(found.id) : undefined;
       const { topic, change } = topicOwnership(topics).edit(found.id, {
         ...rest,
+        ...(beforeId !== undefined ? { beforeId } : {}),
+        ...(afterId !== undefined ? { afterId } : {}),
         ...(members !== undefined ? { members: members ?? [] } : {}),
         routing: resolveRouting(routing ?? undefined, found.id),
         ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),

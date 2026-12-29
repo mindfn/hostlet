@@ -317,7 +317,7 @@ function ltree(key, kids, o) {
   }
   const path = o.rootPath ?? (typeof o.root === 'string' ? o.root : '');
   const body = walk(path, 0, o.branch ? o.branch(path).items : undefined);
-  return '<div class="group lr-list lr-tree' + (o.divider ? ' lined' : '') + '" data-own="units">' + (body || emptyState(o.empty || tc('list.emptyFolder'))) + '</div>';
+  return '<div class="group lr-list lr-tree' + (o.divider ? ' lined' : '') + '" data-tree="' + h(key) + '" data-own="units">' + (body || emptyState(o.empty || tc('list.emptyFolder'))) + '</div>';
 }
 /* 展开目录：已加载过的直接本地开合；第一次展开先画“加载中…”，接口返回后再画出下一级（数据变了才重画） */
 const TREE_FOLD_HOOKS = [];
@@ -387,6 +387,7 @@ function foldRow(d) {
    胶囊、头像堆、? 第一下只展开（不执行它的动作）；展开后再点：收起，有动作的照常执行 */
 const TAP_HOST = '.rstack, .cap, .help-q, .stream-message, .lr, [data-swap]', TAP_PEEK = '.rstack, .cap, .help-q';
 window.addEventListener('click', function (e) {
+  if (typeof CLICK_EAT !== 'undefined' && CLICK_EAT) return;
   if (!matchMedia('(hover: none)').matches) return;
   let host = e.target.closest ? e.target.closest(TAP_HOST) : null;
   let sameCap = true;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { topicText } from '../src/sdk/topic-text.ts';
@@ -880,4 +880,172 @@ test('summaryVersion optimistic lock tracks last author, rejects stale or cross-
   });
   assert.equal(legacyOk.status, 200);
   await again.close();
+});
+
+test('sibling ordering, cross-level append, rebalance rollback, 13th midpoint halving, and anchor-based undo', async () => {
+  const t = await testHost();
+  try {
+    const parent = t.topics.create({ title: 'Parent' });
+    const other = t.topics.create({ title: 'Other' });
+    const a = t.topics.create({ title: 'A', parentId: parent.id });
+    const b = t.topics.create({ title: 'B', parentId: parent.id });
+    const c = t.topics.create({ title: 'C', parentId: parent.id });
+    const childOrder = (pid: string | null) => t.topics.page('tree', pid ?? '', '', null, 100).map((x) => x.id);
+
+    // Reject conflicting or invalid placement arguments and raw order/pinned on HTTP PATCH.
+    const patchHttp = async (id: string, body: object) => {
+      const res = await fetch(`${t.host.url}/api/topics/${id}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json() as any };
+    };
+    assert.equal((await patchHttp(c.id, { beforeId: a.id, afterId: b.id })).status, 400);
+    assert.equal((await patchHttp(c.id, { parentId: other.id, beforeId: a.id })).status, 400);
+    assert.equal((await patchHttp(c.id, { order: 123 })).status, 400, 'raw order is not exposed on topics.update');
+    assert.equal((await patchHttp(c.id, { pinned: true })).status, 400, 'retired pinned is rejected on topics.update');
+    assert.equal((await patchHttp(c.id, { beforeId: other.id })).status, 400, 'anchor must share parent');
+    assert.equal((await patchHttp(c.id, { beforeId: c.id })).status, 400, 'cannot anchor to self');
+
+    // No-op placement writes nothing to disk or log.
+    const logBeforeNoop = t.topics.log(50).length;
+    const noopRes = t.topics.updateWithChange(b.id, { afterId: a.id });
+    assert.equal(noopRes.change, undefined);
+    assert.equal(t.topics.log(50).length, logBeforeNoop);
+
+    // Force equal timestamps on A & B (100, 100) and C (200), reload host, then insert C before B -> triggers rebalance.
+    for (const [one, ts] of [[a, 100], [b, 100], [c, 200]] as const) {
+      const file = join(one.dir, 'topic.json');
+      const disk = JSON.parse(readFileSync(file, 'utf8'));
+      disk.createdAt = ts;
+      delete disk.order;
+      writeFileSync(file, `${JSON.stringify(disk, null, 2)}\n`);
+    }
+    await t.close(true);
+    const t2 = await testHost(t.home);
+    try {
+      const treeEvents: any[] = [];
+      t2.watchPush('topics.tree', (payload) => treeEvents.push(payload));
+      const orderOf = (pid: string | null) => t2.topics.page('tree', pid ?? '', '', null, 100).map((x) => x.id);
+      assert.deepEqual(orderOf(parent.id), [a.id, b.id, c.id].sort((x, y) => (x === c.id ? 1 : y === c.id ? -1 : x < y ? -1 : 1)));
+      const [firstEq, secondEq] = orderOf(parent.id);
+      const logCountBefore = t2.topics.log(100).length;
+      const moved = t2.topics.updateWithChange(c.id, { beforeId: secondEq! });
+      assert.ok(moved.change, 'rebalance records one user tree-log entry');
+      assert.equal(t2.topics.log(100).length, logCountBefore + 1, 'rebalancing siblings emits exactly one log entry');
+      assert.deepEqual(orderOf(parent.id), [firstEq, c.id, secondEq]);
+      assert.deepEqual([t2.topics.get(firstEq!)!.order, t2.topics.get(c.id)!.order, t2.topics.get(secondEq!)!.order], [1024, 2048, 3072]);
+      assert.equal(treeEvents.length, 1, 'rebalance emits one topics.tree event');
+      assert.equal(treeEvents[0].reorderedParent, parent.id);
+
+      // Undo restores C after secondEq (not before firstEq despite old createdAt=200 < 1024!).
+      t2.topics.undo(moved.change!.id);
+      assert.deepEqual(orderOf(parent.id), [firstEq, secondEq, c.id]);
+
+      // 13 consecutive midpoint halvings inside a 1ms gap near Date.now() (~1.798e12):
+      // the 12th/13th exhausts IEEE-754 mantissa and triggers rebalance, and undoing an earlier change still restores cleanly.
+      const gapParent = t2.topics.create({ title: 'GapParent' });
+      const baseMs = Date.now();
+      const left = t2.topics.create({ title: 'Left', parentId: gapParent.id });
+      const right = t2.topics.create({ title: 'Right', parentId: gapParent.id });
+      const firstMoved = t2.topics.create({ title: 'FirstMoved', parentId: gapParent.id });
+      const tailAnchor = t2.topics.create({ title: 'TailAnchor', parentId: gapParent.id });
+      const extras = Array.from({ length: 14 }, (_, i) => t2.topics.create({ title: `Item${i}`, parentId: gapParent.id }));
+      for (const [one, ts] of [[left, baseMs], [right, baseMs + 1], [firstMoved, baseMs + 2], [tailAnchor, baseMs + 3], ...extras.map((e, i) => [e, baseMs + 10 + i] as const)] as const) {
+        const file = join(one.dir, 'topic.json');
+        const disk = JSON.parse(readFileSync(file, 'utf8'));
+        disk.createdAt = ts;
+        delete disk.order;
+        writeFileSync(file, `${JSON.stringify(disk, null, 2)}\n`);
+      }
+      await t2.close(true);
+      const t3 = await testHost(t.home);
+      try {
+        const gapEvents: any[] = [];
+        t3.watchPush('topics.tree', (payload) => gapEvents.push(payload));
+        const gapOrder = () => t3.topics.page('tree', gapParent.id, '', null, 100).map((x) => x.id);
+        // Move firstMoved between left & right BEFORE rebalance (its beforeAnchor is after right, before tailAnchor — neither moves later!).
+        const earlyChange = t3.topics.updateWithChange(firstMoved.id, { beforeId: right.id }).change!;
+        for (const item of extras) {
+          const res = t3.topics.updateWithChange(item.id, { beforeId: right.id });
+          assert.ok(res.change);
+        }
+        assert.deepEqual(gapOrder(), [left.id, firstMoved.id, ...extras.map((e) => e.id), right.id, tailAnchor.id]);
+        assert.ok(gapEvents.some((e) => e.reorderedParent === gapParent.id), 'precision exhaustion triggers sibling rebalance');
+        // Undo the earlier pre-rebalance change (earlyChange): recomputes order relative to post-rebalance right & tailAnchor!
+        t3.topics.undo(earlyChange.id);
+        const afterUndoEarly = gapOrder();
+        assert.equal(afterUndoEarly.indexOf(firstMoved.id), afterUndoEarly.indexOf(right.id) + 1, 'earlier pre-rebalance change undoes cleanly using post-rebalance neighbor orders');
+        assert.equal(afterUndoEarly.indexOf(tailAnchor.id), afterUndoEarly.indexOf(firstMoved.id) + 1);
+
+        // Cross-level reparent appends to the end of target parent and newly created topic appends after it.
+        const movedCross = t3.topics.updateWithChange(extras[0]!.id, { parentId: other.id });
+        assert.equal(t3.topics.page('tree', other.id, '', null, 100).at(-1)!.id, extras[0]!.id);
+        const newer = t3.topics.create({ title: 'Newer', parentId: other.id });
+        assert.deepEqual(t3.topics.page('tree', other.id, '', null, 100).map((x) => x.id), [extras[0]!.id, newer.id]);
+        // Undo cross-level move puts extras[0] back into gapParent in its original position (after left, before extras[1]).
+        t3.topics.undo(movedCross.change!.id);
+        const restoredGap = gapOrder();
+        assert.equal(restoredGap.indexOf(extras[0]!.id), restoredGap.indexOf(left.id) + 1);
+
+        // Unreliable reorder undo returns 409: moved away to another parent, or recorded neighbors inverted/removed.
+        const uParent = t3.topics.create({ title: 'Undo409' });
+        const u1 = t3.topics.create({ title: 'U1', parentId: uParent.id });
+        const u2 = t3.topics.create({ title: 'U2', parentId: uParent.id });
+        const u3 = t3.topics.create({ title: 'U3', parentId: uParent.id });
+        const u4 = t3.topics.create({ title: 'U4', parentId: uParent.id });
+        const moveU2ToEnd = t3.topics.updateWithChange(u2.id, { afterId: u4.id }); // beforeAnchor: after u1, before u3
+        t3.topics.update(u1.id, { afterId: u3.id }); // invert u1 and u3 -> [u3, u1, u4, u2]
+        assert.throws(() => t3.topics.undo(moveU2ToEnd.change!.id), { status: 409 });
+        const moveU4First = t3.topics.updateWithChange(u4.id, { beforeId: u3.id });
+        t3.topics.update(u4.id, { parentId: other.id }); // moved to another parent
+        assert.throws(() => t3.topics.undo(moveU4First.change!.id), { status: 409 });
+
+        // Rollback on rebalance log failure: sibling orders on disk, in memory, and in index stay untouched and zero push emitted.
+        const rbParent = t3.topics.create({ title: 'Rollback' });
+        const r1 = t3.topics.create({ title: 'R1', parentId: rbParent.id });
+        const r2 = t3.topics.create({ title: 'R2', parentId: rbParent.id });
+        const r3 = t3.topics.create({ title: 'R3', parentId: rbParent.id });
+        for (const [one, ts] of [[r1, 500], [r2, 500], [r3, 600]] as const) {
+          const file = join(one.dir, 'topic.json');
+          const disk = JSON.parse(readFileSync(file, 'utf8'));
+          disk.createdAt = ts;
+          delete disk.order;
+          writeFileSync(file, `${JSON.stringify(disk, null, 2)}\n`);
+        }
+        await t3.close(true);
+        const t4 = await testHost(t.home);
+        try {
+          const rbEvents: any[] = [];
+          t4.watchPush('topics.tree', (payload) => rbEvents.push(payload));
+          const logPath = join(t.home, 'topics', 'tree-log.jsonl');
+          const savedLog = readFileSync(logPath, 'utf8');
+          const [rbFirst, rbSecond] = t4.topics.page('tree', rbParent.id, '', null, 100).map((x) => x.id);
+          // Replace tree-log.jsonl with a directory so appendFileSync fails right after siblings are written.
+          rmSync(logPath);
+          mkdirSync(logPath);
+          try {
+            assert.throws(() => t4.topics.update(r3.id, { beforeId: rbSecond! }));
+          } finally {
+            rmSync(logPath, { recursive: true });
+            writeFileSync(logPath, savedLog);
+          }
+          assert.equal(rbEvents.length, 0, 'failed rebalance emits zero topics.tree pushes');
+          assert.deepEqual(t4.topics.page('tree', rbParent.id, '', null, 100).map((x) => x.id), [rbFirst, rbSecond, r3.id]);
+          for (const id of [rbFirst!, rbSecond!, r3.id]) {
+            assert.equal(t4.topics.get(id)!.order, undefined, `in-memory order rolled back for ${id}`);
+            const disk = JSON.parse(readFileSync(join(t.home, 'topics', id, 'topic.json'), 'utf8'));
+            assert.equal(disk.order, undefined, `disk order rolled back for ${id}`);
+          }
+        } finally {
+          await t4.close();
+        }
+      } finally {
+        await t3.close(true).catch(() => {});
+      }
+    } finally {
+      await t2.close(true).catch(() => {});
+    }
+  } finally {
+    await t.close(true).catch(() => {});
+  }
 });

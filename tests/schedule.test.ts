@@ -579,7 +579,6 @@ test('a registered operation hangs off its plugin and keeps the saved schedule t
   assert.equal(system?.system, true);
   const inbox = t.topics.children(system.id).find(({ plugin }) => plugin === 'signals')!;
   assert.equal(inbox?.title, '信号');
-  assert.equal(inbox.pinned, true);
   assert.deepEqual(inbox.view, { main: 'signals.inbox', panel: 'chat', args: { defaultScope: 'all' } });
   assert.deepEqual([task.op, task.about, task.ref, task.topicId, task.args], ['signals.refresh', '定时刷新信号源', `chat-${inbox.id}`, undefined, {}]);
   t.topics.update(inbox.id, { title: '订阅' });
