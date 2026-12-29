@@ -61,12 +61,14 @@ function inspectRprVisibility(raw: string): VisibilityFlags {
   if (!raw) return {};
   const flags: VisibilityFlags = {};
   if (/<(?:\w+:)?(?:rPrChange|del|ins)\b/.test(raw)) flags.blocked = true;
-  const vanishMatch = /<(?:\w+:)?vanish\b[^>]*>/.exec(raw);
-  if (vanishMatch) flags.vanish = parseBoolFlag(vanishMatch[0]);
-  const specVanishMatch = /<(?:\w+:)?specVanish\b[^>]*>/.exec(raw);
-  if (specVanishMatch && parseBoolFlag(specVanishMatch[0])) flags.vanish = true;
-  const webHiddenMatch = /<(?:\w+:)?webHidden\b[^>]*>/.exec(raw);
-  if (webHiddenMatch) flags.webHidden = parseBoolFlag(webHiddenMatch[0]);
+  const vanishTags = [...raw.matchAll(/<(?:\w+:)?vanish\b[^>]*>/g)];
+  if (vanishTags.length > 1) flags.blocked = true;
+  else if (vanishTags.length === 1) flags.vanish = parseBoolFlag(vanishTags[0]![0]);
+  const specVanishTags = [...raw.matchAll(/<(?:\w+:)?specVanish\b[^>]*>/g)];
+  if (specVanishTags.some((m) => parseBoolFlag(m[0]))) flags.blocked = true;
+  const webHiddenTags = [...raw.matchAll(/<(?:\w+:)?webHidden\b[^>]*>/g)];
+  if (webHiddenTags.length > 1) flags.blocked = true;
+  else if (webHiddenTags.length === 1) flags.webHidden = parseBoolFlag(webHiddenTags[0]![0]);
   return flags;
 }
 
@@ -124,10 +126,13 @@ function parseStylesVisibility(stylesXml: string | null, broken: boolean): Style
   let rprStart = -1;
   let inTblStylePr = false;
 
-  const mergeFlags = (target: VisibilityFlags, next: VisibilityFlags) => {
+  // Style-level flags are monotonically sticky: per WordprocessingML toggle rules,
+  // w:vanish w:val="0" inside a derived or higher-layer style does NOT clear an inherited
+  // hidden state; only direct run formatting (<w:r><w:rPr><w:vanish w:val="0"/>) can unhide.
+  const mergeStyleFlags = (target: VisibilityFlags, next: VisibilityFlags) => {
     if (next.blocked) target.blocked = true;
-    if (next.vanish !== undefined) target.vanish = next.vanish;
-    if (next.webHidden !== undefined) target.webHidden = next.webHidden;
+    if (next.vanish) target.vanish = true;
+    if (next.webHidden) target.webHidden = true;
   };
 
   parser.on('openTag', (name, attrs, decode, empty, context) => {
@@ -140,7 +145,7 @@ function parseStylesVisibility(stylesXml: string | null, broken: boolean): Style
     if (inRprDefault && name === 'w:rPr') {
       const at = context();
       rprStart = pos(at);
-      if (empty) mergeFlags(defaults, inspectRprVisibility(at.data));
+      if (empty) mergeStyleFlags(defaults, inspectRprVisibility(at.data));
       else { inStyleRpr = true; rprDepth = 1; }
       return;
     }
@@ -188,7 +193,7 @@ function parseStylesVisibility(stylesXml: string | null, broken: boolean): Style
         if (inTblStylePr) {
           if (f.blocked || f.vanish || f.webHidden) curStyle.flags.blocked = true;
         } else {
-          mergeFlags(curStyle.flags, f);
+          mergeStyleFlags(curStyle.flags, f);
         }
       } else {
         inStyleRpr = true;
@@ -210,12 +215,12 @@ function parseStylesVisibility(stylesXml: string | null, broken: boolean): Style
         const raw = stylesXml.slice(rprStart, pos(at) + at.data.length);
         const f = inspectRprVisibility(raw);
         if (inRprDefault) {
-          mergeFlags(defaults, f);
+          mergeStyleFlags(defaults, f);
         } else if (curStyle) {
           if (inTblStylePr) {
             if (f.blocked || f.vanish || f.webHidden) curStyle.flags.blocked = true;
           } else {
-            mergeFlags(curStyle.flags, f);
+            mergeStyleFlags(curStyle.flags, f);
           }
         }
         inStyleRpr = false;
@@ -256,15 +261,9 @@ function parseStylesVisibility(stylesXml: string | null, broken: boolean): Style
       curId = entry.basedOn;
     }
     const merged: VisibilityFlags = {};
-    for (let i = chain.length - 1; i >= 0; i--) mergeFlags(merged, chain[i]!.flags);
+    for (let i = chain.length - 1; i >= 0; i--) mergeStyleFlags(merged, chain[i]!.flags);
     resolvedCache.set(styleId, merged);
     return merged;
-  };
-
-  const applyLayer = (state: { vanish: boolean; webHidden: boolean; blocked: boolean }, layer: VisibilityFlags) => {
-    if (layer.blocked) state.blocked = true;
-    if (layer.vanish !== undefined) state.vanish = layer.vanish;
-    if (layer.webHidden !== undefined) state.webHidden = layer.webHidden;
   };
 
   return {
@@ -275,17 +274,21 @@ function parseStylesVisibility(stylesXml: string | null, broken: boolean): Style
       return !!resolveStyle(effectiveP).blocked;
     },
     isRunHidden(inTable, tblStyleId, pStyleId, rStyleId, directRprRaw) {
-      const state = { vanish: false, webHidden: false, blocked: false };
-      applyLayer(state, defaults);
+      const inherited: VisibilityFlags = {};
+      mergeStyleFlags(inherited, defaults);
       if (inTable) {
         const effectiveTbl = tblStyleId ?? defaultTableStyleId;
-        if (effectiveTbl) applyLayer(state, resolveStyle(effectiveTbl));
+        if (effectiveTbl) mergeStyleFlags(inherited, resolveStyle(effectiveTbl));
       }
-      applyLayer(state, resolveStyle(pStyleId ?? defaultParagraphStyleId));
+      mergeStyleFlags(inherited, resolveStyle(pStyleId ?? defaultParagraphStyleId));
       const effectiveChar = rStyleId ?? defaultCharStyleId;
-      if (effectiveChar) applyLayer(state, resolveStyle(effectiveChar));
-      applyLayer(state, inspectRprVisibility(directRprRaw));
-      return state.blocked || state.vanish || state.webHidden;
+      if (effectiveChar) mergeStyleFlags(inherited, resolveStyle(effectiveChar));
+
+      const direct = inspectRprVisibility(directRprRaw);
+      const blocked = !!(inherited.blocked || direct.blocked);
+      const vanish = direct.vanish !== undefined ? direct.vanish : !!inherited.vanish;
+      const webHidden = direct.webHidden !== undefined ? direct.webHidden : !!inherited.webHidden;
+      return blocked || vanish || webHidden;
     },
   };
 }

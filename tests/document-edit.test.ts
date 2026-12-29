@@ -314,7 +314,8 @@ test('DOCX editor locks runs hidden via inherited styles, cycles, or broken styl
   const rels = 'http://schemas.openxmlformats.org/package/2006/relationships';
   const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
-  // 1. Character style with w:vanish, paragraph style with basedOn w:vanish, explicit w:vanish val="0" override, and cyclic basedOn.
+  // 1. Character style with w:vanish, derived style with w:vanish w:val="0" (stays hidden per toggle rules),
+  //    direct run w:vanish w:val="0" override (visible), paragraph style with basedOn w:webHidden, and cyclic basedOn.
   const styledPath = join(project, 'inherited-hidden.docx');
   const styledRes = refResource(ref.refId, 'inherited-hidden.docx');
   const styledZip = new JSZip();
@@ -323,8 +324,10 @@ test('DOCX editor locks runs hidden via inherited styles, cycles, or broken styl
   styledZip.file('word/_rels/document.xml.rels', `<Relationships xmlns="${rels}"><Relationship Id="rId1" Type="${office}/styles" Target="styles.xml"/></Relationships>`);
   styledZip.file('word/styles.xml', `<w:styles xmlns:w="${word}">
     <w:style w:type="character" w:styleId="HiddenChar"><w:rPr><w:vanish/></w:rPr></w:style>
+    <w:style w:type="character" w:styleId="DerivedCharFalse"><w:basedOn w:val="HiddenChar"/><w:rPr><w:vanish w:val="0"/></w:rPr></w:style>
     <w:style w:type="paragraph" w:styleId="HiddenParaBase"><w:rPr><w:webHidden/></w:rPr></w:style>
     <w:style w:type="paragraph" w:styleId="HiddenParaChild"><w:basedOn w:val="HiddenParaBase"/></w:style>
+    <w:style w:type="paragraph" w:styleId="DerivedParaFalse"><w:basedOn w:val="HiddenParaBase"/><w:rPr><w:webHidden w:val="0"/></w:rPr></w:style>
     <w:style w:type="paragraph" w:styleId="SepStyle"><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:style>
     <w:style w:type="paragraph" w:styleId="CycleA"><w:basedOn w:val="CycleB"/></w:style>
     <w:style w:type="paragraph" w:styleId="CycleB"><w:basedOn w:val="CycleA"/></w:style>
@@ -332,28 +335,34 @@ test('DOCX editor locks runs hidden via inherited styles, cycles, or broken styl
   styledZip.file('word/document.xml', `<w:document xmlns:w="${word}"><w:body>
     <w:p>
       <w:r><w:rPr><w:rStyle w:val="HiddenChar"/></w:rPr><w:t>CharHidden</w:t></w:r>
+      <w:r><w:rPr><w:rStyle w:val="DerivedCharFalse"/></w:rPr><w:t>DerivedStyleFalseStillHidden</w:t></w:r>
+      <w:r><w:rPr><w:rStyle w:val="DerivedCharFalse"/><w:vanish w:val="0"/></w:rPr><w:t>DirectFalseOverridesDerived</w:t></w:r>
       <w:r><w:rPr><w:rStyle w:val="HiddenChar"/><w:vanish w:val="0"/></w:rPr><w:t>ExplicitVisible</w:t></w:r>
       <w:r><w:t>PlainVisible</w:t></w:r>
     </w:p>
     <w:p><w:pPr><w:pStyle w:val="SepStyle"/></w:pPr><w:r><w:t>ParaMarkVanishOnly</w:t></w:r></w:p>
     <w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>
     <w:p><w:pPr><w:pStyle w:val="HiddenParaChild"/></w:pPr><w:r><w:t>InheritedParaHidden</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="DerivedParaFalse"/></w:pPr><w:r><w:t>DerivedParaFalseStillHidden</w:t></w:r></w:p>
     <w:p><w:pPr><w:pStyle w:val="CycleA"/></w:pPr><w:r><w:t>CyclicStylePara</w:t></w:r></w:p>
   </w:body></w:document>`);
   writeFileSync(styledPath, await styledZip.generateAsync({ type: 'nodebuffer' }));
 
   const data = await api.read(styledRes).then((r) => r.json());
   assert.deepEqual(data.segments, [
-    { index: 0, text: 'ExplicitVisible' },
-    { index: 1, text: 'PlainVisible' },
-    { index: 2, text: 'ParaMarkVanishOnly' },
+    { index: 0, text: 'DirectFalseOverridesDerived' },
+    { index: 1, text: 'ExplicitVisible' },
+    { index: 2, text: 'PlainVisible' },
+    { index: 3, text: 'ParaMarkVanishOnly' },
   ]);
-  // Applying out-of-range segment (trying to touch hidden text) is rejected; editing visible text leaves hidden runs intact.
-  assert.equal((await api.save({ resource: styledRes, revision: data.revision, segments: [{ index: 3, text: 'Nope' }] })).status, 400);
-  assert.equal((await api.save({ resource: styledRes, revision: data.revision, segments: [{ index: 1, text: 'EditedVisible' }] })).status, 200);
+  // Applying out-of-range segment (trying to touch hidden text) is rejected; editing visible text leaves all hidden runs intact.
+  assert.equal((await api.save({ resource: styledRes, revision: data.revision, segments: [{ index: 4, text: 'Nope' }] })).status, 400);
+  assert.equal((await api.save({ resource: styledRes, revision: data.revision, segments: [{ index: 2, text: 'EditedVisible' }] })).status, 200);
   const savedXml = await (await JSZip.loadAsync(readFileSync(styledPath))).file('word/document.xml')!.async('string');
   assert(savedXml.includes('<w:t>CharHidden</w:t>'));
+  assert(savedXml.includes('<w:t>DerivedStyleFalseStillHidden</w:t>'));
   assert(savedXml.includes('<w:t>InheritedParaHidden</w:t>'));
+  assert(savedXml.includes('<w:t>DerivedParaFalseStillHidden</w:t>'));
   assert(savedXml.includes('<w:t>CyclicStylePara</w:t>'));
   assert(savedXml.includes('<w:t>EditedVisible</w:t>'));
 
@@ -580,6 +589,19 @@ test('office-edit browser helpers match Node SHA-256 fallback and enforce XLSX v
   assert.deepEqual(parseXlsxInputValue('0.123456789012345678', { origValue: 0, textFormat: false }), { value: '0.123456789012345678' });
   assert.deepEqual(parseXlsxInputValue('-1234567890.123456', { origValue: 0, textFormat: false }), { value: '-1234567890.123456' });
   assert.deepEqual(parseXlsxInputValue('12345678901234567', { origValue: null, textFormat: false }), { value: '12345678901234567' });
+  // Ordinary zeros remain numeric 0; non-zero decimals that underflow to 0 or subnormal stay exact text.
+  for (const zeroText of ['0', '-0', '0.0', '0.00']) {
+    const out = parseXlsxInputValue(zeroText, { origValue: 1, textFormat: false });
+    assert.deepEqual(out, { value: 0 });
+    assert.equal(Object.is((out as { value: number }).value, 0), true);
+  }
+  const underflowTiny = '0.' + '0'.repeat(330) + '1';
+  const negUnderflowTiny = '-' + underflowTiny;
+  const subnormalTiny = '0.' + '0'.repeat(315) + '12345';
+  assert.deepEqual(parseXlsxInputValue(underflowTiny, { origValue: 0, textFormat: false }), { value: underflowTiny });
+  assert.deepEqual(parseXlsxInputValue(negUnderflowTiny, { origValue: 0, textFormat: false }), { value: negUnderflowTiny });
+  assert.deepEqual(parseXlsxInputValue(subnormalTiny, { origValue: 0, textFormat: false }), { value: subnormalTiny });
+  assert.deepEqual(parseXlsxInputValue('0.00000123456789012345', { origValue: 0, textFormat: false }), { value: 1.23456789012345e-6 });
   assert.deepEqual(parseXlsxInputValue('false', { origValue: true, textFormat: false }), { value: false });
 });
 

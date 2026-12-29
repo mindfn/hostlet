@@ -321,13 +321,17 @@ export function formatSheetValue(value) {
   return String(value);
 }
 
+// Smallest positive normalized IEEE-754 binary64 (matches Excel's normalized minimum).
+// Smaller non-zero decimals underflow to 0 or lose precision as subnormals, so keep them as exact text.
+const MIN_NORMAL_NUMBER = 2.2250738585072014e-308;
+
 /**
  * Infer XLSX value type from edited text:
  * - Reject '='-prefixed formula strings (interactive convention).
  * - Empty string -> null (clear cell).
  * - Existing text cells and '@' text-formatted cells keep string type.
  * - Existing boolean cells accept TRUE/FALSE as boolean.
- * - Strict finite decimal numbers (no leading zeros, <= 15 significant digits) on numeric/empty cells become number.
+ * - Strict finite decimal numbers (no leading zeros, <= 15 significant digits, no subnormal/zero underflow) become number.
  */
 export function parseXlsxInputValue(raw, { origValue, textFormat }) {
   if (raw.startsWith('=')) return { error: 'formula' };
@@ -339,8 +343,9 @@ export function parseXlsxInputValue(raw, { origValue, textFormat }) {
   }
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
     const sig = trimmed.replace(/^-/, '').replace('.', '').replace(/^0+/, '');
+    if (sig.length === 0) return { value: 0 };
     const num = Number(trimmed);
-    if (sig.length <= 15 && Number.isFinite(num)) return { value: num };
+    if (sig.length <= 15 && Number.isFinite(num) && Math.abs(num) >= MIN_NORMAL_NUMBER) return { value: num };
   }
   return { value: raw };
 }
