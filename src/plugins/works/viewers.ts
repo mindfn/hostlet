@@ -4,7 +4,7 @@ import { fileMime } from 'hostlet/sdk';
 import type {
   Locator, OpenTarget, ResolvedResource, ResourceRef, ResourceView, ViewerRegistration,
 } from 'hostlet/sdk';
-import { textEditor } from './editors.ts';
+import { textEditor, wordEditor, xlsxEditor } from './editors.ts';
 
 export const TEXT_LIMIT = 400_000;
 const BINARY_PROBE_LIMIT = 8192;
@@ -32,9 +32,9 @@ const media = { annotatable: true, actions: ['open', 'goto', 'play', 'pause'], l
 const text = builtin('text', 'text');
 const html = builtin('html', 'text');
 const officeFormats = [
-  { id: 'word', match: { exts: ['docx'] }, capabilities: reading, open: builtin('docx') },
+  { id: 'word', match: { exts: ['docx'] }, capabilities: reading, editor: wordEditor, open: builtin('docx') },
   { id: 'presentation', match: { exts: ['pptx'] }, capabilities: { ...selecting, link: ['page'] }, open: builtin('pptx') },
-  { id: 'excel', match: { exts: ['xlsx'] }, capabilities: reading, open: builtin('xlsx') },
+  { id: 'excel', match: { exts: ['xlsx'] }, capabilities: reading, editor: xlsxEditor, open: builtin('xlsx') },
 ];
 export function isOfficePath(path: string): boolean {
   const ext = extname(path).slice(1).toLowerCase();

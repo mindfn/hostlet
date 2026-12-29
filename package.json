@@ -52,6 +52,7 @@
     "pdfjs-dist": "6.5.438",
     "pptx-wasm": "0.3.0",
     "read-excel-file": "9.3.20",
+    "saxen": "11.2.0",
     "semver": "7.8.6",
     "yaml": "2.9.1"
   },

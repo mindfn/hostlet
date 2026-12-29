@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import { hash } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -7,6 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import JSZip from 'jszip';
+import readXlsxFile from 'read-excel-file/node';
 import { revealCommand } from '#platform';
 import type { Entry } from '../src/core/entry.ts';
 import { refResource, topicPathResource, topicResource } from '../src/core/resource.ts';
@@ -15,9 +17,9 @@ import { testDirectory, testHost } from './helpers.ts';
 
 function documentApi(url: string, topicId: string) {
   const base = url + '/api/topics/' + topicId;
-  const query = (resource: ResourceRef) => '?' + new URLSearchParams({ resource });
+  const query = (resource: ResourceRef, extra?: Record<string, string>) => '?' + new URLSearchParams({ resource, ...extra });
   return {
-    read: (resource: ResourceRef) => fetch(base + '/files/edit' + query(resource)),
+    read: (resource: ResourceRef, extra?: Record<string, string>) => fetch(base + '/files/edit' + query(resource, extra)),
     view: (resource: ResourceRef) => fetch(base + '/works/resource' + query(resource)).then((response) => response.json()),
     save: (input: object) => fetch(base + '/files/edit', {
       method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input),
@@ -132,7 +134,7 @@ test('a long Markdown source saves in full and concurrent saves cannot overwrite
   await t.close();
 });
 
-test('Office previews stay read-only and only the local console can hand an Office original to the OS', async (test) => {
+test('Office previews expose PPTX read-only and only the local console can hand an Office original to the OS', async (test) => {
   let entry!: Entry;
   const t = await testHost(undefined, [{ name: 'test-dispatch', start(ctx) { entry = ctx.get('entry'); } }]);
   test.after(() => t.close());
@@ -162,10 +164,11 @@ test('Office previews stay read-only and only the local console can hand an Offi
     const view = await api.view(resource);
     assert.equal(view.open.renderer, ext);
     assert.equal(view.capabilities.annotatable, true);
-    assert.equal(view.capabilities.editable, false);
+    assert.equal(view.capabilities.editable, ext !== 'pptx');
     assert.equal(view.launch, true);
+    // Stub ZIP lacks Word/Excel main parts (and PPTX has no editor), so read/save stay 415.
     assert.equal((await api.read(resource)).status, 415);
-    assert.equal((await api.save({ resource, revision: 'unused', text: 'Overwrite' })).status, 415);
+    assert.equal((await api.save({ resource, revision: 'unused', text: 'Overwrite' })).status, ext === 'pptx' ? 415 : 409);
     const before = launch.mock.callCount();
     assert.equal((await open(t.host.url, resource, { origin: gatewayUrl })).status, 403);
     assert.equal((await open(gatewayUrl, resource)).status, 403);
@@ -184,6 +187,312 @@ test('Office previews stay read-only and only the local console can hand an Offi
   }
   assert.equal((await open(t.host.url, refResource(ref.refId, 'missing.docx'))).status, 404);
   assert.equal(launch.mock.callCount(), before);
+});
+
+test('DOCX in-place editor merges identical runs, preserves hint/lang and read-only structures, and saves losslessly', async (tCtx) => {
+  const t = await testHost(), project = testDirectory('docx-edit-');
+  tCtx.after(() => t.close());
+  const topic = t.topics.create({ title: 'DOCX edit', refs: [{ path: project }] });
+  const ref = t.topics.refsOf(topic.id)[0]!;
+  const resource = refResource(ref.refId, 'sample.docx'), path = join(project, 'sample.docx');
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const math = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
+  const rels = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="${word}" xmlns:m="${math}" xmlns:r="${office}">
+<w:body>
+  <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+    <w:r w:rsidR="001"><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:b/></w:rPr><w:t>Hello </w:t></w:r>
+    <w:proofErr w:type="spellStart"/>
+    <w:r w:rsidR="002"><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:b/><w:noProof/></w:rPr><w:lastRenderedPageBreak/><w:t>World</w:t></w:r>
+    <w:proofErr w:type="spellEnd"/>
+    <w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hint="eastAsia"/><w:b/></w:rPr><w:t>中文</w:t></w:r>
+    <w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:b/><w:lang w:val="en-US"/></w:rPr><w:t>Lang</w:t></w:r>
+  </w:p>
+  <w:p>
+    <w:r><w:rPr><w:b/></w:rPr><w:t>Line 1</w:t><w:br/><w:t>Line 2</w:t></w:r>
+    <w:hyperlink r:id="rId1"><w:r><w:t>ReadOnlyLink</w:t></w:r></w:hyperlink>
+    <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
+    <w:ins w:id="1" w:author="A"><w:r><w:t>TrackedIns</w:t></w:r></w:ins>
+    <w:del w:id="2" w:author="A"><w:r><w:delText>TrackedDel</w:delText></w:r></w:del>
+    <w:r><w:rPr><w:vanish/></w:rPr><w:t>HiddenText</w:t></w:r>
+    <m:oMath><m:r><m:t>x+y</m:t></m:r></m:oMath>
+  </w:p>
+  <w:sdt><w:sdtContent><w:p><w:r><w:t>SdtReadOnly</w:t></w:r></w:p></w:sdtContent></w:sdt>
+  <w:p><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>TextboxReadOnly</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r></w:p>
+  <w:tbl><w:tr><w:tc><w:p><w:pPr><w:rPr><w:color w:val="0055AA"/></w:rPr></w:pPr></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>
+</w:body>
+</w:document>`;
+  const zip = new JSZip();
+  const entries = {
+    '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+    '_rels/.rels': `<Relationships xmlns="${rels}"><Relationship Id="doc" Type="${office}/officeDocument" Target="word/document.xml"/></Relationships>`,
+    'word/document.xml': documentXml,
+    'word/header1.xml': `<w:hdr xmlns:w="${word}"><w:p><w:r><w:t>HeaderText</w:t></w:r></w:p></w:hdr>`,
+    'word/styles.xml': `<w:styles xmlns:w="${word}"><w:style w:type="paragraph" w:styleId="Heading1"/></w:styles>`,
+    'word/media/sample.png': Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADElEQVQIHWP4z8DwHwAFgAI/8wWqVQAAAABJRU5ErkJggg==', 'base64'),
+  };
+  for (const [name, bytes] of Object.entries(entries)) zip.file(name, bytes, { createFolders: false });
+  writeFileSync(path, await zip.generateAsync({ type: 'nodebuffer' }));
+
+  const api = documentApi(t.host.url, topic.id);
+  const view = await api.view(resource);
+  assert.equal(view.capabilities.editable, true);
+
+  const editData = await api.read(resource).then((r) => r.json());
+  assert.equal(editData.format, 'docx');
+  assert.equal(editData.part, 'word/document.xml');
+  // Runs differing in w:hint or w:lang are NOT merged; identical rPr across proofErr/lastRenderedPageBreak ARE merged.
+  assert.deepEqual(editData.segments, [
+    { index: 0, text: 'Hello World' },
+    { index: 1, text: '中文' },
+    { index: 2, text: 'Lang' },
+    { index: 3, text: 'Line 1' },
+    { index: 4, text: 'Line 2' },
+    { index: 5, text: '' },
+    { index: 6, text: '' },
+  ]);
+  assert.equal(editData.marks[0].kind, 'run');
+  assert.equal(editData.marks[0].firstText, 'Hello ');
+  assert.equal(editData.marks[3].kind, 'split');
+  assert.equal(editData.marks[4].kind, 'split-part');
+  assert.equal(editData.marks[5].kind, 'empty-p');
+
+  // Payload validation: must supply exactly one matching payload.
+  assert.equal((await api.save({ resource, revision: editData.revision, text: 'wrong' })).status, 400);
+  assert.equal((await api.save({ resource, revision: editData.revision, text: 'a', segments: [] })).status, 400);
+  assert.equal((await api.save({ resource, revision: editData.revision, segments: [{ index: 99, text: 'oob' }] })).status, 400);
+
+  // Apply edits across merged run, split-br run, and styled/empty table cells.
+  const saveRes = await api.save({
+    resource,
+    revision: editData.revision,
+    segments: [
+      { index: 0, text: '  🙂 Updated & <Title>  ' },
+      { index: 4, text: 'Line 2 edited' },
+      { index: 5, text: 'Styled cell' },
+      { index: 6, text: 'Plain empty cell' },
+    ],
+  });
+  assert.equal(saveRes.status, 200);
+
+  // Verify every non-document ZIP part is byte-identical.
+  const savedZip = await JSZip.loadAsync(readFileSync(path));
+  assert.deepEqual(Object.keys(savedZip.files).sort(), Object.keys(entries).sort());
+  for (const [name, bytes] of Object.entries(entries)) {
+    if (name === 'word/document.xml') continue;
+    assert.deepEqual(await savedZip.file(name)!.async('nodebuffer'), Buffer.from(bytes));
+  }
+  const savedXml = await savedZip.file('word/document.xml')!.async('string');
+  assert(savedXml.includes('<w:t xml:space="preserve">  🙂 Updated &amp; &lt;Title&gt;  </w:t>'));
+  assert(savedXml.includes('<w:t>Line 1</w:t><w:br/><w:t>Line 2 edited</w:t>'));
+  assert(savedXml.includes('<w:r><w:rPr><w:color w:val="0055AA"/></w:rPr><w:t xml:space="preserve">Styled cell</w:t></w:r>'));
+  assert(savedXml.includes('<w:p><w:r><w:t xml:space="preserve">Plain empty cell</w:t></w:r></w:p>'));
+  // Read-only elements untouched verbatim.
+  for (const intact of ['ReadOnlyLink', '<w:t>7</w:t>', 'TrackedIns', 'TrackedDel', 'HiddenText', 'x+y', 'SdtReadOnly', 'TextboxReadOnly']) {
+    assert(savedXml.includes(intact), `Expected read-only token preserved: ${intact}`);
+  }
+  // Stale revision rejected with 409.
+  assert.equal((await api.save({ resource, revision: editData.revision, segments: [{ index: 1, text: 'stale' }] })).status, 409);
+
+  // Re-read updated segments cleanly.
+  const reread = await api.read(resource).then((r) => r.json());
+  assert.equal(reread.segments[0].text, '  🙂 Updated & <Title>  ');
+  assert.equal(reread.segments[4].text, 'Line 2 edited');
+  assert.equal(reread.segments[5].text, 'Styled cell');
+  assert.equal(reread.segments[6].text, 'Plain empty cell');
+});
+
+test('XLSX in-place editor loads per sheet, locks formulas/array-ranges/merges/dates/rich-text/protected sheets, and writes losslessly', async (tCtx) => {
+  const t = await testHost(), project = testDirectory('xlsx-edit-');
+  tCtx.after(() => t.close());
+  const topic = t.topics.create({ title: 'XLSX edit', refs: [{ path: project }] });
+  const ref = t.topics.refsOf(topic.id)[0]!;
+  const resource = refResource(ref.refId, 'sheet.xlsx'), path = join(project, 'sheet.xlsx');
+  const ss = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const relPkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const relOffice = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+  const entries: Record<string, string> = {
+    '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+    '_rels/.rels': `<Relationships xmlns="${relPkg}"><Relationship Id="rId1" Type="${relOffice}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    'xl/_rels/workbook.xml.rels': `<Relationships xmlns="${relPkg}">
+      <Relationship Id="rId1" Type="${relOffice}/worksheet" Target="worksheets/sheet1.xml"/>
+      <Relationship Id="rId2" Type="${relOffice}/worksheet" Target="worksheets/sheet2.xml"/>
+      <Relationship Id="rId3" Type="${relOffice}/worksheet" Target="worksheets/sheet3.xml"/>
+      <Relationship Id="rId4" Type="${relOffice}/styles" Target="styles.xml"/>
+      <Relationship Id="rId5" Type="${relOffice}/sharedStrings" Target="sharedStrings.xml"/>
+    </Relationships>`,
+    'xl/workbook.xml': `<workbook xmlns="${ss}" xmlns:r="${relOffice}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Locked" sheetId="2" r:id="rId2"/><sheet name="PrefsOnly" sheetId="3" r:id="rId3"/></sheets><calcPr calcId="144525"/></workbook>`,
+    'xl/styles.xml': `<styleSheet xmlns="${ss}">
+      <numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>
+      <cellXfs count="4">
+        <xf numFmtId="0"/>
+        <xf numFmtId="14"/>
+        <xf numFmtId="164"/>
+        <xf numFmtId="49"/>
+      </cellXfs>
+    </styleSheet>`,
+    'xl/sharedStrings.xml': `<sst xmlns="${ss}" count="2" uniqueCount="2"><si><t>PlainShared</t></si><si><r><rPr><b/></rPr><t>Rich</t></r><r><t>Text</t></r></si></sst>`,
+    // Sheet 1: merged A1:B1, direct formula D2, array formula E2:E4 where E3/E4 have NO <f> tag (only cached <v>),
+    // date cells F2 (built-in) & G2 (custom), rich-text H2, error I2, cm metadata J2, @ text K2, plain cells A2/B2/C2.
+    'xl/worksheets/sheet1.xml': `<worksheet xmlns="${ss}"><dimension ref="A1:K4"/><sheetData>
+      <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+      <row r="2">
+        <c r="A2" t="s"><v>0</v></c>
+        <c r="B2"><v>10</v></c>
+        <c r="C2" t="b"><v>1</v></c>
+        <c r="D2"><f>SUM(B2:B4)</f><v>10</v></c>
+        <c r="E2"><f t="array" ref="E2:E4">B2:B4*2</f><v>20</v></c>
+        <c r="F2" s="1"><v>46000</v></c>
+        <c r="G2" s="2"><v>46000</v></c>
+        <c r="H2" t="s"><v>1</v></c>
+        <c r="I2" t="e"><v>#DIV/0!</v></c>
+        <c r="J2" cm="1"><v>5</v></c>
+        <c r="K2" s="3" t="inlineStr"><is><t>00123</t></is></c>
+      </row>
+      <row r="3"><c r="B3" s="3"><v>99</v></c><c r="E3"><v>0</v></c></row>
+      <row r="4"><c r="E4"><v>0</v></c></row>
+    </sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>`,
+    'xl/worksheets/sheet2.xml': `<worksheet xmlns="${ss}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><sheetProtection sheet="1"/></worksheet>`,
+    'xl/worksheets/sheet3.xml': `<worksheet xmlns="${ss}"><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData><sheetProtection formatCells="0" autoFilter="0"/></worksheet>`,
+    'customXml/item1.xml': '<custom>untouched</custom>',
+  };
+  const zip = new JSZip();
+  for (const [name, xml] of Object.entries(entries)) zip.file(name, xml, { createFolders: false });
+  writeFileSync(path, await zip.generateAsync({ type: 'nodebuffer' }));
+
+  const api = documentApi(t.host.url, topic.id);
+  assert.equal((await api.view(resource)).capabilities.editable, true);
+
+  // Per-sheet read returns ONLY the requested sheet.
+  const s0 = await api.read(resource, { sheet: '0' }).then((r) => r.json());
+  assert.equal(s0.format, 'xlsx');
+  assert.equal(s0.sheetCount, 3);
+  assert.equal(s0.sheet.index, 0);
+  assert.equal(s0.sheet.name, 'Data');
+  assert.equal(s0.sheet.protected, false);
+  assert.equal(s0.sheet.hasFormulas, true);
+  assert.deepEqual(s0.sheet.merges, ['A1:B1']);
+  assert.deepEqual(s0.sheet.formulaRanges, ['E2:E4']);
+  assert.equal(s0.sheet.locked.D2, 'formula');
+  assert.equal(s0.sheet.locked.F2, 'date');
+  assert.equal(s0.sheet.locked.G2, 'date');
+  assert.equal(s0.sheet.locked.H2, 'richText');
+  assert.equal(s0.sheet.locked.I2, 'error');
+  assert.equal(s0.sheet.locked.J2, 'complex');
+  assert(s0.sheet.textFormatRefs.includes('K2'));
+  assert.equal(s0.sheet.rawValues.A2, 'PlainShared');
+  assert.equal(s0.sheet.rawValues.B2, 10);
+  assert.equal(s0.sheet.rawValues.C2, true);
+  assert.equal(s0.sheet.rawValues.E3, undefined); // covered by array formula range E2:E4
+
+  const s1 = await api.read(resource, { sheet: '1' }).then((r) => r.json());
+  assert.equal(s1.sheet.protected, true);
+  const s2 = await api.read(resource, { sheet: '2' }).then((r) => r.json());
+  assert.equal(s2.sheet.protected, false);
+  assert.equal((await api.read(resource, { sheet: '9' })).status, 400);
+
+  // Server strictly rejects every read-only boundary, including slave cell E3 without <f>!
+  for (const blocked of [
+    { sheet: 0, ref: 'A1', value: 'x' }, // merged anchor
+    { sheet: 0, ref: 'B1', value: 'x' }, // merged covered
+    { sheet: 0, ref: 'D2', value: 1 },   // direct formula
+    { sheet: 0, ref: 'E2', value: 1 },   // array formula master
+    { sheet: 0, ref: 'E3', value: 1 },   // array formula slave WITHOUT <f>!
+    { sheet: 0, ref: 'F2', value: 1 },   // built-in date style
+    { sheet: 0, ref: 'G2', value: 1 },   // custom date style
+    { sheet: 0, ref: 'H2', value: 'x' }, // rich-text sharedString
+    { sheet: 0, ref: 'I2', value: 'x' }, // error cell
+    { sheet: 0, ref: 'J2', value: 1 },   // cm metadata cell
+    { sheet: 1, ref: 'A1', value: 2 },   // sheetProtection sheet="1"
+  ]) {
+    assert.equal((await api.save({ resource, revision: s0.revision, cells: [blocked] })).status, 400,
+      `Expected read-only rejection for ${blocked.sheet}:${blocked.ref}`);
+  }
+  // Payload validation.
+  assert.equal((await api.save({ resource, revision: s0.revision, text: 'wrong' })).status, 400);
+  assert.equal((await api.save({ resource, revision: s0.revision, cells: [{ sheet: 0, ref: 'A2', value: '1' }, { sheet: 0, ref: 'A2', value: '2' }] })).status, 400);
+
+  // Save atomic multi-sheet edits across Sheet 0 and Sheet 2 (unprotected preference tag).
+  const saveRes = await api.save({
+    resource,
+    revision: s0.revision,
+    cells: [
+      { sheet: 0, ref: 'A2', value: '  新文本 & <值> _x0041_\n第二行  ' },
+      { sheet: 0, ref: 'B2', value: 42.5 },
+      { sheet: 0, ref: 'C2', value: false },
+      { sheet: 0, ref: 'K2', value: '00456' },
+      { sheet: 0, ref: 'B3', value: null }, // clear styled cell -> keep s="3"
+      { sheet: 0, ref: 'L2', value: '同行新格' },
+      { sheet: 0, ref: 'B7', value: 123 },
+      { sheet: 2, ref: 'A1', value: 88 },
+    ],
+  });
+  assert.equal(saveRes.status, 200);
+
+  // Verify untouched ZIP entries byte-identical + fullCalcOnLoad="1" set + style kept on cleared cell.
+  const outBuf = readFileSync(path);
+  const outZip = await JSZip.loadAsync(outBuf);
+  assert.deepEqual(Object.keys(outZip.files).sort(), Object.keys(entries).sort());
+  for (const name of ['xl/styles.xml', 'xl/sharedStrings.xml', 'xl/worksheets/sheet2.xml', 'customXml/item1.xml']) {
+    assert.equal(await outZip.file(name)!.async('string'), entries[name]);
+  }
+  const outWb = await outZip.file('xl/workbook.xml')!.async('string');
+  assert(outWb.includes('fullCalcOnLoad="1"'));
+  const outS1 = await outZip.file('xl/worksheets/sheet1.xml')!.async('string');
+  assert(outS1.includes('<c r="B3" s="3"/>'));
+  assert(outS1.includes('ref="A1:L7"'));
+  assert(outS1.includes('<c r="E3"><v>0</v></c>'));
+
+  // Round-trip via read-excel-file AND files.edit.
+  const parsedSheets = await readXlsxFile(outBuf, { trim: false });
+  assert.equal(parsedSheets[0]!.data[1]![0], '  新文本 & <值> _x0041_\n第二行  ');
+  assert.equal(parsedSheets[0]!.data[1]![1], 42.5);
+  assert.equal(parsedSheets[0]!.data[1]![2], false);
+  assert.equal(parsedSheets[0]!.data[1]![10], '00456');
+  assert.equal(parsedSheets[0]!.data[1]![11], '同行新格');
+  assert.equal(parsedSheets[0]!.data[2]![1], null);
+  assert.equal(parsedSheets[0]!.data[6]![1], 123);
+  assert.equal(parsedSheets[2]!.data[0]![0], 88);
+
+  const reread0 = await api.read(resource, { sheet: '0' }).then((r) => r.json());
+  assert.equal(reread0.sheet.rawValues.A2, '  新文本 & <值> _x0041_\n第二行  ');
+  assert.equal(reread0.sheet.rawValues.B2, 42.5);
+  assert.equal(reread0.sheet.rawValues.K2, '00456');
+  assert.equal(reread0.sheet.rawValues.B3, undefined);
+  assert.equal((await api.save({ resource, revision: s0.revision, cells: [{ sheet: 0, ref: 'B2', value: 1 }] })).status, 409);
+});
+
+test('office-edit browser helpers match Node SHA-256 fallback and enforce XLSX value typing rules', async () => {
+  const { sha256Hex, parseXlsxInputValue } = await import(new URL('../src/plugins/works/web/office-edit.js', import.meta.url).href) as {
+    sha256Hex: (buf: Buffer | ArrayBuffer) => Promise<string>;
+    parseXlsxInputValue: (raw: string, opts: { origValue: string | number | boolean | null; textFormat: boolean }) =>
+      { error: 'formula' } | { value: string | number | boolean | null };
+  };
+  const sample = Buffer.from('Hostlet Office in-place edit — 测试 2026');
+  const expected = hash('sha256', sample);
+  assert.equal(await sha256Hex(sample), expected);
+  // Exercise pure-JS fallback when crypto.subtle is unavailable (HTTP LAN context).
+  const origCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+  try {
+    assert.equal(await sha256Hex(sample), expected);
+  } finally {
+    if (origCrypto) Object.defineProperty(globalThis, 'crypto', origCrypto);
+  }
+  assert.deepEqual(parseXlsxInputValue('=SUM(A1:A5)', { origValue: 1, textFormat: false }), { error: 'formula' });
+  assert.deepEqual(parseXlsxInputValue('', { origValue: 1, textFormat: false }), { value: null });
+  // Existing text keeps string type even when edited to digits.
+  assert.deepEqual(parseXlsxInputValue('2027', { origValue: '2026', textFormat: false }), { value: '2027' });
+  // '@' text-formatted empty cell keeps string type.
+  assert.deepEqual(parseXlsxInputValue('42', { origValue: null, textFormat: true }), { value: '42' });
+  // Leading-zero codes stay strings; plain numbers on numeric/empty cells become numbers.
+  assert.deepEqual(parseXlsxInputValue('00123', { origValue: null, textFormat: false }), { value: '00123' });
+  assert.deepEqual(parseXlsxInputValue('-88.5', { origValue: 10, textFormat: false }), { value: -88.5 });
+  assert.deepEqual(parseXlsxInputValue('12345678901234567', { origValue: null, textFormat: false }), { value: '12345678901234567' });
+  assert.deepEqual(parseXlsxInputValue('false', { origValue: true, textFormat: false }), { value: false });
 });
 
 test('archived, shared, internal and unsupported resources stay read-only', async () => {

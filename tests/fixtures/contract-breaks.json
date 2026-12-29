@@ -1,6 +1,5 @@
 {
   "topics.update: defaultMember removed": "Replaced by routing ({ mode: 'recent' } | { mode: 'fix', target }); data migration v3 drops the old field (Clowder-AI Air routing RFC).",
-  "hostlet/sdk: type WordParagraph removed": "The viewer retired fragmented, run-level DOCX editing. DOCX remains readable and annotatable.",
-  "files.save: runs removed": "The viewer retired fragmented, run-level DOCX editing. Text editors continue to save full source text.",
-  "files.save: text now required": "Text is the sole save payload after retiring run-level DOCX editing."
+  "hostlet/sdk: type WordParagraph removed": "The viewer retired fragmented, run-level DOCX editing in favor of in-place layout segment editing.",
+  "files.save: runs removed": "The viewer retired fragmented, run-level DOCX editing; files.save now takes text, segments (DOCX), or cells (XLSX)."
 }

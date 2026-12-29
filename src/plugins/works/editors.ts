@@ -1,5 +1,7 @@
 import { HttpError } from 'hostlet/sdk';
 import type { FileEditor } from 'hostlet/sdk';
+export { wordEditor } from './editors-docx.ts';
+export { xlsxEditor } from './editors-xlsx.ts';
 
 function textOf(bytes: Buffer): string {
   try {
@@ -13,7 +15,10 @@ function textOf(bytes: Buffer): string {
 
 export const textEditor: FileEditor = {
   read: (bytes) => ({ format: 'text', text: textOf(bytes) }),
-  apply(bytes, { text }) {
+  apply(bytes, { text, segments, cells }) {
+    if (text === undefined || segments !== undefined || cells !== undefined) {
+      throw new HttpError(400, '需要完整的源文本');
+    }
     const original = textOf(bytes);
     if (text === original.replace(/\r\n?/g, '\n')) return bytes;
     const breaks = original.match(/\r\n|\r|\n/g);

@@ -760,28 +760,40 @@ export default function worksPlugin(home: Home): Plugin {
       const revisionOf = (bytes: Buffer) => hash('sha256', bytes);
       const saveLock = createFileLock();
       ctx.effect(entry.op({
-        name: 'files.edit', about: '读取完整的可编辑正文及原件版本。',
-        input: object({ id: { type: 'string' }, resource: resourceField }, ['id', 'resource']),
+        name: 'files.edit', about: '读取完整的可编辑正文、文档段落或工作表编辑信息及原件版本。',
+        input: object({
+          id: { type: 'string' },
+          resource: resourceField,
+          sheet: { type: 'integer', minimum: 0, description: '工作表序号（从 0 开始，仅用于表格）' },
+        }, ['id', 'resource']),
         http: ['GET', '/api/topics/:id/files/edit'],
-        async run({ id, resource }) {
+        async run({ id, resource, sheet }) {
           const { file, editor } = editTarget(id, resource);
           const bytes = readFileSync(file);
-          return { ...(await editor.read(bytes)), revision: revisionOf(bytes) };
+          return { ...(await editor.read(bytes, sheet === undefined ? undefined : { sheet })), revision: revisionOf(bytes) };
         },
       }));
       ctx.effect(entry.op({
-        name: 'files.save', about: '按读取时的版本将正文改动写回原件。',
+        name: 'files.save', about: '按读取时的版本将正文、DOCX 段落或 XLSX 单元格改动写回原件。',
         input: object({
           id: { type: 'string' }, resource: resourceField, revision: { type: 'string' },
           text: { type: 'string' },
-        }, ['id', 'resource', 'revision', 'text']),
+          segments: array(object({ index: { type: 'integer', minimum: 0 }, text: { type: 'string' } }, ['index', 'text'])),
+          cells: array(object({
+            sheet: { type: 'integer', minimum: 0 },
+            ref: { type: 'string' },
+            value: { type: ['string', 'number', 'boolean', 'null'] },
+          }, ['sheet', 'ref', 'value'])),
+        }, ['id', 'resource', 'revision']),
         http: ['PUT', '/api/topics/:id/files/edit'],
-        async run({ id, resource, revision, text }, caller) {
+        async run({ id, resource, revision, text, segments, cells }, caller) {
+          const provided = [text, segments, cells].filter((value) => value !== undefined).length;
+          if (provided !== 1) throw new HttpError(400, '每次保存必须提供且仅提供一份改动内容');
           const initial = editTarget(id, resource);
           const bytes = readFileSync(initial.file);
           const conflict = () => new HttpError(409, '原件已更新，草稿仍保留');
           if (revisionOf(bytes) !== revision) throw conflict();
-          const updated = await initial.editor.apply(bytes, { text });
+          const updated = await initial.editor.apply(bytes, { text, segments, cells });
           const verify = () => {
             const current = editTarget(id, resource);
             if (current.file !== initial.file || current.editor !== initial.editor ||
