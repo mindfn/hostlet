@@ -219,6 +219,23 @@ function hlTsKeep() {
   if (s.routingMode === 'fix' && document.getElementById('hl-ts-target')) s.routingTarget = val('hl-ts-target') || 'topic';
   return s;
 }
+// Tabs and option previews change the mounted controls. Compare only the user's draft
+// with its opening values, leaving each external form to track its own fields.
+function hlTsBasicValues(s) {
+  return JSON.stringify([s.title, s.parentId, s.tags, s.members, s.routingMode === 'fix' ? s.routingTarget : null, s.visibility]);
+}
+FORMS.hlTopicSet = dialogSubmit;
+formDraft('hlTopicSet', {
+  dirty: function () {
+    const s = HU.topicSet;
+    return S.dialog?.form === 'hlTopicSet' && !!s && (hlTsBasicValues(s) !== s.original ||
+      s.groups.some(function (group) { return cfDirty(group.stateKey); }));
+  },
+  drop: function () {
+    HU.topicSet?.groups.forEach(function (group) { cfReset(group.stateKey); });
+    HU.topicSet = null;
+  }
+});
 A.hlTopicSet = function (d) {
   const id = hlTid(d), t = hlTopic(id); if (!t) return;
   if (!HL_TOPIC_CATALOG) {
@@ -239,7 +256,8 @@ A.hlTopicSet = function (d) {
     visibility: t.visibility === 'local' ? 'local' : 'all',
     caps: cachedCaps
   };
-  dialog({ kind: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
+  HU.topicSet.original = hlTsBasicValues(HU.topicSet);
+  dialog({ kind: 'hlTopicSet', form: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
     const s = hlTsKeep(), title = s.title.trim();
     if (!title) { s.tab = 'basic'; render(true); return false; }
     const patch = hlTsDraft(s);

@@ -27548,6 +27548,62 @@ test('forward messages modal prefills recipients from destination topic routing 
   assert.match(vm.routingHint, /Ben/);
 });
 
+test('topic settings guard edited drafts, not controls added by option previews or hidden on another tab', async () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js');
+  nav.run(`
+    fixtureTopics([{id:'top_a',title:'A',tags:[]}]);
+    HL.topic = {id:'top_a',messages:[],live:{}};
+    HL_TOPIC_CATALOG = new Set(['top_a']);
+    HL_TOPIC_CAPS.load = async () => [];
+    let revision = 0;
+    hlFetch = async () => [{plugin:'sample',version:revision,fields:[{key:'limit',kind:'number',value:2}]}];
+    A.hlTopicSet({id:'top_a'});
+    const form = {dataset:{form:S.dialog.form || 'dialog'}};
+    const field = value => ({value,form,closest:() => null});
+    const inputs = [field('A')];
+    const popup = {
+      dataset:{pop:'dialog'}, matches:selector => selector === POP_SEL,
+      querySelector:selector => selector === 'form[data-form="' + form.dataset.form + '"]' ? form : null,
+      querySelectorAll:() => inputs
+    };
+    POP_SNAP.dialog = popVals(popup);
+  `);
+  await nav.run('hlTsOptionsRead(HU.topicSet)');
+  nav.run(`
+    const group = HU.topicSet.groups[0].stateKey;
+    const edit = value => pcfSet(CF_STATES.get(group), 'limit', value);
+    inputs.push(field(VM.hlTopicSet().optionGroups[0].form.rows[0].value));
+  `);
+  const dirty = () => nav.run('leaveDirty(popup)');
+  assert.equal(dirty(), false, 'loading saved values is not an edit');
+  assert.equal(nav.run('FORMS[form.dataset.form] === dialogSubmit'), true);
+  nav.run("edit('4'); A.hlTsTab({v:'more'}); inputs.length = 0");
+  assert.equal(dirty(), true, 'hidden option edits still count');
+  await nav.run('hlTsOptionsRead(HU.topicSet)');
+  assert.equal(dirty(), true);
+  nav.run("edit('2')");
+  assert.equal(dirty(), false, 'reverting the only edit clears the guard');
+  await nav.run(`(async () => {
+    const pending = hlTsOptionsRead(HU.topicSet);
+    HU.topicSet.title = 'Typing';
+    await pending;
+  })()`);
+  assert.equal(dirty(), true, 'a late preview cannot absorb an edit');
+  nav.run("HU.topicSet.title = 'A'; A.hlTsRoutingMode({v:'fix'})");
+  assert.equal(dirty(), true);
+  nav.run("A.hlTsRoutingMode({v:'recent'})");
+  assert.equal(dirty(), false, 'ignore the remembered target when not using fixed routing');
+  nav.run("edit('5'); revision++");
+  await nav.run('hlTsOptionsRead(HU.topicSet)');
+  assert.equal(dirty(), true, 'version conflict protects the draft');
+  await nav.run('A.hlTsReload()');
+  nav.run('VM.hlTopicSet()');
+  assert.equal(dirty(), false, 'an explicit reload clears only the conflicting draft');
+  nav.run("edit('6'); leaveForms([popup], () => {}); A.popDiscard()");
+  assert.equal(nav.run('CF_STATES.has(group)'), false, 'discard clears the group draft');
+});
+
 test('topic options use the sidebar target, keep pending choices and block a stale group until reloaded', async () => {
   const nav = consoleNav(true);
   nav.load('app/config-form.js');
