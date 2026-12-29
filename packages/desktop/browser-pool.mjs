@@ -54,12 +54,30 @@ export function createBrowserPool({
 
   function ensureParkWindow() {
     if (parkWindow && !parkWindow.isDestroyed()) return parkWindow;
+    const isWin = process.platform === 'win32';
+    // On Windows, Chromium suspends Viz compositor frames (stalling Page.captureScreenshot) on an unshown HWND.
+    // Keep the Windows park window 100% invisible, click-through, non-focusable and taskbar-hidden while active.
     parkWindow = new BaseWindow({
       width: 1280,
       height: 800,
       show: false,
-      paintWhenInitiallyHidden: true,
+      ...(isWin ? {
+        x: 0,
+        y: 0,
+        frame: false,
+        skipTaskbar: true,
+        focusable: false,
+        resizable: false,
+        minimizable: false,
+        maximizable: false,
+        hasShadow: false,
+        opacity: 0,
+      } : {}),
     });
+    if (isWin) {
+      parkWindow.setIgnoreMouseEvents?.(true);
+      parkWindow.showInactive?.();
+    }
     parkWindow.on('closed', () => { parkWindow = null; });
     return parkWindow;
   }
@@ -499,7 +517,14 @@ export function createBrowserPool({
   function openStandaloneView(address) {
     if (!isWebUrl(address)) return;
     if (!standaloneWindow || standaloneWindow.isDestroyed()) {
-      standaloneWindow = new BaseWindow({ width: 1280, height: 860, title: 'Hostlet', show: !smoke });
+      const isWin = process.platform === 'win32';
+      standaloneWindow = new BaseWindow({
+        width: 1280,
+        height: 860,
+        title: 'Hostlet',
+        show: !smoke,
+        ...(smoke && isWin ? { x: 0, y: 0, skipTaskbar: true, focusable: false, opacity: 0 } : {}),
+      });
       const toolbar = new WebContentsView({
         webPreferences: {
           preload: join(here, 'browser', 'toolbar-preload.cjs'),
@@ -508,11 +533,12 @@ export function createBrowserPool({
           nodeIntegration: false,
         },
       });
-      const entry = createTab({ url: address, topicId: null, origin: 'human', mode: 'window' });
+      const entry = createTab({ url: 'about:blank', topicId: null, origin: 'human', mode: 'window' });
       standaloneTabId = entry.tabId;
       standaloneToolbar = toolbar.webContents;
       standaloneWindow.contentView.addChildView(toolbar);
       standaloneWindow.contentView.addChildView(entry.view);
+      entry.containerWindow = standaloneWindow;
       const BAR = 44;
       const layout = () => {
         if (!standaloneWindow || standaloneWindow.isDestroyed()) return;
@@ -544,6 +570,11 @@ export function createBrowserPool({
         standaloneTabId = null;
       });
       void toolbar.webContents.loadFile(join(here, 'browser', 'toolbar.html'));
+      void contents.loadURL(address);
+      if (smoke && isWin) {
+        standaloneWindow.setIgnoreMouseEvents?.(true);
+        standaloneWindow.showInactive?.();
+      }
     } else {
       const entry = standaloneTabId != null ? entries.get(standaloneTabId) : null;
       if (entry && !entry.wc.isDestroyed()) {

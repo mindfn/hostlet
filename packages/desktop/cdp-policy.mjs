@@ -4,7 +4,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 
 export const PERSIST_BROWSER_PARTITION = 'persist:browser';
 export const MAX_UNIX_SOCKET_BYTES = 100; // macOS sockaddr_un.sun_path limit is 104 bytes
@@ -264,12 +264,12 @@ export function resolveBrowserSocketPath(userDataDir, { platform = process.platf
   if (typeof userDataDir !== 'string' || !userDataDir) {
     throw new Error('userDataDir is required on POSIX');
   }
-  const preferred = join(userDataDir, 'run', 'browser.sock');
+  const preferred = posix.join(userDataDir, 'run', 'browser.sock');
   if (Buffer.byteLength(preferred, 'utf8') < MAX_UNIX_SOCKET_BYTES) return preferred;
   const hash8 = createHash('sha256').update(userDataDir).digest('hex').slice(0, 8);
-  const fallback = join(tmp, `hl-${hash8}`, 'b.sock');
+  const fallback = posix.join(tmp, `hl-${hash8}`, 'b.sock');
   if (Buffer.byteLength(fallback, 'utf8') < MAX_UNIX_SOCKET_BYTES) return fallback;
-  return join('/tmp', `hl-${hash8}`, 'b.sock');
+  return posix.join('/tmp', `hl-${hash8}`, 'b.sock');
 }
 
 const realpath = (p) => (typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p));

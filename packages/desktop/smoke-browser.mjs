@@ -68,24 +68,42 @@ function openClient(socketPath) {
 
     sock.once('connect', () => {
       resolve({
-        auth(payload) {
+        auth(payload, timeoutMs = 15_000) {
           return new Promise((res, rej) => {
-            authResolve = res;
-            authReject = rej;
+            const timer = setTimeout(() => {
+              authResolve = authReject = null;
+              rej(new Error('Timed out waiting for bridge auth'));
+            }, timeoutMs);
+            authResolve = (v) => { clearTimeout(timer); res(v); };
+            authReject = (e) => { clearTimeout(timer); rej(e); };
             sock.write(`${JSON.stringify({ type: 'auth', ...payload })}\n`);
           });
         },
-        cdp(method, params = {}, sessionId) {
+        cdp(method, params = {}, sessionId, timeoutMs = 20_000) {
           return new Promise((res, rej) => {
             const id = nextId++;
-            pending.set(id, { res, rej });
+            const timer = setTimeout(() => {
+              if (!pending.delete(id)) return;
+              rej(new Error(`Timed out waiting for CDP ${method}`));
+            }, timeoutMs);
+            pending.set(id, {
+              res: (v) => { clearTimeout(timer); res(v); },
+              rej: (e) => { clearTimeout(timer); rej(e); },
+            });
             sock.write(`${JSON.stringify({ id, ...(sessionId ? { sessionId } : {}), method, params })}\n`);
           });
         },
-        control(op, args = {}) {
+        control(op, args = {}, timeoutMs = 15_000) {
           return new Promise((res, rej) => {
             const id = nextId++;
-            pending.set(id, { res, rej });
+            const timer = setTimeout(() => {
+              if (!pending.delete(id)) return;
+              rej(new Error(`Timed out waiting for control ${op}`));
+            }, timeoutMs);
+            pending.set(id, {
+              res: (v) => { clearTimeout(timer); res(v); },
+              rej: (e) => { clearTimeout(timer); rej(e); },
+            });
             sock.write(`${JSON.stringify({ control: true, id, op, args })}\n`);
           });
         },
@@ -120,6 +138,8 @@ async function expectReject(promise, pattern) {
 }
 
 export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, session, downloadTelemetry }) {
+  const mark = (step) => console.error(`[desktop:smoke-browser] ${step}`);
+  mark('start');
   const scratch = mkdtempSync(join(tmpdir(), 'hl-desktop-browser-smoke-'));
   const topicADir = join(scratch, 'topic-a');
   const outsideFile = join(scratch, 'secret.txt');
@@ -187,6 +207,7 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     out.cookiesIsolated = cookieNames.includes('browser_sentinel') && !cookieNames.includes('console_sentinel');
 
     // 6. Create parked tab in Topic A, verify Topic B cannot see/close it, nor see standalone non-topic window.
+    mark('create-tab');
     const created = await clientA.cdp('Target.createTarget', { url: `${baseUrl}/` });
     const attached = await clientA.waitEvent((e) => e.method === 'Target.attachedToTarget' && e.params?.targetInfo?.targetId === created.targetId);
     const sidA = attached.params.sessionId;
@@ -213,6 +234,7 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     out.blockedFileNav = await expectReject(clientA.cdp('Page.navigate', { url: 'file:///etc/hosts' }, sidA), /Blocked URL scheme/);
 
     // 8. Parked tab click & screenshot work while hidden.
+    mark('parked-click-and-shot');
     const rectRes = await clientA.cdp('Runtime.evaluate', {
       expression: '(() => { const r = document.getElementById("btn").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()',
       returnByValue: true,
@@ -243,6 +265,7 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     out.uploadInsideRootsAllowed = fileCount?.result?.value === 1;
 
     // 10. Causal download attribution:
+    mark('downloads');
     //   10a) Timer-driven background download during an active lease (no user gesture, no Page.navigate) -> MUST NOT auto-save (`unattributed-download`).
     const beforeTimerLen = downloadTelemetry.length;
     await clientA.cdp('Runtime.evaluate', { expression: 'setTimeout(() => document.getElementById("dl").click(), 10); true' }, sidA);
@@ -278,7 +301,18 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
 
     // 11. Real mouse input (`before-mouse-event`) vs CDP input, human-contention download fallback,
     // ephemeral non-adoptability, and auto-reap preservation.
-    const hostWin = new BaseWindow({ width: 800, height: 600, show: false, paintWhenInitiallyHidden: true });
+    mark('mouse-and-reap');
+    const isWin = process.platform === 'win32';
+    const hostWin = new BaseWindow({
+      width: 800,
+      height: 600,
+      show: false,
+      ...(isWin ? { x: 0, y: 0, frame: false, skipTaskbar: true, focusable: false, opacity: 0 } : {}),
+    });
+    if (isWin) {
+      hostWin.setIgnoreMouseEvents?.(true);
+      hostWin.showInactive?.();
+    }
     try {
       const persistTabId = tabsA[0].tabId;
       pool.attachViewToHostWindow(persistTabId, hostWin, { x: 0, y: 0, width: 800, height: 600 }, 'docked');
@@ -356,6 +390,7 @@ export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, sessio
     await clientB.close();
 
     out.ok = Object.values(out).every((v) => v === true);
+    mark(`done ok=${out.ok}`);
     return out;
   } finally {
     for (const c of clients) {
