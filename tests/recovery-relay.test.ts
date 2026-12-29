@@ -1437,3 +1437,31 @@ test('online-only policy (networkUnreachable === false) probes before deciding a
   await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((one) => one.status === 'completed').length === 1, 'online failure retried and completed');
   assert.equal(probes, 2);
 });
+
+test('replacing an active outage wait policy with an online-only handoff preserves confirmed offline state', async (ctx) => {
+  const { t, entry } = await boot({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  failuresLeft = 0;
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup bob', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob warmup');
+
+  // Ann fails while offline -> enters outage pending under default network-outage-retry.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail waiting in outage', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'entered outage');
+
+  // Replace the wait policy with an online-only handoff while still offline -> pending item is released as offline (NOT online).
+  await entry.invoke('recovery.policy_save', {
+    policies: [{
+      id: 'online-only-handoff', enabled: true, dryRun: false,
+      when: { path: 'issue.networkUnreachable', equals: false },
+      actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+      guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+    }],
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1, 'online-only handoff never fires for confirmed-offline pending reply');
+  assert.equal((await readRuns(entry)).filter((r) => r.action === 'handoff').length, 0);
+});

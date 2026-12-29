@@ -1292,3 +1292,51 @@ test('legacy settings.json outage fields migrate cleanly into default network-ou
   const cleanedSettings3 = readJson<Record<string, unknown>>(join(home3, 'data', 'recovery', 'settings.json'), {});
   assert.equal('maxAutoRetries' in cleanedSettings3, false);
 });
+
+test('exhausting outage retry limit still probes and blocks fallback to a later generic retry while offline', async (ctx) => {
+  let reachable = false;
+  let probes = 0;
+  const { t, calls } = await fixture({
+    probe: async () => {
+      probes += 1;
+      return reachable;
+    },
+    backoffMs: [60_000],
+  });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const topic = t.topics.create({ title: 'Outage cap then generic retry' });
+
+  await api(t, 'POST', '/api/recovery/policies', {
+    policies: [
+      defaultOutagePolicy({ enabled: true, maxAttemptsPerReply: 1 }),
+      {
+        id: 'generic-retry', enabled: true, dryRun: false,
+        when: { path: 'issue.topicId', exists: true },
+        actions: [{ kind: 'retry' }],
+        guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+    ],
+  });
+
+  // 1) First failure while offline -> probe #1 (false) -> waits in outage.
+  await reply(t, calls, topic.id, ann, 'failed');
+  await until(() => !!notice(t, 'recovery.outage'), 'entered outage on first failure');
+  assert.equal(probes, 1);
+  assert.equal(calls.length, 1);
+
+  // 2) Network recovers -> probe #2 (true) -> automatic retry #1 starts turn 2 (exhausting outage cap 1/1).
+  reachable = true;
+  await api(t, 'POST', '/api/recovery/probe');
+  await until(() => calls.length === 2, 'automatic outage retry dispatched');
+  assert.equal(probes, 2);
+
+  // 3) Network drops again -> turn 2 fails -> MUST probe #3 (false), hit exhausted outage policy exclusively,
+  //    and NEVER fall through to generic-retry while still offline.
+  reachable = false;
+  finish(calls[1]!, 'failed');
+  await until(() => probes === 3, 'third probe confirms still offline before evaluating later generic policy');
+  await sleep(120);
+  assert.equal(probes, 3);
+  assert.equal(calls.length, 2, 'no third adapter call while still offline');
+});

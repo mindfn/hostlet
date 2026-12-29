@@ -60,7 +60,7 @@ export interface RecoveringItem {
   keyAtFailure: string | null;
   failedAt: number;
   reason: string | null;
-  networkUnreachable?: boolean;
+  networkUnreachable?: boolean | null;
   phase: 'recovering' | 'queued' | 'fallback';
   fallbackDetail?: string;
 }
@@ -75,7 +75,7 @@ export type RecoveryOutcome =
 
 export interface RelayController {
   /** Synchronous pre-close check: whether an approved non-dryRun instant policy wants to route this failure. */
-  canTakeOverFailure(info: TurnFailureTakeOver, networkUnreachable?: boolean): boolean;
+  canTakeOverFailure(info: TurnFailureTakeOver, networkUnreachable?: boolean | null): boolean;
   /** Whether any active enabled policy structurally inspects `issue.networkUnreachable` or uses `wait_network_retry`. */
   hasNetworkPolicy(): boolean;
   /** Whether a failure needs a connectivity probe before policy evaluation (based on scope and policy dependency). */
@@ -88,7 +88,7 @@ export interface RelayController {
   /** Record a run entry when outage recovery automatically retries a reply after connectivity returns. */
   recordOutageRetry(ref: ReleasedFailure, policyId: string): void;
   /** Execute the single-turn async recovery pipeline for one persisted `RecoveringItem`. */
-  recoverItem(item: RecoveringItem, isStillActive: () => boolean, networkUnreachable?: boolean): Promise<RecoveryOutcome>;
+  recoverItem(item: RecoveringItem, isStillActive: () => boolean, networkUnreachable?: boolean | null): Promise<RecoveryOutcome>;
   /** Execute passive/post-outage policies (`dryRun`, `notify`, `handoff`, etc.) for one specific failure. */
   handlePassiveFailure(ref: ReleasedFailure): Promise<void>;
 }
@@ -888,14 +888,18 @@ export function startRelay(
     if (!list.length) return false;
     const member = members.get(item.memberId);
     if (!member?.adapter || !member.enabled) return false;
-    for (const policy of list) {
-      if (!policy.enabled || !inScope(policy, member, item.topicId)) continue;
+    const scoped = list.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
+    for (let i = 0; i < scoped.length; i++) {
+      const policy = scoped[i]!;
       if (policyUsesNetwork(policy)) {
         const primary = policy.actions[0];
         if (policy.actions.length === 1 && primary?.kind === 'wait_network_retry' && !policy.dryRun) {
           const maxWaitMs = (primary.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES) * 60_000;
           if (canWait(policy.guard.maxAttemptsPerReply, maxWaitMs)) return true;
-          continue;
+          // Exhausted wait policy still claims offline failures exclusively, so we MUST probe whenever
+          // a later in-scope policy exists (otherwise a still-offline failure would fall through to it).
+          // Only skip probing when nothing follows this exhausted wait policy.
+          return i + 1 < scoped.length;
         }
         return true;
       }
@@ -904,7 +908,7 @@ export function startRelay(
         try {
           staticMatch = evaluateCondition({
             member: { id: member.id, adapter: member.adapter },
-            issue: { networkUnreachable: false, quotaFull: null, reason: item.reason, topicId: item.topicId },
+            issue: { networkUnreachable: null, quotaFull: null, reason: item.reason, topicId: item.topicId },
             topic: { id: item.topicId },
           }, policy.when);
         } catch { staticMatch = false; }
@@ -955,7 +959,7 @@ export function startRelay(
     });
   };
 
-  const canTakeOverFailure = (info: TurnFailureTakeOver, networkUnreachable?: boolean): boolean => {
+  const canTakeOverFailure = (info: TurnFailureTakeOver, networkUnreachable?: boolean | null): boolean => {
     const approved = active();
     if (!approved || stopped) return false;
     const member = members.get(info.memberId);
@@ -966,14 +970,13 @@ export function startRelay(
       if (!policy.enabled || !inScope(policy, member, info.topicId)) continue;
       const usesQuota = policyUsesQuota(policy);
       const usesNetwork = policyUsesNetwork(policy);
-      const deterministic = networkUnreachable === true
-        || (!usesQuota && (!usesNetwork || networkUnreachable === false));
+      const deterministic = !usesQuota && (!usesNetwork || networkUnreachable !== undefined);
       let staticMatch = false;
       if (deterministic) {
         try {
           staticMatch = evaluateCondition({
             member: { id: member.id, adapter: member.adapter },
-            issue: { networkUnreachable: networkUnreachable ?? false, quotaFull: null, reason: info.error, topicId: info.topicId },
+            issue: { networkUnreachable: networkUnreachable ?? null, quotaFull: null, reason: info.error, topicId: info.topicId },
             topic: { id: info.topicId },
           }, policy.when);
         } catch {
@@ -1151,7 +1154,11 @@ export function startRelay(
     }
   };
 
-  async function recoverItem(item: RecoveringItem, isStillActive: () => boolean, networkUnreachable = false): Promise<RecoveryOutcome> {
+  async function recoverItem(
+    item: RecoveringItem,
+    isStillActive: () => boolean,
+    networkUnreachable: boolean | null = null,
+  ): Promise<RecoveryOutcome> {
     const approved = active();
     if (stopped || !isStillActive()) return { kind: 'stale' };
     if (!approved) return { kind: 'giveup', detail: '恢复策略未启用' };
@@ -1162,13 +1169,17 @@ export function startRelay(
     const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
     if (!policies.length) return { kind: 'giveup' };
 
-    const quotaFullNow = !networkUnreachable && policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
-    if (stopped || !isStillActive()) return { kind: 'stale' };
-    if (outage.owns(item.replyId)) return { kind: 'yielded' };
-    if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
-
+    let quotaFetched = false;
+    let quotaFullNow: boolean | null = null;
     let matchedPolicy: Policy | undefined;
     for (const policy of policies) {
+      if (!quotaFetched && policyUsesQuota(policy)) {
+        quotaFetched = true;
+        quotaFullNow = await fetchQuotaFull(member);
+        if (stopped || !isStillActive()) return { kind: 'stale' };
+        if (outage.owns(item.replyId)) return { kind: 'yielded' };
+        if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
+      }
       let matched = false;
       try {
         matched = evaluateCondition({
@@ -1194,6 +1205,9 @@ export function startRelay(
     if (matchedPolicy.dryRun) {
       await recordDryRun(matchedPolicy, resolved);
       return { kind: 'giveup' };
+    }
+    if (!matchedPolicy.actions.some((act) => act.kind !== 'wait_network_retry')) {
+      return { kind: 'giveup', detail: '断网重试已达上限或超期' };
     }
 
     const prevAttempt = attempts.get(item.replyId);
@@ -1295,10 +1309,15 @@ export function startRelay(
     if (!issue) return;
     const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, ref.topicId));
     if (!policies.length) return;
-    const networkUnreachable = ref.networkUnreachable ?? false;
-    const quotaFullNow = !networkUnreachable && policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
-    if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
+    const networkUnreachable = ref.networkUnreachable ?? null;
+    let quotaFetched = false;
+    let quotaFullNow: boolean | null = null;
     for (const policy of policies) {
+      if (!quotaFetched && policyUsesQuota(policy)) {
+        quotaFetched = true;
+        quotaFullNow = await fetchQuotaFull(member);
+        if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
+      }
       let matched = false;
       try {
         matched = evaluateCondition({

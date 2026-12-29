@@ -199,7 +199,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         return [...out];
       };
 
-      const runRecovering = (item: RecoveringItem, networkUnreachable = false) => {
+      const runRecovering = (item: RecoveringItem, networkUnreachable: boolean | null = null) => {
         const k = `${item.replyId}:${item.turnId}`;
         if (stopped || inFlight.has(k)) return;
         if (recovering.get(item.replyId)?.turnId !== item.turnId || item.phase !== 'recovering') return;
@@ -277,7 +277,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           for (const ref of released) {
             const cur = recovering.get(ref.replyId);
             if (cur && cur.turnId === ref.turnId && cur.phase === 'recovering') {
-              runRecovering(cur, ref.networkUnreachable ?? cur.networkUnreachable ?? false);
+              runRecovering(cur, ref.networkUnreachable !== undefined ? ref.networkUnreachable : (cur.networkUnreachable ?? null));
             } else if (!cur) {
               void relay.handlePassiveFailure(ref).catch((error) => log(id, errorText(error)));
             }
@@ -303,8 +303,8 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       // Register TurnContinuation BEFORE host.started so a2a-waits sees persisted recovering items on startup.
       ctx.effect(a2a.registerTurnContinuation({
         takeOverFailure(info) {
-          const knownOffline = outage.isOutage() ? true : (outage.canProbe() ? undefined : false);
-          if (stopped || !relay.canTakeOverFailure(info, knownOffline)) return false;
+          const knownNetwork: boolean | null | undefined = outage.isOutage() ? true : (outage.canProbe() ? undefined : null);
+          if (stopped || !relay.canTakeOverFailure(info, knownNetwork)) return false;
           const prev = recovering.get(info.replyId);
           const item: RecoveringItem = {
             topicId: info.topicId,
@@ -316,7 +316,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             keyAtFailure: members.get(info.memberId)?.key ?? null,
             failedAt: Date.now(),
             reason: info.error,
-            ...(knownOffline ? { networkUnreachable: true } : {}),
+            ...(knownNetwork !== undefined ? { networkUnreachable: knownNetwork } : {}),
             phase: 'recovering',
           };
           recovering.set(item.replyId, item);
@@ -361,7 +361,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             saveRecovering();
             outage.onTurnFailed(turn, message, discardedReplyId);
             if (recovering.get(item.replyId)?.turnId !== item.turnId) return;
-            if (!outage.owns(item.replyId)) runRecovering(item, item.networkUnreachable ?? outage.isOutage());
+            if (!outage.owns(item.replyId)) runRecovering(item, item.networkUnreachable !== undefined ? item.networkUnreachable : (outage.isOutage() ? true : null));
             return;
           }
           outage.onTurnFailed(turn, message, discardedReplyId);
@@ -369,7 +369,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           if (!outage.owns(turn.replyId)) {
             void relay.handlePassiveFailure({
               topicId: turn.topicId, memberId: turn.memberId, replyId: turn.replyId, turnId: turn.id,
-              networkUnreachable: outage.isOutage(),
+              networkUnreachable: outage.isOutage() ? true : null,
             }).catch((error) => log(id, errorText(error)));
           }
         },
@@ -423,7 +423,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             if (outage.isOutage()) giveUp(item, { detail: '网络不可达，已转入断网退避等待' });
             continue;
           }
-          runRecovering(item, item.networkUnreachable ?? outage.isOutage());
+          runRecovering(item, item.networkUnreachable !== undefined ? item.networkUnreachable : (outage.isOutage() ? true : null));
         }
       };
 

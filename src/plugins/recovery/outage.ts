@@ -61,7 +61,8 @@ export interface ReleasedFailure {
   memberId: string;
   replyId: string;
   turnId: string;
-  networkUnreachable?: boolean;
+  /** Confirmed connectivity state when released: `true` offline, `false` online, `null` unknown (unprobed/aborted). */
+  networkUnreachable?: boolean | null;
 }
 
 export type OutagePolicyMatch =
@@ -282,7 +283,7 @@ export function startOutage(
     checking?.control.abort();
     checking = undefined;
   };
-  const toReleased = ({ topicId, memberId, replyId, turnId }: Failure, networkUnreachable?: boolean): ReleasedFailure => ({
+  const toReleased = ({ topicId, memberId, replyId, turnId }: Failure, networkUnreachable?: boolean | null): ReleasedFailure => ({
     topicId, memberId, replyId, turnId,
     ...(networkUnreachable !== undefined ? { networkUnreachable } : {}),
   });
@@ -307,7 +308,7 @@ export function startOutage(
       if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
         candidates.delete(replyId);
         abandon(item);
-        droppedCandidates.push(toReleased(item));
+        droppedCandidates.push(toReleased(item, outage ? true : null));
         candidatesChanged = true;
       }
     }
@@ -338,6 +339,7 @@ export function startOutage(
   const retryAll = (automatic = false): Promise<void> => {
     if (dispatching) return dispatching.task;
     if (!pending.size || stopped || home.checkOnly) return Promise.resolve();
+    const wasOutage = outage;
     abortProbe();
     leaveOutage();
     save();
@@ -374,7 +376,7 @@ export function startOutage(
           pending.delete(item.replyId);
           if (!handedOff) {
             abandon(item);
-            if (valid) released.push(toReleased(item));
+            if (valid) released.push(toReleased(item, automatic ? false : (wasOutage ? true : null)));
           }
           save();
         }
@@ -446,19 +448,20 @@ export function startOutage(
 
   const cancel = () => {
     if (home.checkOnly) return;
+    const wasOutage = outage;
     abortProbe();
     dispatching?.control.abort();
     dispatching = undefined;
     const released: ReleasedFailure[] = [];
     for (const item of candidates.values()) {
       abandon(item);
-      released.push(toReleased(item));
+      released.push(toReleased(item, wasOutage ? true : null));
     }
     candidates.clear();
     leaveOutage();
     for (const item of pending.values()) {
       abandon(item);
-      released.push(toReleased(item));
+      released.push(toReleased(item, wasOutage ? true : false));
     }
     pending.clear();
     save();
@@ -472,14 +475,14 @@ export function startOutage(
       if (needsProbe(item)) continue;
       candidates.delete(replyId);
       abandon(item);
-      released.push(toReleased(item));
+      released.push(toReleased(item, outage ? true : null));
       droppedCandidates = true;
     }
     for (const [replyId, item] of pending) {
       if (matchWait(item)) continue;
       pending.delete(replyId);
       abandon(item);
-      released.push(toReleased(item));
+      released.push(toReleased(item, outage ? true : false));
       droppedPending = true;
     }
     return { droppedCandidates, droppedPending, released };
