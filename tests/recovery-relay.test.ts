@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import { readJson, writeJson } from '../src/core/util.ts';
 import { recoveryPlugin } from '../src/plugins/recovery/index.ts';
+import { defaultOutagePolicy } from '../src/plugins/recovery/policy.ts';
 import { runSessionMcp, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 import type { Instance, InstanceContext } from '../src/core/types.ts';
 
@@ -381,7 +382,7 @@ test('relay yields per-reply to outage probe/queue and runs once outage releases
   ctx.after(() => t.close());
   const { key, ann, topic } = await setup(t, entry);
   await entry.invoke('recovery.policy_save', {
-    ...bundle(ann.id, [{ kind: 'switch_credential', retry: true }], true, false),
+    policies: [defaultOutagePolicy(), ...bundle(ann.id, [{ kind: 'switch_credential', retry: true }], true, false).policies],
   });
 
   t.a2a.send({ topicId: topic.id, from: owner, content: '!fail quota hit', targets: [ann.id] });
@@ -539,10 +540,10 @@ test('recovery.runs is read-only with cutoff filtering, supports single delete, 
   await entry.invoke('host.plugin_reload', { name: 'recovery' });
   const reloadedPol = await entry.invoke('recovery.policies', {}) as { approved: boolean; policies: { id: string }[] };
   assert.equal(reloadedPol.approved, true, 'existing approved policies.json with legacy grants stays approved');
-  assert.deepEqual(reloadedPol.policies.map((p) => p.id), ['legacy-agy']);
+  assert.deepEqual(reloadedPol.policies.map((p) => p.id), ['network-outage-retry', 'legacy-agy']);
 });
 
-test('disabling autoRetry during an active outage releases ownership to auto-relay without reloading the plugin', async (ctx) => {
+test('disabling outage policy during an active outage releases ownership to auto-relay without reloading the plugin', async (ctx) => {
   const { t, entry } = await boot({ probe: async () => false, backoffMs: [60_000] });
   ctx.after(() => t.close());
   const reloaded: unknown[] = [];
@@ -554,23 +555,19 @@ test('disabling autoRetry during an active outage releases ownership to auto-rel
 
   const { ann, bob, topic } = await setup(t, entry);
   t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
-  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'handoff', preferMemberIds: [bob.id] }]));
+  const handoffPol = bundle(ann.id, [{ kind: 'handoff', preferMemberIds: [bob.id] }]).policies[0]!;
+  await entry.invoke('recovery.policy_save', { policies: [defaultOutagePolicy(), handoffPol] });
   const handoffRuns = async () => (await readRuns(entry)).filter((r) => r.action === 'handoff');
 
   t.a2a.send({ topicId: topic.id, from: owner, content: '!fail please handle this', targets: [ann.id] });
   await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'outage owns the failure');
   assert.deepEqual(await handoffRuns(), [], 'auto-relay yields while outage owns the failure');
 
-  // Turning off autoRetry live releases outage ownership and wakes auto-relay without reloading the plugin.
-  const saveRes = await fetch(t.host.url + '/api/config', {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', Origin: t.host.url },
-    body: JSON.stringify({ scope: 'plugin:recovery', updates: { autoRetry: 'false' } }),
-  });
-  assert.equal(saveRes.status, 200);
+  // Disabling the outage policy live releases outage ownership and wakes auto-relay without reloading the plugin.
+  await entry.invoke('recovery.policy_save', { policies: [defaultOutagePolicy({ enabled: false }), handoffPol] });
   await until(() => t.messages.page(topic.id).some((m) => m.to.includes(bob.id) && m.from.id === 'recovery'), 'auto-relay hands off immediately after outage release');
   assert.equal((await handoffRuns()).length, 1);
-  assert.deepEqual(reloaded, [], 'plugin never reloaded when autoRetry toggled off');
+  assert.deepEqual(reloaded, [], 'plugin never reloaded when outage policy toggled off');
 });
 
 test('fresh:true quota breaks stale cache, switches credential + retries silently for gather with zero owner inbox red flash', async (ctx) => {
@@ -661,7 +658,7 @@ test('concurrent 429 failures on two topics share one credential switch via sing
 
   const policy = bundle(ann.id, [{ kind: 'switch_credential', retry: true }]).policies[0]!;
   await entry.invoke('recovery.policy_save', {
-    policies: [{ ...policy, guard: { ...policy.guard, topicIds: [topic1.id, topic2.id] } }],
+    policies: [defaultOutagePolicy(), { ...policy, guard: { ...policy.guard, topicIds: [topic1.id, topic2.id] } }],
   });
 
   // First, an out-of-scope failure happens and immediately reports back to caller.
@@ -825,7 +822,9 @@ test('real network outage exits recovering immediately for gather and fallback; 
   const { ann, topic } = await setup(t, entry);
   const keepOutageTopic = t.topics.create({ title: 'keep outage active' });
   const caller = t.members.save({ name: 'Caller', handle: 'callerout4', adapter: 'fixture' });
-  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'switch_credential', retry: true }]));
+  await entry.invoke('recovery.policy_save', {
+    policies: [defaultOutagePolicy(), ...bundle(ann.id, [{ kind: 'switch_credential', retry: true }]).policies],
+  });
 
   failuresLeft = 2;
   // Owner-triggered failure on keepOutageTopic stays in outage.pending with no floor progress after outage confirms.
@@ -1051,6 +1050,7 @@ test('concurrent recovery respects each policy credential allowlist when reusing
   const policyB = bundle(ann.id, [{ kind: 'switch_credential', retry: true, keyIds: [secondKey.id] }]).policies[0]!;
   await entry.invoke('recovery.policy_save', {
     policies: [
+      defaultOutagePolicy(),
       { ...policyA, guard: { ...policyA.guard, topicIds: [firstTopic.id] } },
       { ...policyB, id: 'p2', guard: { ...policyB.guard, topicIds: [secondTopic.id] } },
     ],
@@ -1267,4 +1267,471 @@ test('handoff replay settles a committed transfer after the original member is p
   await until(() => readJson<unknown[]>(journalFile, []).length === 0, 'replayed committed handoff cleared journal');
   assert.equal(handoffs().length, 1, 'handoff remains single-delivery');
   assert.equal(stillOwed(), false, 'the already transferred input must also be settled for the paused original member');
+});
+
+test('handoff targetMemberIds strictly limits candidates in selected order and refuses unlisted healthy members', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  const carol = t.members.save({ name: 'Carol', handle: 'caroltarget', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const dave = t.members.save({ name: 'Dave', handle: 'davetarget', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const caller = t.members.save({ name: 'Caller', handle: 'callertarget', adapter: 'fixture' });
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  failuresLeft = 0;
+  for (const m of [bob, carol, dave]) {
+    t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [m.id] });
+    await until(() => t.a2a.turns(topic.id, { memberId: m.id })[0]?.status === 'completed', m.name + ' warmup');
+  }
+
+  // Strictly restrict handoff targets to [dave, carol] (in that order), excluding Bob even though Bob is healthy.
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'handoff', targetMemberIds: [dave.id, carol.id] }]));
+
+  // 1) Both Dave and Carol healthy -> picks Dave first (respecting user order, even though carol.id < dave.id alphabetically).
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: caller.id }, content: '!fail target #1', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: dave.id }).length === 2, 'Dave received first handoff');
+  await until(() => t.a2a.turns(topic.id, { memberId: dave.id }).every((one) => one.status === 'completed'), 'Dave finished');
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1, 'unlisted Bob was never picked');
+  assert.equal(t.a2a.turns(topic.id, { memberId: carol.id }).length, 1);
+
+  // 2) Disable Dave -> picks Carol second.
+  t.members.save({ id: dave.id, enabled: false });
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: caller.id }, content: '!fail target #2', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: carol.id }).length === 2, 'Carol received second handoff');
+  await until(() => t.a2a.turns(topic.id, { memberId: carol.id }).every((one) => one.status === 'completed'), 'Carol finished');
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1, 'unlisted Bob still never picked');
+
+  // 3) Disable Carol too -> Bob is STILL healthy, but targetMemberIds strictly excludes Bob so recovery gives up to caller!
+  t.members.save({ id: carol.id, enabled: false });
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: caller.id }, content: '!fail target #3', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id }).some((one) => one.status === 'completed'), 'caller received fallback when no allowed target is healthy');
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1, 'unlisted healthy Bob never receives handoff');
+});
+
+test('unified outage policy respects topic scope, dryRun suggestions, and custom networkUnreachable handoff ordering', async (ctx) => {
+  const { t, entry } = await boot({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const { ann, bob, topic: topicA } = await setup(t, entry);
+  const topicB = t.topics.create({ title: 'outage excluded topic' });
+  const topicC = t.topics.create({ title: 'offline local handoff topic' });
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  failuresLeft = 0;
+  t.a2a.send({ topicId: topicC.id, from: owner, content: 'warmup local', targets: [bob.id] });
+  await until(() => t.a2a.turns(topicC.id, { memberId: bob.id })[0]?.status === 'completed', 'bob warmup');
+
+  // Policy 1: in topicC, networkUnreachable hands off directly to Bob (e.g. local model) instead of waiting.
+  // Policy 2: in topicA only, networkUnreachable waits and retries after recovery.
+  // topicB matches neither -> never queued in outage.
+  await entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'offline-local-handoff', enabled: true, dryRun: false,
+        when: { path: 'issue.networkUnreachable', equals: true },
+        actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+        guard: { topicIds: [topicC.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      {
+        ...defaultOutagePolicy(),
+        guard: { topicIds: [topicA.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+    ],
+  });
+
+  // 1) topicC fails while offline -> Policy 1 matches first and hands off to Bob without entering outage pending.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topicC.id, from: owner, content: '!fail offline local', targets: [ann.id] });
+  await until(() => t.a2a.turns(topicC.id, { memberId: bob.id }).filter((one) => one.status === 'completed').length === 2, 'Bob completed offline handoff in topicC');
+  const snapAfterC = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: unknown[] };
+  assert.equal(snapAfterC.outage, false);
+  assert.deepEqual(snapAfterC.items, []);
+
+  // 2) topicB fails while offline -> out of scope of both policies -> never enters outage pending.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topicB.id, from: owner, content: '!fail out of scope', targets: [ann.id] });
+  await until(() => t.a2a.turns(topicB.id, { memberId: ann.id })[0]?.status === 'failed', 'topicB failed');
+  await new Promise((r) => setTimeout(r, 80));
+  const snapAfterB = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: unknown[] };
+  assert.equal(snapAfterB.outage, false);
+  assert.deepEqual(snapAfterB.items, []);
+
+  // 3) topicA fails while offline -> Policy 2 queues it in outage pending.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topicA.id, from: owner, content: '!fail in scope outage', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'topicA entered outage');
+
+  // 3b) While already in confirmed outage, another offline failure in topicC STILL hands off to Bob via Policy 1 without queueing in outage.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topicC.id, from: owner, content: '!fail offline during outage', targets: [ann.id] });
+  await until(() => t.a2a.turns(topicC.id, { memberId: bob.id }).filter((one) => one.status === 'completed').length === 3, 'Bob completed offline handoff in topicC during active outage');
+  const snapDuringOutage = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: Array<{ topicId: string }> };
+  assert.equal(snapDuringOutage.outage, true);
+  assert.deepEqual(snapDuringOutage.items.map((item) => item.topicId), [topicA.id]);
+
+  // 4) Switching outage policy to dryRun drops pending and logs a dryrun suggestion on next offline failure without queueing.
+  await entry.invoke('recovery.policy_save', {
+    policies: [{ ...defaultOutagePolicy(), dryRun: true }],
+  });
+  assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), false);
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topicB.id, from: owner, content: '!fail dryrun outage', targets: [ann.id] });
+  const deadline = Date.now() + 10_000;
+  let recordedDry = false;
+  while (Date.now() < deadline) {
+    if ((await readRuns(entry)).some((r) => r.kind === 'dryrun' && r.action === 'wait_network_retry')) {
+      recordedDry = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(recordedDry, true, 'dryrun wait_network_retry recorded');
+  const snapAfterDry = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: unknown[] };
+  assert.equal(snapAfterDry.outage, false);
+  assert.deepEqual(snapAfterDry.items, []);
+});
+
+test('online-only policy (networkUnreachable === false) probes before deciding and never retries when offline', async (ctx) => {
+  let probes = 0;
+  let reachable = false;
+  const { t, entry } = await boot({
+    probe: async () => {
+      probes += 1;
+      return reachable;
+    },
+    backoffMs: [60_000],
+  });
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  const excludedTopic = t.topics.create({ title: 'outside online-only scope' });
+
+  await entry.invoke('recovery.policy_save', {
+    policies: [{
+      id: 'online-only-retry', enabled: true, dryRun: false,
+      when: { path: 'issue.networkUnreachable', equals: false },
+      actions: [{ kind: 'retry' }],
+      guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+    }],
+  });
+
+  // 1) Offline failure inside scope MUST probe once and NEVER retry.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail offline online-only', targets: [ann.id] });
+  await until(() => probes === 1, 'connectivity probed for network-dependent online-only policy');
+  await until(() => t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.length > 0, 'failure settled on member health');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(probes, 1);
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'no retry while network is unreachable');
+
+  // 2) Failure outside policy scope does NOT waste a probe.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: excludedTopic.id, from: owner, content: '!fail out of scope', targets: [ann.id] });
+  await until(() => t.a2a.turns(excludedTopic.id, { memberId: ann.id })[0]?.status === 'failed', 'excluded topic failed');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(probes, 1, 'out-of-scope failure does not trigger connectivity probe');
+
+  // 3) Once network is reachable, a fresh in-scope failure probes and DOES retry online.
+  reachable = true;
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail online retry works', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((one) => one.status === 'completed').length === 1, 'online failure retried and completed');
+  assert.equal(probes, 2);
+});
+
+test('replacing an active outage wait policy with an online-only handoff preserves confirmed offline state', async (ctx) => {
+  const { t, entry } = await boot({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  failuresLeft = 0;
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup bob', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob warmup');
+
+  // Ann fails while offline -> enters outage pending under default network-outage-retry.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail waiting in outage', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'entered outage');
+
+  // Replace the wait policy with an online-only handoff while still offline -> pending item is released as offline (NOT online).
+  await entry.invoke('recovery.policy_save', {
+    policies: [{
+      id: 'online-only-handoff', enabled: true, dryRun: false,
+      when: { path: 'issue.networkUnreachable', equals: false },
+      actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+      guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+    }],
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1, 'online-only handoff never fires for confirmed-offline pending reply');
+  assert.equal((await readRuns(entry)).filter((r) => r.action === 'handoff').length, 0);
+});
+
+test('offline failure with an earlier quota rule uses one shared decision to reach outage wait or handoff', async (ctx) => {
+  let reachable = false;
+  const { t, entry } = await boot({ probe: async () => reachable, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  // Ann uses fixture-x (quotaFull === true in fixtureQuota); Bob uses fixture-y (quotaFull === false).
+  t.members.save({ id: ann.id, options: { model: 'fixture-x' } });
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  const topicB = t.topics.create({ title: 'offline quota-not-full handoff' });
+  failuresLeft = 0;
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup bob', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob warmup');
+
+  // Policy 1: hand off only when quota is NOT full (`not(quotaFull === true)`).
+  // Policy 2: default network outage wait & retry.
+  await entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'not-full-handoff', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+        guard: { topicIds: [topic.id, topicB.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      defaultOutagePolicy({ enabled: true, maxAttemptsPerReply: 1 }),
+    ],
+  });
+
+  // 1) Ann fails while offline AND quotaFull === true -> Policy 1 does NOT match, falls through to Policy 2
+  //    and enters outage pending cleanly on the very first failure (0 handoffs, 1 pending item).
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail offline quota full', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'Ann entered outage wait after quota rule evaluated false');
+  const snap = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: Array<{ replyId: string }> };
+  const annReplyId = t.a2a.turns(topic.id, { memberId: ann.id })[0]!.replyId;
+  assert.equal(snap.outage, true);
+  assert.deepEqual(snap.items.map((one) => one.replyId), [annReplyId]);
+  assert.equal((await readRuns(entry)).filter((r) => r.action === 'handoff').length, 0);
+
+  // 2) Once connectivity returns, the queued outage item retries automatically and completes.
+  reachable = true;
+  await fetch(`${t.host.url}/api/recovery/probe`, { method: 'POST' });
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'Ann retried and completed after recovery');
+
+  // 3) Conversely, when Ann uses fixture-y (quotaFull === false) and fails while offline, Policy 1 matches first and hands off to Bob.
+  t.members.save({ id: ann.id, options: { model: 'fixture-y' } });
+  reachable = false;
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topicB.id, from: owner, content: '!fail offline quota available', targets: [ann.id] });
+  await until(() => t.a2a.turns(topicB.id, { memberId: bob.id }).some((one) => one.status === 'completed'), 'Bob took handoff when quota was not full');
+  const snap2 = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: unknown[] };
+  assert.equal(snap2.outage, false);
+  assert.deepEqual(snap2.items, []);
+});
+
+test('cancelling an outage wait while automatic retry dispatch awaits quota prevents the retry', async (ctx) => {
+  let reachable = false;
+  let quotaGate: PromiseWithResolvers<void> | undefined;
+  let quotaEntered: PromiseWithResolvers<void> | undefined;
+  const { t, entry } = await boot({ probe: async () => reachable, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+  t.registerAdapter('gated-quota', {
+    ...echo,
+    title: 'Gated quota fixture',
+    protocols: ['openai'],
+    append: false,
+    open: fixtureOpen,
+    quota: async () => {
+      if (quotaGate) {
+        quotaEntered?.resolve();
+        await quotaGate.promise;
+      }
+      return [{ label: 'A', usedPercent: 100, models: ['fixture-x'] }];
+    },
+  } as never);
+  const ann = t.members.save({ name: 'Ann', handle: 'anngated', adapter: 'gated-quota', options: { model: 'fixture-x' } });
+  const bob = t.members.save({ name: 'Bob', handle: 'bobgated', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const topic = t.topics.create({ title: 'cancel during retryAll quota' });
+
+  await entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'not-full-handoff', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+        guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      defaultOutagePolicy({ enabled: true, maxAttemptsPerReply: 1 }),
+    ],
+  });
+
+  // 1) Offline failure enters outage pending cleanly.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail wait then cancel', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'entered outage');
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1);
+
+  // 2) Network recovers -> retryAll suspends inside quota check -> owner clicks cancel -> unblock quota.
+  quotaGate = Promise.withResolvers<void>();
+  quotaEntered = Promise.withResolvers<void>();
+  reachable = true;
+  await fetch(`${t.host.url}/api/recovery/probe`, { method: 'POST' });
+  await quotaEntered.promise;
+  const canceled = await (await fetch(`${t.host.url}/api/recovery/cancel`, { method: 'POST' })).json() as { outage: boolean; items: unknown[] };
+  assert.equal(canceled.outage, false);
+  assert.deepEqual(canceled.items, []);
+  quotaGate.resolve();
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'cancelled wait must not dispatch an automatic retry after quota resolves');
+  assert.equal((await readRuns(entry)).filter((r) => r.kind === 'wait_network_retry').length, 0);
+});
+
+test('overlapping policy saves do not drop pending outage items when superseded reconciliation aborts', async (ctx) => {
+  let quotaGate: PromiseWithResolvers<void> | undefined;
+  let quotaEntered: PromiseWithResolvers<void> | undefined;
+  let quotaCalls = 0;
+  const { t, entry } = await boot({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+  t.registerAdapter('gated-reconcile', {
+    ...echo,
+    title: 'Gated reconcile fixture',
+    protocols: ['openai'],
+    append: false,
+    open: fixtureOpen,
+    quota: async () => {
+      quotaCalls += 1;
+      if (quotaGate && quotaCalls === 1) {
+        quotaEntered?.resolve();
+        await quotaGate.promise;
+      }
+      return [{ label: 'A', usedPercent: 100, models: ['fixture-x'] }];
+    },
+  } as never);
+  const ann = t.members.save({ name: 'Ann', handle: 'annrec', adapter: 'gated-reconcile', options: { model: 'fixture-x' } });
+  const bob = t.members.save({ name: 'Bob', handle: 'bobrec', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const topic1 = t.topics.create({ title: 'reconcile wait 1' });
+  const topic2 = t.topics.create({ title: 'reconcile wait 2' });
+
+  // Both topic1 and topic2 enter outage pending under default outage policy.
+  failuresLeft = 2;
+  t.a2a.send({ topicId: topic1.id, from: owner, content: '!fail first wait', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'topic1 entered outage');
+  t.a2a.send({ topicId: topic2.id, from: owner, content: '!fail second wait', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic2.id, { memberId: ann.id })[0]?.status === 'failed', 'topic2 failed');
+  const before = await (await fetch(`${t.host.url}/api/recovery`)).json() as { items: Array<{ topicId: string }> };
+  assert.equal(before.items.length, 2);
+
+  // Save 1 would drop topic1 (wait scoped only to topic2) and pauses on topic2's quota check.
+  quotaGate = Promise.withResolvers<void>();
+  quotaEntered = Promise.withResolvers<void>();
+  const save1 = entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'topic2-quota-handoff', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+        guard: { topicIds: [topic2.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      { ...defaultOutagePolicy(), guard: { topicIds: [topic2.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 } },
+    ],
+  });
+  await quotaEntered.promise;
+
+  // Save 2 supersedes Save 1 and restores global default outage policy -> MUST keep BOTH topic1 and topic2 in pending!
+  await entry.invoke('recovery.policy_save', { policies: [defaultOutagePolicy()] });
+  quotaGate.resolve();
+  await save1;
+
+  const after = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: Array<{ topicId: string }> };
+  assert.equal(after.outage, true);
+  assert.deepEqual(after.items.map((one) => one.topicId).sort(), [topic1.id, topic2.id].sort(), 'latest save keeps both pending outage items intact');
+});
+
+test('host restart while an offline passive policy awaits quota preserves the candidate and resumes outage wait', async (ctx) => {
+  const home = testDirectory('recovery-restart-deciding-');
+  writeJson(join(home, 'settings.json'), { 'plugins.disabled': ['recovery'] });
+  writePluginSettings(home, 'recovery', { endpoints: ['http://127.0.0.1:9/injected'] });
+
+  let quotaGate: PromiseWithResolvers<void> | undefined = Promise.withResolvers<void>();
+  let quotaEntered = Promise.withResolvers<void>();
+  let probesBefore = 0;
+  const loadRecovery = async (t: T, probeFn: () => Promise<boolean>) => {
+    await t.host.runtime.unload('recovery');
+    const { manifest } = readPluginPackage(manifestDir);
+    await t.host.runtime.load(recoveryPlugin(t.host.home, {
+      id: 'recovery', dir: manifestDir, manifest,
+      config: {
+        get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery' }),
+        all: () => t.config.all('plugin:recovery', { owner: 'recovery' }) as never,
+        set: (key, value) => t.config.set('plugin:recovery', key, value, { owner: 'recovery' }),
+        declare: (fields) => t.config.declare({ scope: 'plugin:recovery', owner: 'recovery', fields }),
+        applyOperation: async () => ({ saved: true as const, scope: 'plugin:recovery' }),
+      },
+      secrets: { get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery', includeSecret: true }) },
+      topic: () => { throw new Error('unused'); },
+      reload: () => {},
+    }, { probe: probeFn, backoffMs: [60_000] }));
+  };
+  const registerGated = (t: T) => {
+    const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+    t.registerAdapter('restart-gated', {
+      ...echo,
+      title: 'Restart gated quota',
+      protocols: ['openai'],
+      append: false,
+      open: fixtureOpen,
+      quota: async () => {
+        if (quotaGate) {
+          quotaEntered.resolve();
+          await quotaGate.promise;
+        }
+        return [{ label: 'A', usedPercent: 100, models: ['fixture-x'] }];
+      },
+    } as never);
+  };
+
+  // 1) Boot host 1: passive `not(quotaFull === true) -> notify` placed ahead of default outage wait.
+  const t1 = await testHost(home);
+  registerGated(t1);
+  await loadRecovery(t1, async () => { probesBefore += 1; return false; });
+  const ann = t1.members.save({ name: 'Ann', handle: 'annrest', adapter: 'restart-gated', options: { model: 'fixture-x' } });
+  const topic = t1.topics.create({ title: 'restart during passive quota decision' });
+  await t1.host.runtime.get('entry').invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'not-full-notify', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'notify' }],
+        guard: { topicIds: [topic.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      defaultOutagePolicy({ enabled: true, maxAttemptsPerReply: 1 }),
+    ],
+  });
+
+  // Trigger offline failure -> probe returns false -> passive evaluator suspends on quota check.
+  failuresLeft = 1;
+  t1.a2a.send({ topicId: topic.id, from: owner, content: '!fail before restart', targets: [ann.id] });
+  await quotaEntered.promise;
+  assert.equal(probesBefore, 1);
+  const replyId = t1.a2a.turns(topic.id, { memberId: ann.id })[0]!.replyId;
+
+  // Candidate MUST remain persisted on disk while decision is still in flight; cleanly stop host 1 (keep dir).
+  const savedBeforeStop = readJson<{ candidates?: Array<{ replyId: string }> }>(join(home, 'data', 'recovery', 'pending.json'), {});
+  assert.deepEqual((savedBeforeStop.candidates ?? []).map((one) => one.replyId), [replyId], 'pending.json preserves deciding candidate');
+  await t1.close(true);
+  quotaGate.resolve();
+
+  // 2) Restart host 2 on the same home dir with unblocked quota -> MUST re-probe, decide, and enqueue into outage pending!
+  quotaGate = undefined;
+  let probesAfter = 0;
+  let reachableAfter = false;
+  const t2 = await testHost(home);
+  ctx.after(() => t2.close());
+  registerGated(t2);
+  await loadRecovery(t2, async () => { probesAfter += 1; return reachableAfter; });
+
+  await until(() => t2.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'restarted host resumed candidate into outage wait');
+  assert.ok(probesAfter >= 1, 'restarted host probed the persisted candidate');
+  const snap = await (await fetch(`${t2.host.url}/api/recovery`)).json() as { outage: boolean; items: Array<{ replyId: string }> };
+  assert.equal(snap.outage, true);
+  assert.deepEqual(snap.items.map((one) => one.replyId), [replyId]);
+
+  // 3) Once connectivity returns after restart, the recovered item automatically retries and completes.
+  reachableAfter = true;
+  await fetch(`${t2.host.url}/api/recovery/probe`, { method: 'POST' });
+  await until(() => t2.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'restarted outage wait retried and completed');
 });

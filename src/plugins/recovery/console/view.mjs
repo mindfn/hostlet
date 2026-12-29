@@ -162,6 +162,9 @@ export default function (ui) {
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
+  const isNetworkUnreachableWhen = (when) =>
+    when && typeof when === 'object' && Object.keys(when).length === 2 && when.path === 'issue.networkUnreachable' && when.equals === true;
+
   const isQuotaFullWhen = (when) =>
     when && typeof when === 'object' && Object.keys(when).length === 2 && when.path === 'issue.quotaFull' && when.equals === true;
 
@@ -169,6 +172,7 @@ export default function (ui) {
     when && typeof when === 'object' && Object.keys(when).length === 2 && when.path === 'issue.topicId' && when.exists === true;
 
   const describeWhen = (when) => {
+    if (isNetworkUnreachableWhen(when)) return t('summaryNetworkUnreachable');
     if (isQuotaFullWhen(when)) return t('summaryQuotaFull');
     if (isAnyFailureWhen(when)) return t('summaryAnyFailure');
     try { return JSON.stringify(when); } catch { return ''; }
@@ -176,6 +180,7 @@ export default function (ui) {
 
   const describeAction = (action) => {
     if (!action) return '';
+    if (action.kind === 'wait_network_retry') return t('actionWaitNetworkRetry');
     if (action.kind === 'switch_credential') return action.retry ? t('actionSwitchRetry') : t('actionSwitch');
     if (action.kind === 'handoff') return t('actionHandoff');
     if (action.kind === 'retry') return t('actionRetry');
@@ -191,11 +196,18 @@ export default function (ui) {
     return parts.length ? parts.join(' · ') : t('summaryScopeAll');
   };
 
-  const describeCredentialScope = (actions = []) => {
+  const describeActionDetail = (actions = []) => {
+    const parts = [];
     const sw = actions.find((a) => a?.kind === 'switch_credential');
-    if (!sw) return '';
-    if (!sw.keyIds?.length) return t('summaryKeysAll');
-    return t('summaryKeysPicked', sw.keyIds.map(keyLabel).join('、'));
+    if (sw) parts.push(sw.keyIds?.length ? t('summaryKeysPicked', sw.keyIds.map(keyLabel).join('、')) : t('summaryKeysAll'));
+    const ho = actions.find((a) => a?.kind === 'handoff');
+    if (ho) parts.push(ho.targetMemberIds?.length ? t('summaryHandoffTargetsPicked', ho.targetMemberIds.map(nameOfMember).join('、')) : t('summaryHandoffTargetsAll'));
+    const wn = actions.find((a) => a?.kind === 'wait_network_retry');
+    if (wn) {
+      const mins = typeof wn.maxWaitMinutes === 'number' ? wn.maxWaitMinutes : 360;
+      parts.push(mins === 0 ? t('summaryMaxWaitUnlimited') : t('summaryMaxWait', formatCooldown(mins * 60)));
+    }
+    return parts.join(' · ');
   };
 
   const policyDisplayName = (policy) => {
@@ -265,15 +277,17 @@ export default function (ui) {
     const keyOpts = allKeyOptions();
 
     const existingPrimary = existing?.actions?.[0];
-    const initialPrimary = existingPrimary?.kind === 'switch_credential'
-      ? (existingPrimary.retry ? 'switch_retry' : 'switch')
+    const initialPrimary = existingPrimary?.kind === 'wait_network_retry' ? 'wait_network_retry'
+      : existingPrimary?.kind === 'switch_credential'
+        ? (existingPrimary.retry ? 'switch_retry' : 'switch')
       : existingPrimary?.kind === 'handoff' ? 'handoff'
       : existingPrimary?.kind === 'retry' ? 'retry'
       : existingPrimary?.kind === 'notify' ? 'notify'
       : 'switch_retry';
     const initialFallback = existing ? existing.actions.some((a, i) => i > 0 && a.kind === 'notify') : true;
-    const initialCond = !existing || isQuotaFullWhen(existing.when)
-      ? 'quotaFull'
+    const initialCond = !existing ? 'quotaFull'
+      : isNetworkUnreachableWhen(existing.when) ? 'networkUnreachable'
+      : isQuotaFullWhen(existing.when) ? 'quotaFull'
       : isAnyFailureWhen(existing.when) ? 'anyFailure' : 'custom';
 
     const nameField = { id: 'rec-p-name', label: t('policyName'), value: existing?.name ?? '', help: t('policyNameHelp') };
@@ -297,8 +311,8 @@ export default function (ui) {
     const topicsField = {
       id: 'rec-p-topics', label: t('scopeTopics'),
       options: topicOpts, value: [...(existing?.guard?.topicIds ?? [])],
-      /* Enabled policies must narrow at least one scope (readPolicy rejects otherwise): say so while editing, not on save. */
-      get foot() { return enabledField.value && scopeAll() ? t('scopeNeedOne') : ''; },
+      /* Enabled non-outage policies must narrow at least one scope (readPolicy rejects otherwise): say so while editing. */
+      get foot() { return enabledField.value && actionField.value !== 'wait_network_retry' && scopeAll() ? t('scopeNeedOne') : ''; },
       footTone: 'warn',
       control: {
         type: 'select', multi: true, id: 'rec-p-topics', from: '$.options', value: '$.value',
@@ -306,6 +320,7 @@ export default function (ui) {
       },
     };
     const condOptions = [
+      ['networkUnreachable', t('condNetworkUnreachable')],
       ['quotaFull', t('condQuotaFull')],
       ['anyFailure', t('condAnyFailure')],
       ...(initialCond === 'custom' ? [['custom', t('condCustom', describeWhen(existing.when))]] : []),
@@ -317,6 +332,7 @@ export default function (ui) {
     const actionField = {
       id: 'rec-p-action', label: t('primaryAction'), value: initialPrimary,
       options: [
+        ['wait_network_retry', t('actWaitNetworkRetry')],
         ['switch_retry', t('actSwitchRetry')],
         ['switch', t('actSwitch')],
         ['retry', t('actRetry')],
@@ -334,6 +350,19 @@ export default function (ui) {
         none: t('policyKeysNone'), act: 'plugin:recovery/dlgToggleKey', label: t('policyKeys'),
       },
     };
+    const handoffTargetsField = {
+      id: 'rec-p-handoff-targets', label: t('handoffTargets'), help: t('handoffTargetsHelp'),
+      pool: agentIds, value: [...(existingPrimary?.kind === 'handoff' ? (existingPrimary.targetMemberIds ?? []) : [])],
+      control: {
+        type: 'select', variant: 'member', multi: true, id: 'rec-p-handoff-targets', from: '$.pool', value: '$.value',
+        none: t('handoffTargetsNone'), act: 'plugin:recovery/dlgToggleHandoffTarget', label: t('handoffTargets'),
+      },
+    };
+    const maxWaitField = {
+      id: 'rec-p-max-wait', label: t('maxWaitMinutes'), help: t('maxWaitMinutesHelp'),
+      type: 'number', min: 0,
+      value: String(existingPrimary?.kind === 'wait_network_retry' ? (existingPrimary.maxWaitMinutes ?? 360) : 360),
+    };
     const fallbackField = { id: 'rec-p-fallback', label: t('fallbackNotify', ownerName()), type: 'switch', value: initialFallback };
     const maxField = { id: 'rec-p-max', label: t('maxAttempts'), type: 'number', min: 1, value: String(existing?.guard?.maxAttemptsPerReply ?? 1) };
     const cooldownField = { id: 'rec-p-cooldown', label: t('cooldown'), type: 'number', min: 1, value: String(existing?.guard?.cooldownSeconds ?? 3600) };
@@ -344,15 +373,19 @@ export default function (ui) {
       title: isEdit ? t('editPolicy') : t('addPolicy'),
       wide: true,
       ok: t('save'),
-      /* Rows follow the primary action: credentials only matter when switching, the fallback notice only when the action is not notify itself.
+      /* Rows follow the primary action: credentials for switch, target members for handoff, max wait for network wait.
          Hidden rows keep their values, so switching back restores what was picked. */
       get fields() {
         const pick = actionField.value;
         return [
           nameField, adaptersField, membersField, topicsField, condField, actionField,
           ...(isSwitchAction(pick) ? [keysField] : []),
-          ...(pick !== 'notify' ? [fallbackField] : []),
-          maxField, cooldownField, dryRunField, enabledField,
+          ...(pick === 'handoff' ? [handoffTargetsField] : []),
+          ...(pick === 'wait_network_retry' ? [maxWaitField] : []),
+          ...(pick !== 'notify' && pick !== 'wait_network_retry' ? [fallbackField] : []),
+          maxField,
+          ...(pick !== 'wait_network_retry' ? [cooldownField] : []),
+          dryRunField, enabledField,
         ];
       },
       on: () => {
@@ -362,17 +395,22 @@ export default function (ui) {
         const memberIds = membersField.value.filter(Boolean);
         const topicIds = topicsField.value.filter(Boolean);
         const enabled = !!enabledField.value;
-        if (enabled && !adapters.length && !memberIds.length && !topicIds.length) throw new Error(t('scopeNeedOne'));
+        const actionPick = actionField.value || initialPrimary;
+        if (enabled && actionPick !== 'wait_network_retry' && !adapters.length && !memberIds.length && !topicIds.length) {
+          throw new Error(t('scopeNeedOne'));
+        }
 
         const condPick = condField.value || initialCond;
-        const when = condPick === 'quotaFull'
-          ? { path: 'issue.quotaFull', equals: true }
-          : condPick === 'anyFailure'
-            ? { path: 'issue.topicId', exists: true }
-            : existing.when;
+        const when = condPick === 'networkUnreachable'
+          ? { path: 'issue.networkUnreachable', equals: true }
+          : condPick === 'quotaFull'
+            ? { path: 'issue.quotaFull', equals: true }
+            : condPick === 'anyFailure'
+              ? { path: 'issue.topicId', exists: true }
+              : existing.when;
 
-        const actionPick = actionField.value || initialPrimary;
         const keyIds = keysField.value.filter(Boolean);
+        const targetMemberIds = handoffTargetsField.value.filter(Boolean);
         const preserveSwitchModel = existingPrimary?.kind === 'switch_credential' && existingPrimary.model
           ? { model: existingPrimary.model } : {};
         const preserveHandoff = existingPrimary?.kind === 'handoff'
@@ -383,20 +421,27 @@ export default function (ui) {
             }
           : {};
         const actions = [];
-        if (actionPick === 'switch_retry') actions.push({ kind: 'switch_credential', ...preserveSwitchModel, ...(keyIds.length ? { keyIds } : {}), retry: true });
+        if (actionPick === 'wait_network_retry') {
+          const rawWait = ui.val('rec-p-max-wait');
+          const parsedWait = rawWait === '' || rawWait === undefined || rawWait === null ? Number(maxWaitField.value) : Number(rawWait);
+          const maxWaitMinutes = Number.isFinite(parsedWait) ? Math.max(0, Math.floor(parsedWait)) : 360;
+          actions.push({ kind: 'wait_network_retry', maxWaitMinutes });
+        } else if (actionPick === 'switch_retry') actions.push({ kind: 'switch_credential', ...preserveSwitchModel, ...(keyIds.length ? { keyIds } : {}), retry: true });
         else if (actionPick === 'switch') actions.push({ kind: 'switch_credential', ...preserveSwitchModel, ...(keyIds.length ? { keyIds } : {}) });
         else if (actionPick === 'retry') actions.push({ kind: 'retry' });
-        else if (actionPick === 'handoff') actions.push({ kind: 'handoff', ...preserveHandoff });
+        else if (actionPick === 'handoff') actions.push({ kind: 'handoff', ...preserveHandoff, ...(targetMemberIds.length ? { targetMemberIds } : {}) });
         else actions.push({ kind: 'notify' });
         if (isEdit && actionPick === initialPrimary && existing.actions.length > 1) {
           for (const extra of existing.actions.slice(1)) {
             if (extra.kind !== 'notify') actions.push(extra);
           }
         }
-        if (actionPick !== 'notify' && fallbackField.value) actions.push({ kind: 'notify' });
+        if (actionPick !== 'notify' && actionPick !== 'wait_network_retry' && fallbackField.value) actions.push({ kind: 'notify' });
 
         const maxAttemptsPerReply = Math.max(1, Math.floor(Number(ui.val('rec-p-max')) || 1));
-        const cooldownSeconds = Math.max(1, Math.floor(Number(ui.val('rec-p-cooldown')) || 60));
+        const cooldownSeconds = actionPick === 'wait_network_retry'
+          ? (existing?.guard?.cooldownSeconds ?? 60)
+          : Math.max(1, Math.floor(Number(ui.val('rec-p-cooldown')) || 60));
         const nextPolicy = {
           id,
           ...(name ? { name } : {}),
@@ -497,12 +542,15 @@ export default function (ui) {
           const statusTone = !p.enabled ? '' : p.dryRun ? 'warn' : 'ok';
           const actionsText = (p.actions ?? []).map(describeAction).join(' → ');
           const summary = `${describeScope(p.guard)} · ${describeWhen(p.when)} → ${actionsText}`;
-          const credScope = describeCredentialScope(p.actions);
+          const detail = describeActionDetail(p.actions);
+          const waitOnly = (p.actions ?? []).length > 0 && (p.actions ?? []).every((a) => a?.kind === 'wait_network_retry');
           return {
             id: p.id,
             title: `#${index + 1} · ${p.name || summary}`,
-            sub: p.name ? [summary, credScope].filter(Boolean).join(' · ') : credScope,
-            meta: t('summaryGuard', p.guard?.maxAttemptsPerReply ?? 2, formatCooldown(p.guard?.cooldownSeconds ?? 60)),
+            sub: p.name ? [summary, detail].filter(Boolean).join(' · ') : detail,
+            meta: waitOnly
+              ? t('summaryGuardNoCooldown', p.guard?.maxAttemptsPerReply ?? 1)
+              : t('summaryGuard', p.guard?.maxAttemptsPerReply ?? 2, formatCooldown(p.guard?.cooldownSeconds ?? 60)),
             tone: p.enabled ? '' : 'past',
             enabled: !!p.enabled,
             statusText,
@@ -574,7 +622,10 @@ export default function (ui) {
         const actionEl = ui.dialogField('rec-p-action');
         if (!actionEl) return;
         ui.syncDialog();
-        actionEl.value = ui.val('rec-p-cond') === 'anyFailure' ? 'handoff' : 'switch_retry';
+        const cond = ui.val('rec-p-cond');
+        actionEl.value = cond === 'networkUnreachable' ? 'wait_network_retry'
+          : cond === 'anyFailure' ? 'handoff'
+          : 'switch_retry';
         ui.render();
       },
       dlgActionChanged() {
@@ -731,6 +782,7 @@ export default function (ui) {
       dlgToggleMember({ id }) { toggleListField('rec-p-members', id); },
       dlgToggleTopic({ v }) { toggleListField('rec-p-topics', v); },
       dlgToggleKey({ v }) { toggleListField('rec-p-keys', v); },
+      dlgToggleHandoffTarget({ id }) { toggleListField('rec-p-handoff-targets', id); },
     },
   };
 }
