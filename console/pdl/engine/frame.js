@@ -1020,9 +1020,13 @@ function renderAll(keep) {
   unitsStatInc('renderAll');
   pdlUnitsVerifyRun();
   renderAfter(keep);
-  short.forEach(function (x) { if (x[0].isConnected && !(JUMP_WAIT && JUMP_WAIT.stream === x[0])) x[0].scrollTop = x[1]; });
+  short.forEach(function (x) { if (x[0].isConnected && !SCROLL_RESET.has(x[0]) && !(JUMP_WAIT && JUMP_WAIT.stream === x[0])) x[0].scrollTop = x[1]; });
   const restored = new Map(scKeys());
-  anchorKeepAll(Array.from(restored.keys()), function (el) { return anchors[restored.get(el)] || (el.classList.contains('stick-end') ? ANCHOR.get(el) : undefined); });
+  anchorKeepAll(Array.from(restored.keys()), function (el) {
+    if (SCROLL_RESET.has(el)) return ANCHOR.get(el);
+    return anchors[restored.get(el)] || (el.classList.contains('stick-end') ? ANCHOR.get(el) : undefined);
+  });
+  SCROLL_RESET.clear();
 }
 
 /* ───────── 投影：按容器树画每个容器的栈顶 ─────────
@@ -1335,6 +1339,7 @@ function renderLocal(keep, changed) {
   unitsStatInc('renderLocal');
   pdlUnitsVerifyRun();
   renderAfter(keep);
+  SCROLL_RESET.clear();
   return true;
 }
 function projPieces(k) {

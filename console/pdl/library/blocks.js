@@ -951,9 +951,10 @@ function pvListBody(b, sc, root, nextTail) {
   const tail = page ? '' : items.length < found.length ? listNextTail('page:' + pageKey, { act: 'listMore', args: { list: pageKey }, enabled: true, busy: false, remaining: found.length - items.length }) : (nextTail || '');
   const esc = b.searchable ? Object.assign({}, sc, { q: q }) : sc;
   const orderAct = b.order ? pv(b.order, sc, root) : null;
+  const listAttr = pageKey ? ' data-list="' + h(pageKey) + '"' : '';
   if (!items.length) {
     if (b.inline) return emptyState({ text: pvText(b.empty, sc, root) || tc('list.empty') });
-    return lrList(id, [], { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }) + tail + pager;
+    return lrList(id, [], { listKey: pageKey, empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }) + tail + pager;
   }
   if (useUnits) {
     const rowListId = b.inline || (tpl && tpl.moreAfter) ? null : id;
@@ -976,19 +977,19 @@ function pvListBody(b, sc, root, nextTail) {
     const sigs = uRes.metas.map(function (m) { return m && m.colSig; }).filter(Boolean);
     const ownAttr = uRes.keyed ? ' data-own="units"' : '';
     if (b.inline) return '<div class="lr-inline"' + lrColsFromSigs(sigs) + ownAttr + '>' + uRes.html + '</div>' + tail;
-    if (tpl && tpl.moreAfter) return listWithTail('<div class="group lr-list"' + lrColsFromSigs(sigs) + ownAttr + '>' + uRes.html + '</div>', tail) + pager;
+    if (tpl && tpl.moreAfter) return listWithTail('<div class="group lr-list"' + lrColsFromSigs(sigs) + ownAttr + listAttr + '>' + uRes.html + '</div>', tail) + pager;
     const compact = uRes.metas.length && uRes.metas.every(function (m) { return m && m.compact; });
     const tr = b.rows ? lrColTracksFromSigs(sigs) : '';
     const attrs = b.rows ? (tr ? ' data-cols' : '') + scrollRows(b.rows, compact ? '--row-h-sm' : '--row-h', tr || null) : lrColsFromSigs(sigs);
     const ord = orderAct ? ' data-ocontainer="list:' + h(id) + '" data-order-act="' + h(orderAct) + '"' : '';
-    return listWithTail('<div class="group lr-list' + (b.rows ? ' scroll' : '') + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : '') + '"' + attrs + ord + ownAttr + '>' + uRes.html + '</div>', tail) + pager;
+    return listWithTail('<div class="group lr-list' + (b.rows ? ' scroll' : '') + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : '') + '"' + attrs + ord + ownAttr + listAttr + '>' + uRes.html + '</div>', tail) + pager;
   }
   if (tpl && tpl.moreAfter) {
     const rows = items.map(function (it) { return pvRowHtml(b.row, it, root, null); }).join('');
-    return b.inline ? '<div class="lr-inline"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>' + tail : listWithTail('<div class="group lr-list"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>', tail) + pager;
+    return b.inline ? '<div class="lr-inline"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>' + tail : listWithTail('<div class="group lr-list"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + listAttr + '>' + rows + '</div>', tail) + pager;
   }
   if (b.inline) { const rs = items.map(function (it) { return pvRow(b.row, it, root, null); }); return '<div class="lr-inline"' + lrCols(rs) + '>' + rs.map(lrow).join('') + '</div>'; }
-  return listWithTail(lrList(id, items.map(function (it) { return pvRow(b.row, it, root, id); }), { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }), tail) + pager;
+  return listWithTail(lrList(id, items.map(function (it) { return pvRow(b.row, it, root, id); }), { listKey: pageKey, empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }), tail) + pager;
 }
 /* 按 pane 的 min / max / fill 分配宽度：先满足 min；只有一栏时铺满；有 fill 时剩余给 fill，
    否则按各栏 min 的比例分，每个不超过 max，封顶后的余量再分给还能变宽的那几栏。

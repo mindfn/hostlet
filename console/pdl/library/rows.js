@@ -157,8 +157,30 @@ function lrList(key, items, o) {
   const tr = o.rows ? lrColTracks(items) : '', attrs = o.rows ? (tr ? ' data-cols' : '') + scrollRows(o.rows, compact ? '--row-h-sm' : '--row-h', tr || null) : lrCols(items);
   /* order：可以拖动排序的列表——容器交给引擎的同级换位（data-ocontainer + data-order-act，放下时把新的 key 顺序交给这个动作），行带把手 */
   const ord = o.order ? ' data-ocontainer="list:' + h(key) + '" data-order-act="' + h(o.order) + '"' : '';
-  return '<div class="group lr-list' + (o.rows ? ' scroll' : '') + (o.cls ? ' ' + o.cls : '') + '"' + attrs + ord + '>' + (items.length ? items.map(function (it) { return lrow(Object.assign({ list: key, open: rowOpen(key, it.key), many: !!o.many, orderable: !!o.order }, it)); }).join('') : emptyState({ text: o.empty || tc('list.empty'), acts: o.emptyActs || '' })) + '</div>';
+  const listKey = o.listKey ?? key, listAttr = listKey ? ' data-list="' + h(listKey) + '"' : '';
+  return '<div class="group lr-list' + (o.rows ? ' scroll' : '') + (o.cls ? ' ' + o.cls : '') + '"' + attrs + ord + listAttr + '>' + (items.length ? items.map(function (it) { return lrow(Object.assign({ list: key, open: rowOpen(key, it.key), many: !!o.many, orderable: !!o.order }, it)); }).join('') : emptyState({ text: o.empty || tc('list.empty'), acts: o.emptyActs || '' })) + '</div>';
 }
+/* 翻页或筛选变化后只让当前列表回顶，保留外页、其他列表和同页普通刷新的位置 */
+const LIST_SCROLL_RESET = new Set();
+function listScrollEls(key) {
+  if (!key || typeof document === 'undefined' || !document.querySelectorAll) return [];
+  const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(key)) : String(key).replace(/["\\]/g, '\\$&');
+  return Array.prototype.filter.call(document.querySelectorAll('.lr-list.scroll[data-list="' + esc + '"]'), function (el) {
+    return !el.closest || !el.closest('.layer-covered');
+  });
+}
+function listResetScroll(key) {
+  if (!key) return;
+  LIST_SCROLL_RESET.add(String(key));
+  if (typeof scrollResetTop === 'function') listScrollEls(key).forEach(scrollResetTop);
+}
+function listScrollSync() {
+  if (!LIST_SCROLL_RESET.size) return;
+  const keys = Array.from(LIST_SCROLL_RESET);
+  LIST_SCROLL_RESET.clear();
+  if (typeof scrollResetTop === 'function') keys.forEach(function (key) { listScrollEls(key).forEach(scrollResetTop); });
+}
+if (typeof onRender === 'function') onRender(listScrollSync);
 /* 列表的本地筛选（列表声明 searchable）：一个筛选框，只筛已经读到的项（项里任一文字含查询词），不发请求；查询词是列表自己的状态，按列表 id 记在 LIST_Q */
 const LIST_Q = pdlKeyed('listQ');
 function listQField(id) { return search('lq-' + id, tc('list.filter'), LIST_Q.get(id) || '', 'listQ', 'lr-q'); }
@@ -167,7 +189,12 @@ function listFind(items, q) {
   const hit = function (v) { return typeof v === 'string' ? v.toLowerCase().indexOf(q) >= 0 : v && typeof v === 'object' ? Object.keys(v).some(function (k) { return hit(v[k]); }) : false; };
   return items.filter(hit);
 }
-INPUTS.listQ = function (e) { LIST_Q.set(e.target.id.slice(3), e.target.value); render(true); };
+INPUTS.listQ = function (e) {
+  const id = e.target.id.slice(3), next = e.target.value, prev = LIST_Q.peek(id) || '';
+  LIST_Q.set(id, next);
+  if (prev !== next) listResetScroll(id);
+  render(true);
+};
 /* 列表一页 LIST_PAGE_N 行，两种形态共用同一套规则（列表声明 pagination: { mode, resetOn } 选形态）：
    默认（加载更多）：每个列表已经画了几行是列表自己的状态，尾行点一下或滚到附近多画一页；
    mode: 'pages'：逐页翻，每次替换当前页。
@@ -208,7 +235,10 @@ function listPageWindow(list, count, query, openAt) {
   const pages = Math.max(1, Math.ceil(count / LIST_PAGE_N));
   let page = saved?.query === query ? Math.min(saved.page, pages) : 1;
   if (openAt >= 0 && openAt !== saved?.openAt) page = Math.floor(openAt / LIST_PAGE_N) + 1;
-  if (!saved || saved.page !== page || saved.query !== query || saved.openAt !== openAt) LIST_PAGE_SELECTION.set(list, { page, query, openAt });
+  if (!saved || saved.page !== page || saved.query !== query || saved.openAt !== openAt) {
+    if (saved && (saved.page !== page || saved.query !== query)) LIST_SCROLL_RESET.add(String(list));
+    LIST_PAGE_SELECTION.set(list, { page, query, openAt });
+  }
   const start = (page - 1) * LIST_PAGE_N;
   if (pages === 1) return { start, controls: '' };
   function turn(target, label, icon) {
@@ -221,8 +251,9 @@ function listPageWindow(list, count, query, openAt) {
   return { start, controls };
 }
 A.listTurnPage = function (d) {
-  const saved = LIST_PAGE_SELECTION.peek(d.list);
-  LIST_PAGE_SELECTION.set(d.list, { page: Number(d.page), query: d.query, openAt: saved ? saved.openAt : -1 });
+  const saved = LIST_PAGE_SELECTION.peek(d.list), page = Number(d.page);
+  LIST_PAGE_SELECTION.set(d.list, { page: page, query: d.query, openAt: saved ? saved.openAt : -1 });
+  if (!saved || saved.page !== page) listResetScroll(d.list);
   render(true);
 };
 function lrText(html, tone) { return '<div class="lr-text' + (tone ? ' ' + tone : '') + '">' + html + '</div>'; }
