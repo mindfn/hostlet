@@ -823,6 +823,280 @@ test('console update confirm dialog opens only in the initiating tab (About or I
   assert.equal(initiatorAbout.dialogs.length, 1, 'initiating About tab MUST pop confirm dialog');
 });
 
+test('download adopts in-flight unowned release check, and cancelling during adopted check isolates immediate retry', async (t) => {
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin';
+  const arch = process.platform === 'win32' ? 'x64' : (process.arch === 'x64' ? 'x64' : 'arm64');
+  const assetName = expectedDesktopAssetName('0.1.0-alpha.11', platform, arch)!;
+  const payload = Buffer.from('adopted-check-pkg-payload');
+  const goodSha = sha256(payload);
+  const downloadUrl = `https://github.com/mindfn/hostlet/releases/download/v0.1.0-alpha.11/${assetName}`;
+  const releaseJson = JSON.stringify({
+    tag_name: 'v0.1.0-alpha.11', draft: false,
+    html_url: 'https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.11',
+    assets: [{ name: assetName, size: payload.byteLength, digest: `sha256:${goodSha}`, browser_download_url: downloadUrl }],
+  });
+
+  // Subcase 1: Download joins a normal in-flight release check and uses its result immediately (even when fetch resolves on the very next microtask).
+  {
+    const { endpoint } = await startTestDesktopUpdater(t, { platform, arch });
+    const checkEntered = Promise.withResolvers<void>();
+    const checkRelease = Promise.withResolvers<void>();
+    let releaseCalls = 0;
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/releases/latest')) {
+        releaseCalls += 1;
+        checkEntered.resolve();
+        await checkRelease.promise;
+        return new Response(releaseJson, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return streamResponse([payload], 200, { 'content-length': String(payload.byteLength) });
+    };
+    const h = await testHost();
+    t.after(() => h.close());
+    await h.host.runtime.unload('ops');
+    let api!: ReturnType<typeof startHostUpdate>;
+    await h.host.runtime.load({
+      name: 'test-adopt-check-success',
+      start(ctx) {
+        api = startHostUpdate(ctx, h.host.home, {
+          codeMode: 'package', currentVersion: '0.1.0-alpha.10', platform, arch,
+          desktopUpdater: endpoint, fetch: mockFetch, disablePassive: true,
+        });
+      },
+    });
+    const checkP = api.checkForUpdate({ manual: true });
+    await checkEntered.promise;
+    const downloadP = api.downloadUpdate();
+    checkRelease.resolve();
+    const [checkRes, downloadRes] = await Promise.all([checkP, downloadP]);
+    assert.equal(releaseCalls, 1, 'download must adopt in-flight check instead of duplicating release request');
+    assert.ok(downloadRes.taskId && /^upd_[0-9a-f]{24}$/.test(downloadRes.taskId), 'accepted download returns its taskId');
+    const readySnap = await api.waitForDownload();
+    assert.equal(readySnap.phase, 'ready');
+    assert.equal(readySnap.ready?.taskId, downloadRes.taskId, 'ready taskId matches accepted download taskId');
+    assert.notEqual(checkRes.phase, 'error');
+  }
+
+  // Subcase 2: Cancelling a download waiting on an adopted check clears checking state and isolates an immediate retry even if the stale check ignores abort.
+  {
+    const { endpoint } = await startTestDesktopUpdater(t, { platform, arch });
+    const firstEntered = Promise.withResolvers<void>();
+    const firstRelease = Promise.withResolvers<void>();
+    let releaseCalls = 0;
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/releases/latest')) {
+        releaseCalls += 1;
+        if (releaseCalls === 1) {
+          firstEntered.resolve();
+          // Deliberately ignore abort signal to verify stale check cannot clobber cancelled or retried state.
+          await firstRelease.promise;
+          return new Response(JSON.stringify({ tag_name: 'v0.1.0-alpha.10', draft: false, html_url: 'https://example.com', assets: [] }), { status: 200 });
+        }
+        return new Response(releaseJson, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return streamResponse([payload], 200, { 'content-length': String(payload.byteLength) });
+    };
+    const h = await testHost();
+    t.after(() => h.close());
+    await h.host.runtime.unload('ops');
+    let api!: ReturnType<typeof startHostUpdate>;
+    await h.host.runtime.load({
+      name: 'test-adopt-check-cancel-retry',
+      start(ctx) {
+        api = startHostUpdate(ctx, h.host.home, {
+          codeMode: 'package', currentVersion: '0.1.0-alpha.10', platform, arch,
+          desktopUpdater: endpoint, fetch: mockFetch, disablePassive: true,
+        });
+      },
+    });
+    const staleCheck = api.checkForUpdate({ manual: true });
+    await firstEntered.promise;
+    const firstDl = api.downloadUpdate();
+    const cancelledSnap = api.cancelDownload();
+    assert.equal(cancelledSnap.phase, 'idle', 'cancel must immediately exit checking');
+
+    const retryDl = api.downloadUpdate();
+    firstRelease.resolve();
+    await assert.rejects(firstDl, (err: unknown) => (err as { status?: number }).status === 409);
+    await staleCheck;
+    const retryRes = await retryDl;
+    assert.ok(retryRes.taskId);
+    const readySnap = await api.waitForDownload();
+    assert.equal(readySnap.phase, 'ready');
+    assert.equal(readySnap.ready?.taskId, retryRes.taskId);
+    assert.equal(releaseCalls, 2);
+  }
+});
+
+test('console confirm dialog binds strictly after HTTP 200 across About and Inbox entries even when ready precedes POST response', async (t) => {
+  const makeControlledTab = () => {
+    const ioHandlers = new Map<string, Set<(data: unknown) => void>>();
+    const dialogs: unknown[] = [];
+    const errors: unknown[] = [];
+    let currentState: Record<string, unknown> = {
+      currentVersion: '0.1.0-alpha.10', mode: 'desktop', installMode: 'macos-replace', phase: 'available',
+      checkedAt: Date.now(),
+      available: { version: '0.1.0-alpha.11', releaseUrl: 'https://example.com', canDownload: true },
+      progress: null, ready: null, busyCount: 0, error: null, lastResult: null,
+    };
+    let nextPost: PromiseWithResolvers<Record<string, unknown>> | null = null;
+    const resourceListeners = new Map<string, Array<(items: unknown[]) => void>>();
+    const mkUi = () => ({
+      signal: new AbortController().signal,
+      lang: () => 'zh',
+      t: (k: string, ...args: unknown[]) => `${k}:${args.join(',')}`,
+      tc: (k: string) => k,
+      tText: (_i18n: unknown, fallback: string) => fallback,
+      isLocalConsole: () => true,
+      shown: () => true,
+      route: () => ({}),
+      key: (k: string) => k,
+      keyed: () => new Map(),
+      vm: () => null,
+      render: () => {},
+      toast: () => {},
+      fail: (err: unknown) => { errors.push(err); },
+      go: () => {},
+      close: () => {},
+      line: (s: string) => s,
+      member: () => null,
+      identity: () => null,
+      topicById: () => null,
+      topicRef: () => null,
+      attachmentsInText: () => [],
+      drafts: { entries: () => [], clear: () => {} },
+      search: { value: () => ({ conds: [], q: '' }), clear: () => {}, pick: () => {} },
+      registerMeasurements: () => () => {},
+      registerInboxSource: () => () => {},
+      onInboxSourceChange: () => () => {},
+      inboxSections: () => [],
+      io: (name: string, fn: (data: unknown) => void) => {
+        const set = ioHandlers.get(name) ?? new Set();
+        set.add(fn);
+        ioHandlers.set(name, set);
+        return () => { set.delete(fn); };
+      },
+      emit: (name: string, data: unknown) => {
+        for (const fn of ioHandlers.get(name) ?? []) fn(data);
+      },
+      beforeRender: () => () => {},
+      popIsOpen: () => false,
+      closePop: () => {},
+      drawSoon: () => {},
+      eventsConnected: () => false,
+      resource: (name: string) => ({
+        on: (cb: (items: unknown[]) => void) => {
+          const list = resourceListeners.get(name) ?? [];
+          list.push(cb);
+          resourceListeners.set(name, list);
+        },
+        load: () => Promise.resolve(),
+      }),
+      dialog: (d: unknown) => { dialogs.push(d); },
+      request: async (method: string, path: string) => {
+        if (method === 'GET' && path === '/api/host/update') return currentState;
+        if (method === 'POST' && path === '/api/host/update/download') {
+          if (!nextPost) throw new Error('unexpected POST');
+          return nextPost.promise;
+        }
+        return {};
+      },
+    });
+    const ops = opsConsoleView(mkUi());
+    const inbox = inboxConsoleView(mkUi());
+    for (const cb of resourceListeners.get('notices') ?? []) {
+      cb([{
+        id: 'ntc_dl', key: HOST_UPDATE_NOTICE_KEY, from: { kind: 'system', id: 'ops' }, text: 'new version', at: Date.now(),
+        actions: [{ label: '下载更新', method: 'POST', path: '/api/host/update/download' }],
+      }]);
+    }
+    return {
+      ops,
+      inbox,
+      dialogs,
+      errors,
+      armPost() {
+        nextPost = Promise.withResolvers<Record<string, unknown>>();
+        return nextPost;
+      },
+      pushUpdate(next: Record<string, unknown>) {
+        currentState = next;
+        ops.events['host.update']({ op: 'replace', items: [next] });
+      },
+      dispose() { ops.dispose?.(); },
+    };
+  };
+
+  const makeReady = (taskId: string) => ({
+    currentVersion: '0.1.0-alpha.10', mode: 'desktop', installMode: 'macos-replace', phase: 'ready',
+    checkedAt: Date.now(), available: { version: '0.1.0-alpha.11', releaseUrl: 'https://example.com', canDownload: true },
+    progress: { downloaded: 100, total: 100 },
+    ready: { taskId, version: '0.1.0-alpha.11', assetName: 'Hostlet-0.1.0-alpha.11-arm64.dmg', sha256: 'a'.repeat(64), verifiedAt: Date.now(), installMode: 'macos-replace', recoveryPath: '/tmp/RECOVERY.txt' },
+    busyCount: 0, error: null, lastResult: null,
+  });
+
+  // 1. Both About and Inbox tabs whose POST receives 409 AFTER SSE ready arrives must open 0 dialogs.
+  for (const entry of ['about', 'inbox'] as const) {
+    const tab = makeControlledTab();
+    t.after(() => tab.dispose());
+    const post = tab.armPost();
+    const click = entry === 'about'
+      ? tab.ops.actions.updateDownload()
+      : tab.inbox.actions.noticeAct({ id: 'ntc_dl', i: 0 });
+    tab.pushUpdate(makeReady('upd_other_11111111111111'));
+    await new Promise(setImmediate);
+    post.reject(Object.assign(new Error('更新包正在下载或校验中。'), { status: 409 }));
+    await click;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(tab.errors.length, 1, `${entry}: 409 error surfaced`);
+    assert.equal(tab.dialogs.length, 0, `${entry}: rejected download must NEVER pop confirm for another tab's ready`);
+  }
+
+  // 2. Both About and Inbox tabs whose POST succeeds with 200 AFTER SSE ready already arrived for THAT taskId must open 1 dialog and keep ready state.
+  for (const entry of ['about', 'inbox'] as const) {
+    const tab = makeControlledTab();
+    t.after(() => tab.dispose());
+    const taskId = entry === 'about' ? 'upd_about_22222222222222' : 'upd_inbox_33333333333333';
+    const post = tab.armPost();
+    const click = entry === 'about'
+      ? tab.ops.actions.updateDownload()
+      : tab.inbox.actions.noticeAct({ id: 'ntc_dl', i: 0 });
+    tab.pushUpdate(makeReady(taskId));
+    await new Promise(setImmediate);
+    assert.equal(tab.dialogs.length, 0, `${entry}: must wait for POST acceptance before prompting`);
+    post.resolve({
+      currentVersion: '0.1.0-alpha.10', mode: 'desktop', installMode: 'macos-replace', phase: 'downloading',
+      checkedAt: Date.now(), available: { version: '0.1.0-alpha.11', releaseUrl: 'https://example.com', canDownload: true },
+      progress: { downloaded: 0, total: 100 }, ready: null, busyCount: 0, error: null, lastResult: null,
+      taskId, feedback: 'started',
+    });
+    await click;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(tab.dialogs.length, 1, `${entry}: accepted download prompts once when ready preceded POST 200`);
+    assert.equal(tab.ops.models.hostUpdate().showApply, true, `${entry}: keeps ready state instead of regressing to downloading`);
+  }
+
+  // 3. Accepted download bound to taskId A must NOT prompt if SSE delivers a different taskId B.
+  {
+    const tab = makeControlledTab();
+    t.after(() => tab.dispose());
+    const post = tab.armPost();
+    const click = tab.ops.actions.updateDownload();
+    post.resolve({
+      currentVersion: '0.1.0-alpha.10', mode: 'desktop', installMode: 'macos-replace', phase: 'downloading',
+      checkedAt: Date.now(), available: { version: '0.1.0-alpha.11', releaseUrl: 'https://example.com', canDownload: true },
+      progress: { downloaded: 0, total: 100 }, ready: null, busyCount: 0, error: null, lastResult: null,
+      taskId: 'upd_mine_aaaaaaaaaaaaaaa', feedback: 'started',
+    });
+    await click;
+    tab.pushUpdate(makeReady('upd_other_bbbbbbbbbbbbbb'));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(tab.dialogs.length, 0, 'accepted taskId A must never prompt for unrelated ready taskId B');
+  }
+});
+
 test('host installing watchdog releases claim cleanly when desktop cancels on stop-timeout', async (t) => {
   const platform = process.platform === 'win32' ? 'win32' : 'darwin';
   const arch = process.platform === 'win32' ? 'x64' : (process.arch === 'x64' ? 'x64' : 'arm64');

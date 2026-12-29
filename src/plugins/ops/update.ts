@@ -300,13 +300,20 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
 
   interface ActiveDownload {
     readonly id: string;
+    readonly taskId: string;
     readonly abort: AbortController;
     partPath?: string;
     done?: Promise<HostUpdateSnapshot>;
   }
 
   let desktopInfo: DesktopUpdaterInfo | null = null;
-  let activeCheck: { promise: Promise<HostUpdateSnapshot>; owner?: ActiveDownload } | null = null;
+  let activeCheck: {
+    promise: Promise<HostUpdateSnapshot>;
+    abort: AbortController;
+    manual: boolean;
+    owner?: ActiveDownload;
+    detachOwnerAbort?: () => void;
+  } | null = null;
   let activeDownload: ActiveDownload | null = null;
   let lastDownloadDone: Promise<HostUpdateSnapshot> | null = null;
   let claimedTaskId: string | null = null;
@@ -619,6 +626,23 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     };
   }
 
+  function attachCheckOwner(
+    entry: NonNullable<typeof activeCheck>,
+    owner: ActiveDownload,
+    forceManual: boolean,
+  ) {
+    entry.detachOwnerAbort?.();
+    entry.owner = owner;
+    if (forceManual) entry.manual = true;
+    const onOwnerAbort = () => entry.abort.abort(owner.abort.signal.reason ?? 'cancelled');
+    if (owner.abort.signal.aborted) {
+      onOwnerAbort();
+    } else {
+      owner.abort.signal.addEventListener('abort', onOwnerAbort, { once: true });
+      entry.detachOwnerAbort = () => owner.abort.signal.removeEventListener('abort', onOwnerAbort);
+    }
+  }
+
   async function checkForUpdate({ manual, ownerDownload }: { manual: boolean; ownerDownload?: ActiveDownload }): Promise<HostUpdateSnapshot> {
     if (phase === 'installing') {
       return snapshot(await getBusyCount().catch(() => 0));
@@ -626,11 +650,28 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     if (!ownerDownload && (activeDownload || phase === 'downloading' || phase === 'verifying')) {
       return snapshot(await getBusyCount().catch(() => 0));
     }
-    if (activeCheck && (!activeCheck.owner || (activeDownload === activeCheck.owner && !activeCheck.owner.abort.signal.aborted))) {
-      return activeCheck.promise;
+    if (activeCheck) {
+      if (!activeCheck.owner && ownerDownload) {
+        // Adopt the in-flight unowned release check so it commits its result for this download instead of discarding it.
+        attachCheckOwner(activeCheck, ownerDownload, manual);
+        return activeCheck.promise;
+      }
+      if (!activeCheck.owner || (activeDownload === activeCheck.owner && !activeCheck.owner.abort.signal.aborted)) {
+        if (manual) activeCheck.manual = true;
+        return activeCheck.promise;
+      }
     }
-    const stillOwns = () => !disposed && (ownerDownload ? (activeDownload === ownerDownload && !ownerDownload.abort.signal.aborted) : !activeDownload);
-    let checkEntry: { promise: Promise<HostUpdateSnapshot>; owner?: ActiveDownload } | null = null;
+    const checkEntry: NonNullable<typeof activeCheck> = {
+      promise: null as unknown as Promise<HostUpdateSnapshot>,
+      abort: new AbortController(),
+      manual,
+    };
+    if (ownerDownload) attachCheckOwner(checkEntry, ownerDownload, manual);
+    const stillOwns = () => !disposed && (
+      checkEntry.owner
+        ? (activeDownload === checkEntry.owner && !checkEntry.owner.abort.signal.aborted)
+        : !activeDownload
+    );
     const run = (async () => {
       if (desktopUpdater && !desktopInfo) {
         try { await refreshDesktopInfo(); } catch (err) { log('update', '读取桌面更新通道信息失败', errorText(err)); }
@@ -649,7 +690,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
 
       const cached = cacheFile().read();
       const now = Date.now();
-      if (!manual && cached && cached.currentVersion === currentVersion
+      if (!checkEntry.manual && cached && cached.currentVersion === currentVersion
           && typeof cached.checkedAt === 'number' && now >= cached.checkedAt && now - cached.checkedAt < cooldownMs) {
         checkedAt = cached.checkedAt;
         if (cached.release && isNormalizedSemver(cached.release.version) && isNormalizedSemver(currentVersion)
@@ -684,7 +725,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
             await syncNotice();
             return snapshot(await getBusyCount().catch(() => 0));
           }
-          const result = await fetchDesktopLatestRelease(cached?.etag, ownerDownload?.abort.signal);
+          const result = await fetchDesktopLatestRelease(cached?.etag, checkEntry.abort.signal);
           if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
           const nextCheckedAt = Date.now();
           checkedAt = nextCheckedAt;
@@ -705,7 +746,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
           }
           await saveCache({ checkedAt: nextCheckedAt, etag: result.etag, release: availableInternal });
         } else {
-          const release = await fetchNpmLatestRelease(ownerDownload?.abort.signal);
+          const release = await fetchNpmLatestRelease(checkEntry.abort.signal);
           if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
           const nextCheckedAt = Date.now();
           checkedAt = nextCheckedAt;
@@ -723,7 +764,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
         if (!stillOwns()) return snapshot(await getBusyCount().catch(() => 0));
         error = errorText(err);
         phase = availableInternal ? (ready ? 'ready' : 'available') : (prevPhase === 'up-to-date' ? 'up-to-date' : 'error');
-        if (manual) {
+        if (checkEntry.manual) {
           publish();
           throw err;
         }
@@ -732,8 +773,12 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
       publish();
       await syncNotice();
       return snapshot(await getBusyCount().catch(() => 0));
-    })().finally(() => { if (activeCheck === checkEntry) activeCheck = null; });
-    checkEntry = { promise: run, owner: ownerDownload };
+    })().finally(() => {
+      checkEntry.detachOwnerAbort?.();
+      checkEntry.detachOwnerAbort = undefined;
+      if (activeCheck === checkEntry) activeCheck = null;
+    });
+    checkEntry.promise = run;
     activeCheck = checkEntry;
     return run;
   }
@@ -761,7 +806,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     throw new HttpError(502, '更新包下载重定向次数过多。');
   }
 
-  async function startDownloadUpdate(): Promise<HostUpdateSnapshot & { feedback?: string }> {
+  async function startDownloadUpdate(): Promise<HostUpdateSnapshot & { taskId?: string; feedback?: string }> {
     if (mode !== 'desktop' || !desktopUpdater) {
       throw new HttpError(400, '当前运行形态不支持应用内下载安装包。');
     }
@@ -773,14 +818,24 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     }
 
     // Synchronous atomic claim BEFORE any await: concurrent download requests immediately receive 409,
-    // and each attempt owns its own AbortController and isolated `.part` path.
+    // and each attempt owns its own taskId, AbortController, and isolated `.part` path.
     const current: ActiveDownload = {
       id: `dl_${randomBytes(8).toString('hex')}`,
+      taskId: `upd_${randomBytes(12).toString('hex')}`,
       abort: new AbortController(),
     };
     activeDownload = current;
+    // Synchronously adopt any unowned in-flight check BEFORE our first await so a check resolving during
+    // refreshDesktopInfo() commits its release result for this download instead of discarding it.
+    const adoptedCheck = activeCheck && !activeCheck.owner ? activeCheck : null;
+    if (adoptedCheck) attachCheckOwner(adoptedCheck, current, !availableInternal);
     const isCurrent = () => !disposed && activeDownload === current && !current.abort.signal.aborted;
     const releasePreStream = () => {
+      if (adoptedCheck && adoptedCheck.owner === current && !current.abort.signal.aborted) {
+        adoptedCheck.detachOwnerAbort?.();
+        adoptedCheck.detachOwnerAbort = undefined;
+        adoptedCheck.owner = undefined;
+      }
       if (activeDownload === current) activeDownload = null;
     };
 
@@ -794,12 +849,18 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
       if (!info || !info.isPackaged || info.installMode === 'none') {
         throw new HttpError(400, '当前桌面形态不支持应用内升级。');
       }
-      if (!availableInternal) {
+      if (adoptedCheck) {
+        await adoptedCheck.promise;
+        if (!isCurrent()) throw new HttpError(409, '更新包下载已取消。');
+      } else if (!availableInternal) {
         await checkForUpdate({ manual: true, ownerDownload: current });
         if (!isCurrent()) throw new HttpError(409, '更新包下载已取消。');
       }
       target = availableInternal;
-      if (!target) throw new HttpError(409, '当前已是最新版本。');
+      if (!target) {
+        if (error) throw new HttpError(502, error);
+        throw new HttpError(409, '当前已是最新版本。');
+      }
       if (!target.canDownload || !target.assetName || !target.downloadUrl || !target.sha256 || !target.size) {
         throw new HttpError(400, '该发行包缺少有效的平台资产或 SHA-256 校验值，已拒绝自动下载，请前往 GitHub Releases 手动核对。');
       }
@@ -820,7 +881,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
               releasePreStream();
               lastDownloadDone = null;
               ready = {
-                taskId: `upd_${randomBytes(12).toString('hex')}`,
+                taskId: current.taskId,
                 version: target.version,
                 assetName: target.assetName,
                 sha256: target.sha256,
@@ -833,7 +894,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
               error = null;
               publish(true);
               await syncNotice();
-              return { ...snapshot(await getBusyCount().catch(() => 0)), feedback: `v${target.version} 已校验就绪，确认后即可升级重启。` };
+              return { ...snapshot(await getBusyCount().catch(() => 0)), taskId: current.taskId, feedback: `v${target.version} 已校验就绪，确认后即可升级重启。` };
             }
           }
           rmSync(finalPath, { force: true });
@@ -961,7 +1022,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
 
         renameSync(partPath, finalPath);
         ready = {
-          taskId: `upd_${randomBytes(12).toString('hex')}`,
+          taskId: current.taskId,
           version: target.version,
           assetName: target.assetName!,
           sha256: target.sha256!,
@@ -1004,7 +1065,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     current.done = job;
     lastDownloadDone = job;
     void job.catch(() => {});
-    return { ...snapshot(await getBusyCount().catch(() => 0)), feedback: `已开始下载 Hostlet v${target.version}，可在「关于」页查看进度。` };
+    return { ...snapshot(await getBusyCount().catch(() => 0)), taskId: current.taskId, feedback: `已开始下载 Hostlet v${target.version}，可在「关于」页查看进度。` };
   }
 
   async function waitForDownload(): Promise<HostUpdateSnapshot> {
@@ -1018,7 +1079,7 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
     if (running) {
       running.abort.abort('cancelled');
     }
-    if (running || phase === 'downloading' || phase === 'verifying') {
+    if (running || phase === 'downloading' || phase === 'verifying' || phase === 'checking') {
       progress = null;
       phase = availableInternal ? 'available' : 'idle';
       error = null;
@@ -1199,6 +1260,10 @@ export function startHostUpdate(ctx: Ctx, home: Home, deps: HostUpdateDeps = {})
   ctx.effect(() => {
     disposed = true;
     stopWatchdogTimer();
+    if (activeCheck) {
+      activeCheck.abort.abort('shutdown');
+      activeCheck = null;
+    }
     if (activeDownload) {
       activeDownload.abort.abort('shutdown');
       activeDownload = null;
