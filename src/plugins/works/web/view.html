@@ -29,6 +29,10 @@
   #document-modes:not([hidden]) { display: flex; border: 1px solid var(--line-strong); border-radius: 6px; overflow: hidden; }
   #document-modes button { border: 0; border-radius: 0; white-space: nowrap; }
   #document-modes button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+  #file-launch { display: grid; place-items: center; flex: none; box-sizing: border-box; width: 30px; height: 28px; padding: 0; border: 0; border-radius: 5px; color: var(--fg-muted); background: none; }
+  #file-launch[hidden] { display: none; }
+  #file-launch:hover { color: var(--fg); }
+  #file-launch:disabled { opacity: .5; cursor: default; }
   #file-actions { position: relative; flex: none; }
   #file-actions summary { display: grid; place-items: center; list-style: none; box-sizing: border-box; width: 30px; height: 28px; border-radius: 5px; color: var(--fg-muted); cursor: pointer; }
   #file-actions[open] summary, #file-actions summary:hover { background: var(--accent-soft); color: var(--fg); }
@@ -39,11 +43,6 @@
   #file-status { flex: none; padding: 5px 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
   #file-editor { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
   #file-editor textarea { box-sizing: border-box; width: 100%; height: 100%; resize: none; padding: 9px; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 6px; font: 13px/1.65 var(--font-mono); }
-  .word-edit-hint { color: var(--fg-muted); font-size: 12px; }
-  #file-editor p { margin: 10px 0; }
-  .word-table-text { border-inline-start: 2px solid var(--line-strong); padding-inline-start: 8px; }
-  #file-editor [contenteditable] { display: inline-block; min-inline-size: 2ch; max-inline-size: 100%; padding: 1px 3px; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-raised); border-block-end: 1px solid var(--line-strong); }
-  #file-editor [contenteditable]:focus { outline: 1px solid var(--accent); outline-offset: 1px; }
   #sheet-picker { max-inline-size: 8rem; }
   #pos, #sheet-rows { white-space: nowrap; }
   #stage { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
@@ -122,6 +121,7 @@
   <div id="document-modes" role="group" hidden>
     <button id="file-read-mode" type="button"></button><button id="file-edit-mode" type="button"></button>
   </div>
+  <button type="button" id="file-launch" hidden></button>
   <details id="file-actions" hidden>
     <summary id="file-more"></summary>
     <div>
@@ -1097,9 +1097,9 @@ let mediaReady, sourceReady = false;
    Commands that arrive before the document is shown wait for it, so the first link always counts. */
 let linkShown, linkMuted = false, scrollCommand, scrollFrame = 0;
 const linkWaiting = [];
-/* Text is edited in a textarea that scrolls by itself; Word's runs scroll with the editor around them. */
+/* Text is edited in a textarea that scrolls by itself. */
 function linkScroller() {
-  if (fileEditor?.active) return $('file-editor').querySelector(':scope > textarea') ?? $('file-editor');
+  if (fileEditor?.active) return $('file-editor').querySelector(':scope > textarea');
   return stage.querySelector(':scope > .pdf-scroll') ?? stage;
 }
 function scrollRatio() {
@@ -1269,6 +1269,7 @@ try {
       sourceReady = true;
       if (view.reveal) {
         $('file-more').innerHTML = icon('more', 16);
+        $('file-launch').innerHTML = icon('ext', 16);
         fileEditor = documentEdit({
           topic, resource, view, words, windowWithDrafts: draftOwner,
           onMode: () => { documentTools?.update(); positionQuote(); },

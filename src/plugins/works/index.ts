@@ -773,15 +773,15 @@ export default function worksPlugin(home: Home): Plugin {
         name: 'files.save', about: '按读取时的版本将正文改动写回原件。',
         input: object({
           id: { type: 'string' }, resource: resourceField, revision: { type: 'string' },
-          text: { type: 'string' }, runs: array(object({ index: { type: 'integer' }, text: { type: 'string' } }, ['index', 'text'])),
-        }, ['id', 'resource', 'revision']),
+          text: { type: 'string' },
+        }, ['id', 'resource', 'revision', 'text']),
         http: ['PUT', '/api/topics/:id/files/edit'],
-        async run({ id, resource, revision, text, runs }, caller) {
+        async run({ id, resource, revision, text }, caller) {
           const initial = editTarget(id, resource);
           const bytes = readFileSync(initial.file);
           const conflict = () => new HttpError(409, '原件已更新，草稿仍保留');
           if (revisionOf(bytes) !== revision) throw conflict();
-          const updated = await initial.editor.apply(bytes, { text, runs });
+          const updated = await initial.editor.apply(bytes, { text });
           const verify = () => {
             const current = editTarget(id, resource);
             if (current.file !== initial.file || current.editor !== initial.editor ||

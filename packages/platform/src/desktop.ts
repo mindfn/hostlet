@@ -270,17 +270,18 @@ export async function pickFiles(title: string, multiple: boolean, accept: string
   throw new Error(`unsupported platform: ${platform}`);
 }
 
-export function revealCommand(platform: NodeJS.Platform, target: string, directory: boolean): { command: string; args: string[]; options?: ExecFileOptions } {
-  if (platform === 'darwin') return { command: 'open', args: directory ? [target] : ['-R', target] };
+/** `itself` opens the target with its default handler (a folder in the file manager, a file in its default app); otherwise the file manager shows it in its folder. */
+export function revealCommand(platform: NodeJS.Platform, target: string, itself: boolean): { command: string; args: string[]; options?: ExecFileOptions } {
+  if (platform === 'darwin') return { command: 'open', args: itself ? [target] : ['-R', target] };
   if (platform === 'win32') {
     // Explorer parses /select separately from the quoted native path.
-    return { command: 'explorer.exe', args: [directory ? `"${target}"` : `/select,"${target}"`], options: { windowsVerbatimArguments: true } };
+    return { command: 'explorer.exe', args: [itself ? `"${target}"` : `/select,"${target}"`], options: { windowsVerbatimArguments: true } };
   }
-  return { command: 'xdg-open', args: [directory ? target : posix.dirname(target)] };
+  return { command: 'xdg-open', args: [itself ? target : posix.dirname(target)] };
 }
 
-export async function revealFile(target: string, directory: boolean): Promise<void> {
-  const { command, args, options } = revealCommand(process.platform, target, directory);
+export async function revealFile(target: string, itself: boolean): Promise<void> {
+  const { command, args, options } = revealCommand(process.platform, target, itself);
   await new Promise<void>((resolve, reject) => {
     childProcess.execFile(command, args, options, (error) => {
       if (error && (command !== 'explorer.exe' || error.code !== 1)) reject(error);

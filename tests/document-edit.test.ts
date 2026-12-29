@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { once } from 'node:events';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import JSZip from 'jszip';
+import { revealCommand } from '#platform';
+import type { Entry } from '../src/core/entry.ts';
 import { refResource, topicPathResource, topicResource } from '../src/core/resource.ts';
 import type { ResourceChange, ResourceRef } from '../src/core/resource.ts';
 import { testDirectory, testHost } from './helpers.ts';
@@ -127,54 +132,58 @@ test('a long Markdown source saves in full and concurrent saves cannot overwrite
   await t.close();
 });
 
-test('a mounted Word document retains every other package entry and changes only selected text in the main part', async () => {
-  const t = await testHost(), project = testDirectory('word-project-');
-  const topic = t.topics.create({ title: 'Word project', refs: [{ path: project }] });
+test('Office previews stay read-only and only the local console can hand an Office original to the OS', async (test) => {
+  let entry!: Entry;
+  const t = await testHost(undefined, [{ name: 'test-dispatch', start(ctx) { entry = ctx.get('entry'); } }]);
+  test.after(() => t.close());
+  const gateway = createServer((req, res) => { void entry.dispatch(req, res); }).listen(0, '127.0.0.1');
+  test.after(() => gateway.close());
+  await once(gateway, 'listening');
+  const address = gateway.address();
+  assert.ok(address && typeof address !== 'string');
+  const gatewayUrl = `http://127.0.0.1:${address.port}`;
+
+  const launch = test.mock.method(childProcess, 'execFile', (...args: unknown[]) => {
+    (args.at(-1) as (error: null) => void)(null);
+  });
+  const project = testDirectory('office-project-');
+  const topic = t.topics.create({ title: 'Office', refs: [{ path: project }] });
   const ref = t.topics.refsOf(topic.id)[0]!;
-  const resource = refResource(ref.refId, 'sample.docx'), path = join(project, 'sample.docx');
-  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
-  const rels = 'http://schemas.openxmlformats.org/package/2006/relationships';
-  const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-  const opening = `<w:document xmlns:w="${word}" xmlns:r="${office}">\r\n<w:body>\r\n`;
-  const styled = '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="005555"/></w:rPr><w:t>🙂 Original &amp; text</w:t></w:r><w:r><w:t>Same</w:t></w:r></w:p>\r\n';
-  const table = '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Same</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\r\n';
-  const document = opening + styled + table + '<w:p/></w:body></w:document>';
-  const zip = new JSZip();
-  const entries = {
-    '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
-    '_rels/.rels': `<Relationships xmlns="${rels}"><Relationship Id="doc" Type="${office}/officeDocument" Target="word/document.xml"/></Relationships>`,
-    'word/document.xml': document,
-    'word/styles.xml': `<w:styles xmlns:w="${word}"><w:style w:type="paragraph" w:styleId="Heading1"/></w:styles>`,
-    'word/_rels/document.xml.rels': `<Relationships xmlns="${rels}"><Relationship Id="image" Type="${office}/image" Target="media/sample.png"/></Relationships>`,
-    'word/media/sample.png': Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADElEQVQIHWP4z8DwHwAFgAI/8wWqVQAAAABJRU5ErkJggg==', 'base64'),
-  };
-  for (const [name, bytes] of Object.entries(entries)) zip.file(name, bytes, { createFolders: false });
-  writeFileSync(path, await zip.generateAsync({ type: 'nodebuffer' }));
   const api = documentApi(t.host.url, topic.id);
-  const view = await api.view(resource);
-  const preview = await fetch(t.host.url + '/api/topics/' + topic.id + '/file?' + new URLSearchParams({ resource })).then((r) => r.json());
-  assert.equal(preview.viewer, view.open.url);
-  assert.equal(view.capabilities.editable, true);
-  const { paragraphs, revision } = await api.read(resource).then((r) => r.json());
-  assert.deepEqual(paragraphs, [
-    { table: false, runs: [{ index: 0, text: '🙂 Original & text' }, { index: 1, text: 'Same' }] },
-    { table: true, runs: [{ index: 2, text: 'Same' }] },
-    { table: false, runs: [{ index: 3, text: '' }] },
-  ]);
-  assert.equal((await api.save({ resource, revision, runs: [
-    { index: 0, text: ' 🙂 Updated & <text> ' }, { index: 2, text: 'Updated cell' }, { index: 3, text: 'New text' },
-  ] })).status, 200);
-  const saved = await JSZip.loadAsync(readFileSync(path));
-  assert.deepEqual(Object.keys(saved.files).sort(), Object.keys(entries).sort());
-  for (const [name, bytes] of Object.entries(entries)) {
-    if (name === 'word/document.xml') continue;
-    assert.deepEqual(await saved.file(name)!.async('nodebuffer'), Buffer.from(bytes));
+  const open = (origin: string, resource: ResourceRef, headers?: Record<string, string>) => fetch(`${origin}/api/topics/${topic.id}/open`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ resource }),
+  });
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', '<Types/>');
+  const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+  for (const ext of ['docx', 'xlsx', 'pptx']) {
+    const name = `会议记录, final.${ext}`, file = join(project, name), resource = refResource(ref.refId, name);
+    writeFileSync(file, bytes);
+    const view = await api.view(resource);
+    assert.equal(view.open.renderer, ext);
+    assert.equal(view.capabilities.annotatable, true);
+    assert.equal(view.capabilities.editable, false);
+    assert.equal(view.launch, true);
+    assert.equal((await api.read(resource)).status, 415);
+    assert.equal((await api.save({ resource, revision: 'unused', text: 'Overwrite' })).status, 415);
+    const before = launch.mock.callCount();
+    assert.equal((await open(t.host.url, resource, { origin: gatewayUrl })).status, 403);
+    assert.equal((await open(gatewayUrl, resource)).status, 403);
+    assert.equal(launch.mock.callCount(), before);
+    assert.equal((await open(t.host.url, resource)).status, 200);
+    const { command, args, options } = revealCommand(process.platform, realpathSync.native(file), true);
+    assert.deepEqual(launch.mock.calls.at(-1)!.arguments.slice(0, 3), [command, args, options]);
+    assert.deepEqual(readFileSync(file), bytes);
   }
-  assert.equal(await saved.file('word/document.xml')!.async('string'), opening +
-    styled.replace('<w:t>🙂 Original &amp; text</w:t>', '<w:t xml:space="preserve"> 🙂 Updated &amp; &lt;text&gt; </w:t>') +
-    table.replace('>Same<', '>Updated cell<') + '<w:p><w:r><w:t xml:space="preserve">New text</w:t></w:r></w:p></w:body></w:document>');
-  assert.equal((await api.save({ resource, revision, runs: [{ index: 2, text: 'Stale edit' }] })).status, 409);
-  await t.close();
+  const before = launch.mock.callCount();
+  for (const name of ['readable.md', 'foreign.exe', 'macros.docm', 'renamed.docx']) {
+    const resource = refResource(ref.refId, name);
+    writeFileSync(join(project, name), 'Plain text');
+    if (name !== 'renamed.docx') assert.equal((await api.view(resource)).launch, false);
+    assert.equal((await open(t.host.url, resource)).status, 415);
+  }
+  assert.equal((await open(t.host.url, refResource(ref.refId, 'missing.docx'))).status, 404);
+  assert.equal(launch.mock.callCount(), before);
 });
 
 test('archived, shared, internal and unsupported resources stay read-only', async () => {

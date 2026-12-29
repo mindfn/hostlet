@@ -914,14 +914,14 @@ export interface ResourceView {
   url?: string;
   text?: string;
   reveal?: boolean;
+  /** The local viewer offers to open this Office original in the system default application. */
+  launch?: boolean;
   capabilities: ViewerCapabilities;
   open: OpenTarget;
 }
 
-export type WordParagraph = { table: boolean; runs: { index: number; text: string }[] };
-type RunChange = { index: number; text: string };
-export type DocumentChange = { text?: string; runs?: RunChange[] };
-type EditModel = { format: 'text'; text: string } | { format: 'docx'; paragraphs: WordParagraph[] };
+export type DocumentChange = { text: string };
+type EditModel = { format: 'text'; text: string };
 export interface FileEditor {
   read(bytes: Buffer): EditModel | Promise<EditModel>;
   apply(bytes: Buffer, change: DocumentChange): Buffer | Promise<Buffer>;

@@ -15,14 +15,13 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
   const get = () => json(endpoint + '?' + new URLSearchParams({ resource }), { cache: 'no-store' });
   const status = $('file-status'), menu = $('file-actions'), editor = $('file-editor');
   const commands = { reload: $('file-reload'), reveal: $('file-reveal'), save: $('file-save'), discard: $('file-discard') };
+  const launch = $('file-launch');
+  // Only the person at this machine's console has the desktop the default app would open on.
+  const local = (() => { try { return !!window.top.webLocalConsole?.(); } catch { return false; } })();
   let editing = false, busy = false, writable = view.capabilities.editable, model, conflict = false;
   let statusKey, statusDetail;
   const t = (key, detail) => detail === undefined ? words[key] : words[key].replace('{0}', () => detail);
 
-  function labelParagraph(line, index) {
-    const label = t(line.classList.contains('word-table-text') ? 'tableParagraph' : 'bodyParagraph', index + 1);
-    line.querySelectorAll('[contenteditable]').forEach((input) => input.setAttribute('aria-label', label));
-  }
   function translate(next) {
     words = next;
     $('document-modes').setAttribute('aria-label', t('mode'));
@@ -32,16 +31,16 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
     $('file-more').setAttribute('aria-label', t('more'));
     const reveal = navigator.platform.startsWith('Mac') ? 'revealMac' : 'revealOther';
     for (const [name, button] of Object.entries(commands)) button.textContent = t(name === 'reveal' ? reveal : name);
+    launch.title = t('launch');
+    launch.setAttribute('aria-label', t('launch'));
     editor.querySelector('textarea')?.setAttribute('aria-label', t('sourceText'));
-    const hint = editor.querySelector('.word-edit-hint');
-    if (hint) hint.textContent = t('wordHint');
-    editor.querySelectorAll('p').forEach(labelParagraph);
     report(statusKey, statusDetail);
   }
 
   function sync() {
     const draft = store.read();
     $('document-modes').hidden = !writable;
+    launch.hidden = !local || !view.launch;
     $('file-read-mode').setAttribute('aria-pressed', String(!editing));
     $('file-edit-mode').setAttribute('aria-pressed', String(editing));
     $('file-edit-mode').disabled = busy;
@@ -71,49 +70,18 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
     sync();
   }
   function keep() {
-    const pending = model.format === 'text' ? model.text !== model.original :
-      model.paragraphs.some((p) => p.runs.some((run) => run.text !== run.original));
-    const retained = store.write(pending ? structuredClone(model) : null);
+    const retained = store.write(model.text !== model.original ? structuredClone(model) : null);
     reportDraft(retained);
     sync();
   }
   function draw() {
-    editor.replaceChildren();
-    if (model.format === 'text') {
-      const input = document.createElement('textarea');
-      input.setAttribute('aria-label', t('sourceText'));
-      input.spellcheck = false;
-      input.value = model.text;
-      input.addEventListener('input', () => { model.text = input.value; keep(); });
-      editor.append(input);
-      input.focus();
-      return;
-    }
-    const hint = document.createElement('div');
-    hint.className = 'word-edit-hint';
-    hint.textContent = t('wordHint');
-    editor.append(hint);
-    for (const [index, paragraph] of model.paragraphs.entries()) {
-      const line = document.createElement('p');
-      line.className = paragraph.table ? 'word-table-text' : 'word-text';
-      for (const run of paragraph.runs) {
-        const input = document.createElement('span');
-        input.contentEditable = 'plaintext-only';
-        input.setAttribute('role', 'textbox');
-        input.textContent = run.text;
-        input.addEventListener('beforeinput', (event) => {
-          if (event.inputType === 'insertParagraph' || event.inputType === 'insertLineBreak') event.preventDefault();
-        });
-        input.addEventListener('input', () => {
-          run.text = input.innerText.replace(/[\r\n\t]/g, ' ');
-          keep();
-        });
-        line.append(input);
-      }
-      editor.append(line);
-      labelParagraph(line, index);
-    }
-    editor.querySelector('[contenteditable]')?.focus();
+    const input = document.createElement('textarea');
+    input.setAttribute('aria-label', t('sourceText'));
+    input.spellcheck = false;
+    input.value = model.text;
+    input.addEventListener('input', () => { model.text = input.value; keep(); });
+    editor.replaceChildren(input);
+    input.focus();
   }
   async function edit() {
     if (!writable || busy || editing) return;
@@ -123,12 +91,9 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
       const current = await get(), saved = store.read();
       conflict = !!saved && saved.revision !== current.revision;
       if (saved) model = structuredClone(saved);
-      else if (current.format === 'text') {
+      else {
         const text = current.text.replace(/\r\n?/g, '\n');
         model = { ...current, original: text, text };
-      } else {
-        model = current;
-        for (const paragraph of model.paragraphs) for (const run of paragraph.runs) run.original = run.text;
       }
       if (!writable) return;
       mode(true);
@@ -140,15 +105,13 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
   async function save() {
     const draft = store.read();
     if (!editing || !draft || busy || conflict) return;
-    const changes = draft.format === 'text' ? { text: draft.text } : { runs: draft.paragraphs.flatMap((paragraph) =>
-      paragraph.runs.filter((run) => run.text !== run.original).map(({ index, text }) => ({ index, text }))) };
     busy = true;
     editor.inert = true;
     sync();
     try {
       await json(endpoint, {
         method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ resource, revision: draft.revision, ...changes }),
+        body: JSON.stringify({ resource, revision: draft.revision, text: draft.text }),
       });
       // Another view can have edited the same draft while the save was in flight.
       if (store.read() === draft) store.write(null);
@@ -193,6 +156,15 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
     }).catch((error) => report('revealError', error.message));
   };
   commands.save.onclick = () => { menu.open = false; return save(); };
+  launch.onclick = () => {
+    launch.disabled = true;
+    return json(base + '/open', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ resource }),
+    }).then(() => report()).catch((error) => {
+      if (error.cause === 415) report('launchUnsupported');
+      else report('launchError', error.message);
+    }).finally(() => { launch.disabled = false; });
+  };
   commands.discard.onclick = () => {
     menu.open = false;
     if (!confirm(t('confirmDiscard'))) return;

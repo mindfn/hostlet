@@ -4,7 +4,7 @@ import { fileMime } from 'hostlet/sdk';
 import type {
   Locator, OpenTarget, ResolvedResource, ResourceRef, ResourceView, ViewerRegistration,
 } from 'hostlet/sdk';
-import { textEditor, wordEditor } from './editors.ts';
+import { textEditor } from './editors.ts';
 
 export const TEXT_LIMIT = 400_000;
 const BINARY_PROBE_LIMIT = 8192;
@@ -31,6 +31,15 @@ const reading = { ...selecting, link: ['scroll'] };
 const media = { annotatable: true, actions: ['open', 'goto', 'play', 'pause'], link: ['playback'] };
 const text = builtin('text', 'text');
 const html = builtin('html', 'text');
+const officeFormats = [
+  { id: 'word', match: { exts: ['docx'] }, capabilities: reading, open: builtin('docx') },
+  { id: 'presentation', match: { exts: ['pptx'] }, capabilities: { ...selecting, link: ['page'] }, open: builtin('pptx') },
+  { id: 'excel', match: { exts: ['xlsx'] }, capabilities: reading, open: builtin('xlsx') },
+];
+export function isOfficePath(path: string): boolean {
+  const ext = extname(path).slice(1).toLowerCase();
+  return officeFormats.some(({ match }) => match.exts.includes(ext));
+}
 const formats: ViewerRegistration[] = [
   { id: 'image', match: { mime: ['image/*'] }, capabilities: opening, open: builtin('image', 'image') },
   { id: 'markdown', match: { exts: ['md', 'markdown'] }, capabilities: reading, editor: textEditor, open: builtin('markdown', 'text') },
@@ -44,9 +53,7 @@ const formats: ViewerRegistration[] = [
   { id: 'pdf', match: { exts: ['pdf'] }, capabilities: reading, open: builtin('pdf') },
   { id: 'audio', match: { exts: ['mp3', 'wav', 'm4a', 'ogg'] }, capabilities: media, open: builtin('audio') },
   { id: 'video', match: { exts: ['mp4', 'webm', 'mov'] }, capabilities: media, open: builtin('video') },
-  { id: 'word', match: { exts: ['docx'] }, capabilities: reading, editor: wordEditor, open: builtin('docx') },
-  { id: 'presentation', match: { exts: ['pptx'] }, capabilities: { ...selecting, link: ['page'] }, open: builtin('pptx') },
-  { id: 'excel', match: { exts: ['xlsx'] }, capabilities: reading, open: builtin('xlsx') },
+  ...officeFormats,
   { id: 'csv', match: { exts: ['csv'] }, capabilities: reading, open: builtin('csv') },
   { id: 'tsv', match: { exts: ['tsv'] }, capabilities: reading, open: builtin('tsv') },
   { id: 'commit', match: { kinds: ['commit'] }, capabilities: reading, open: builtin('commit') },
@@ -88,6 +95,7 @@ export function viewers(registered: () => readonly ViewerRegistration[]) {
       return {
         resource: r.resource, title: r.title, content: r.content, url: r.url, text: r.text,
         reveal: r.kind === 'file',
+        launch: r.kind === 'file' && !!r.path && isOfficePath(r.path),
         capabilities: { ...viewer.capabilities, editable: !!(ctx.canEdit && (viewer.editor || viewer.capabilities.editable)) },
         open: viewer.open(r, ctx),
       };

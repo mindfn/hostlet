@@ -6,10 +6,11 @@ import { createFileLock, HttpError, isNativeFileName, object, queryScope, remove
 import type { Ctx, ResourceChange, ResourceRef, ResourceRetention, ResourceView, ViewerCapabilities } from 'hostlet/sdk';
 import { fileResource, insideFileRoot, locateFile, previewFile, projectWriteAccess, relativeFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
-import { readText, TEXT_LIMIT } from './viewers.ts';
+import { isOfficePath, readText, TEXT_LIMIT } from './viewers.ts';
 import { previewBridge } from './preview.ts';
 
 const visibleEntry = (name: string) => name !== '.git' && name !== '.DS_Store';
+const zipFileHeader = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
 function childPath(parent: string, name: string): string {
   if (!name.trim() || name === '.' || name === '..' || !visibleEntry(name) || !isNativeFileName(name)) {
@@ -278,6 +279,21 @@ export function registerProjectFiles(
       const target = resource ? resolveFile(id, resource)?.file : resolveInRoot(id, requireRoot(rootsOf(id), root), path).file;
       if (!target) throw new HttpError(404, '找不到这份文件');
       await revealFile(target, statSync(target).isDirectory());
+    },
+  }));
+  ctx.effect(entry.op({
+    name: 'files.open', about: '从本机控制台用系统默认应用打开 Office 原件。',
+    input: object({ id, resource: resourceField }, ['id', 'resource']),
+    http: ['POST', '/api/topics/:id/open'],
+    localPage: 'local-listener',
+    async run({ id, resource }) {
+      const found = resolveFile(id, resource);
+      if (!found) throw new HttpError(404, '找不到这份文件');
+      const file = realpathSync.native(found.file);
+      if (!isOfficePath(file) || !readText(file, zipFileHeader.length).equals(zipFileHeader)) {
+        throw new HttpError(415, '仅支持直接打开有效且未加密的 DOCX、XLSX 和 PPTX 原件');
+      }
+      await revealFile(file, true);
     },
   }));
   return {

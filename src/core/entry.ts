@@ -89,8 +89,8 @@ export interface Caller {
 interface RouteLimits {
   /** Declared work behind this handler. Unclassified handlers have no assumed latency profile. */
   workload?: 'local' | 'external' | 'telemetry';
-  /** On the local listener, require the console page to be same-origin even for reads. */
-  localPage?: true;
+  /** Require a same-origin console page. Use `local-listener` for actions on the host's desktop. */
+  localPage?: true | 'local-listener';
   maxBody?: number;
 }
 
@@ -513,7 +513,7 @@ export function entryPlugin(home: Home): Plugin {
         return false;
       };
 
-      const serve = async (raw: IncomingMessage, res: ServerResponse, samePage: boolean) => {
+      const serve = async (raw: IncomingMessage, res: ServerResponse, page: 'local' | 'dispatched' | 'other') => {
         const url = URL.parse(raw.url ?? '/', 'http://localhost');
         if (!url) return refuse(res, '无效地址');
         const api = url.pathname.split('/').find(Boolean) === 'api';
@@ -530,7 +530,10 @@ export function entryPlugin(home: Home): Plugin {
               res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'not found' }));
               return;
             }
-            if (found.route.localPage && !samePage) return refuse(res, '只收本机回环地址的同源控制台请求');
+            const localPage = found.route.localPage;
+            if (localPage && (page === 'other' || localPage === 'local-listener' && page !== 'local')) {
+              return refuse(res, '只收本机同源控制台请求');
+            }
             const body = raw.method === 'GET' || raw.method === 'DELETE' ? undefined : await readBody(raw, found.route.maxBody);
             const result = await found.route.handler({ params: found.params, query: url.searchParams, body, raw, res });
             if (result === HANDLED) return;
@@ -571,7 +574,7 @@ export function entryPlugin(home: Home): Plugin {
             return refuse(res, '改动宿主的请求只收它自己的页面发来的（Origin 要是宿主自己的地址）');
           }
         }
-        return serve(raw, res, samePage);
+        return serve(raw, res, samePage ? 'local' : 'other');
       });
       await new Promise<void>((resolve, reject) => {
         // A taken port is the usual first-run stumble: name it and the way out.
@@ -1005,7 +1008,7 @@ export function entryPlugin(home: Home): Plugin {
       };
       let currentOpOwner: OpOwner | undefined;
       const entry: Entry = {
-        dispatch: (raw, res) => serve(raw, res, true),
+        dispatch: (raw, res) => serve(raw, res, 'dispatched'),
         url,
         ...(socket ? { socket } : {}),
         ...(key ? { socketKey: key } : {}),

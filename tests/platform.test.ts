@@ -368,19 +368,22 @@ test('concurrent renamePath to the same target rejects the loser before overwrit
   }
 });
 
-test('file managers receive the right arguments for files and directories on each platform', () => {
+test('desktop handlers receive the right arguments to reveal a file or open a file or directory', () => {
   const folder = '/path with spaces';
   const file = `${folder}/文档.txt`;
   assert.deepEqual(revealCommand('darwin', file, false), { command: 'open', args: ['-R', file] });
+  assert.deepEqual(revealCommand('darwin', file, true), { command: 'open', args: [file] });
   assert.deepEqual(revealCommand('darwin', folder, true), { command: 'open', args: [folder] });
 
   const winFolder = 'C:\\path with spaces';
   const winFile = `${winFolder}\\文档, final.txt`;
   const options = { windowsVerbatimArguments: true };
   assert.deepEqual(revealCommand('win32', winFile, false), { command: 'explorer.exe', args: [`/select,"${winFile}"`], options });
+  assert.deepEqual(revealCommand('win32', winFile, true), { command: 'explorer.exe', args: [`"${winFile}"`], options });
   assert.deepEqual(revealCommand('win32', winFolder, true), { command: 'explorer.exe', args: [`"${winFolder}"`], options });
 
   assert.deepEqual(revealCommand('linux', file, false), { command: 'xdg-open', args: [folder] });
+  assert.deepEqual(revealCommand('linux', file, true), { command: 'xdg-open', args: [file] });
   assert.deepEqual(revealCommand('linux', folder, true), { command: 'xdg-open', args: [folder] });
 });
 

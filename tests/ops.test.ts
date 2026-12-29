@@ -581,6 +581,7 @@ test('channel, instances and files declare the console routes and member access'
     'GET /api/topics/{id}/files/edit': ['files.edit', null],
     'PUT /api/topics/{id}/files/edit': ['files.save', null],
     'POST /api/topics/{id}/reveal': ['files.reveal', null],
+    'POST /api/topics/{id}/open': ['files.open', null],
   } as const;
   type Operation = {
     operationId: string;
@@ -631,7 +632,7 @@ test('channel, instances and files declare the console routes and member access'
   assert.deepEqual(await read('channel.turns', { ...turnQuery, withoutSession: true }), [{ ...turns[0], sessionId: null }]);
   assert.deepEqual((await read('channel.inbox')).map((item: { messageId: string }) => item.messageId), [local.id, completed!.replyId]);
   assert.deepEqual((await read('channel.notices')).map((item: { id: string }) => item.id), [notice.id]);
-  for (const name of ['files.dirs', 'files.roots', 'files.reveal', 'files.preview_source', 'channel.send', 'instances.stop']) {
+  for (const name of ['files.dirs', 'files.roots', 'files.reveal', 'files.open', 'files.preview_source', 'channel.send', 'instances.stop']) {
     const refused = await invoke(name);
     assert.equal(refused.isError, true);
     assert.match(refused.text, /不给成员/);
