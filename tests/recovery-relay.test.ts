@@ -1465,3 +1465,57 @@ test('replacing an active outage wait policy with an online-only handoff preserv
   assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1, 'online-only handoff never fires for confirmed-offline pending reply');
   assert.equal((await readRuns(entry)).filter((r) => r.action === 'handoff').length, 0);
 });
+
+test('offline failure with an earlier quota rule uses one shared decision to reach outage wait or handoff', async (ctx) => {
+  let reachable = false;
+  const { t, entry } = await boot({ probe: async () => reachable, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  // Ann uses fixture-x (quotaFull === true in fixtureQuota); Bob uses fixture-y (quotaFull === false).
+  t.members.save({ id: ann.id, options: { model: 'fixture-x' } });
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  const topicB = t.topics.create({ title: 'offline quota-not-full handoff' });
+  failuresLeft = 0;
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup bob', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob warmup');
+
+  // Policy 1: hand off only when quota is NOT full (`not(quotaFull === true)`).
+  // Policy 2: default network outage wait & retry.
+  await entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'not-full-handoff', enabled: true, dryRun: false,
+        when: { not: { path: 'issue.quotaFull', equals: true } },
+        actions: [{ kind: 'handoff', targetMemberIds: [bob.id] }],
+        guard: { topicIds: [topic.id, topicB.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      },
+      defaultOutagePolicy({ enabled: true, maxAttemptsPerReply: 1 }),
+    ],
+  });
+
+  // 1) Ann fails while offline AND quotaFull === true -> Policy 1 does NOT match, falls through to Policy 2
+  //    and enters outage pending cleanly on the very first failure (0 handoffs, 1 pending item).
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail offline quota full', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'Ann entered outage wait after quota rule evaluated false');
+  const snap = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: Array<{ replyId: string }> };
+  const annReplyId = t.a2a.turns(topic.id, { memberId: ann.id })[0]!.replyId;
+  assert.equal(snap.outage, true);
+  assert.deepEqual(snap.items.map((one) => one.replyId), [annReplyId]);
+  assert.equal((await readRuns(entry)).filter((r) => r.action === 'handoff').length, 0);
+
+  // 2) Once connectivity returns, the queued outage item retries automatically and completes.
+  reachable = true;
+  await fetch(`${t.host.url}/api/recovery/probe`, { method: 'POST' });
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'Ann retried and completed after recovery');
+
+  // 3) Conversely, when Ann uses fixture-y (quotaFull === false) and fails while offline, Policy 1 matches first and hands off to Bob.
+  t.members.save({ id: ann.id, options: { model: 'fixture-y' } });
+  reachable = false;
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topicB.id, from: owner, content: '!fail offline quota available', targets: [ann.id] });
+  await until(() => t.a2a.turns(topicB.id, { memberId: bob.id }).some((one) => one.status === 'completed'), 'Bob took handoff when quota was not full');
+  const snap2 = await (await fetch(`${t.host.url}/api/recovery`)).json() as { outage: boolean; items: unknown[] };
+  assert.equal(snap2.outage, false);
+  assert.deepEqual(snap2.items, []);
+});

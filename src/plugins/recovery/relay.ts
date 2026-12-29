@@ -7,7 +7,7 @@ import type { Caller, Ctx, ExternalPluginContext, Home, Member, Message, QuotaWi
 import { candidates, credentialEligible, quotaFull } from './candidates.ts';
 import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
-import type { OutageController, OutagePolicyMatch, ReleasedFailure } from './outage.ts';
+import type { OutageController, ReleasedFailure, WaitPolicy } from './outage.ts';
 import {
   bundleDigest, conditionUsesIssueField, DEFAULT_OUTAGE_MAX_WAIT_MINUTES, DEFAULT_OUTAGE_POLICY_ID, defaultOutagePolicy, readBundle,
 } from './policy.ts';
@@ -60,6 +60,7 @@ export interface RecoveringItem {
   keyAtFailure: string | null;
   failedAt: number;
   reason: string | null;
+  afterSeq?: number;
   networkUnreachable?: boolean | null;
   phase: 'recovering' | 'queued' | 'fallback';
   fallbackDetail?: string;
@@ -83,14 +84,17 @@ export interface RelayController {
     item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
     canWait: (maxRetries: number, maxWaitMs: number) => boolean,
   ): boolean;
-  /** Evaluate active policies in list order for an offline failure (`issue.networkUnreachable === true`). */
-  matchOutagePolicy(item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null }): OutagePolicyMatch;
+  /** Single-evaluator wait check used when reconciling pending outage items or before dispatching automatic outage retries. */
+  decideWait(
+    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
+    networkUnreachable: boolean | null,
+  ): WaitPolicy | undefined | Promise<WaitPolicy | undefined>;
   /** Record a run entry when outage recovery automatically retries a reply after connectivity returns. */
   recordOutageRetry(ref: ReleasedFailure, policyId: string): void;
   /** Execute the single-turn async recovery pipeline for one persisted `RecoveringItem`. */
   recoverItem(item: RecoveringItem, isStillActive: () => boolean, networkUnreachable?: boolean | null): Promise<RecoveryOutcome>;
-  /** Execute passive/post-outage policies (`dryRun`, `notify`, `handoff`, etc.) for one specific failure. */
-  handlePassiveFailure(ref: ReleasedFailure): Promise<void>;
+  /** Execute passive/post-probe policies (`wait_network_retry`, `dryRun`, `notify`, `handoff`, etc.) for one specific failure. */
+  handlePassiveFailure(ref: ReleasedFailure): Promise<void> | void;
 }
 
 export function startRelay(
@@ -99,7 +103,7 @@ export function startRelay(
   ctx: Ctx,
   failures: FailuresController,
   outage: OutageController,
-  onPoliciesChanged?: () => void,
+  onPoliciesChanged?: () => Promise<void> | void,
 ): RelayController {
   const entry = ctx.get('entry');
   const members = ctx.get('members');
@@ -755,7 +759,7 @@ export function startRelay(
         risk: '批准后插件以机主身份自动执行重试、转交和全局更换成员凭证；未限定凭证时换凭证策略默认覆盖该客户端全部兼容且已登录的凭证（含以后新增的兼容凭证），不逐项检查服务商条款或账号隔离；旧账号会话结束，不会自动切回。',
       };
     },
-    run(raw) {
+    async run(raw) {
       const currentBase = active()?.approved.digest ?? '-';
       if (raw.base !== undefined && raw.base !== currentBase) {
         throw new HttpError(409, '策略已被其他窗口更新，请刷新后再保存');
@@ -769,7 +773,7 @@ export function startRelay(
       unmigratedOutageFallback = undefined;
       if (!stopped && !home.checkOnly) policiesPush.replace();
       record({ at: Date.now(), kind: 'policy_save', memberId: '-', outcome: `${bundle.policies.length} 条策略` });
-      onPoliciesChanged?.();
+      await onPoliciesChanged?.();
       return { saved: bundle.policies.length, digest };
     },
   }));
@@ -918,38 +922,90 @@ export function startRelay(
     return false;
   };
 
-  const matchOutagePolicy = (
-    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
-  ): OutagePolicyMatch => {
-    if (stopped) return { kind: 'none' };
-    const list = outagePolicies();
-    if (!list.length) return { kind: 'none' };
-    const member = members.get(item.memberId);
-    if (!member?.adapter || !member.enabled) return { kind: 'none' };
-    for (const policy of list) {
-      if (!policy.enabled || !inScope(policy, member, item.topicId)) continue;
-      let matched = false;
+  const fetchQuotaFull = async (member: Member): Promise<boolean | null> => {
+    try {
+      const windows = await entry.invoke('keys.quota', { name: member.adapter!, member: member.id, fresh: true }, {}) as QuotaWindow[];
+      return quotaFull(windows, models()?.effectiveModel(member.id));
+    } catch {
+      return null;
+    }
+  };
+
+  type PolicyDecision = { kind: 'matched'; policy: Policy } | { kind: 'none' } | { kind: 'aborted' };
+
+  /**
+   * Single policy evaluator shared across instant recovery, passive handling, and outage queue reconciliation.
+   * Evaluates enabled in-scope policies in strict list order, fetching `quotaFull` lazily only when reached,
+   * and stays synchronous when no earlier policy depends on `issue.quotaFull`.
+   */
+  const evaluatePolicies = (
+    policies: readonly Policy[],
+    member: Member,
+    topicId: string,
+    reason: string | null,
+    networkUnreachable: boolean | null,
+    isStillValid: () => boolean,
+  ): PolicyDecision | Promise<PolicyDecision> => {
+    const evalOne = (policy: Policy, quotaFullNow: boolean | null): boolean => {
       try {
-        matched = evaluateCondition({
+        return evaluateCondition({
           member: { id: member.id, adapter: member.adapter },
-          issue: { networkUnreachable: true, quotaFull: null, reason: item.reason, topicId: item.topicId },
-          topic: { id: item.topicId },
+          issue: { networkUnreachable, quotaFull: quotaFullNow, reason, topicId },
+          topic: { id: topicId },
         }, policy.when);
-      } catch { matched = false; }
-      if (!matched) continue;
-      const primary = policy.actions[0];
-      if (primary?.kind === 'wait_network_retry') {
-        if (policy.dryRun) return { kind: 'dryrun', policyId: policy.id };
-        return {
-          kind: 'wait',
-          policyId: policy.id,
-          maxRetries: policy.guard.maxAttemptsPerReply,
-          maxWaitMs: (primary.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES) * 60_000,
-        };
+      } catch {
+        return false;
       }
-      return { kind: 'relay' };
+    };
+    for (let i = 0; i < policies.length; i++) {
+      const policy = policies[i]!;
+      if (policyUsesQuota(policy)) {
+        return (async (): Promise<PolicyDecision> => {
+          const quotaFullNow = await fetchQuotaFull(member);
+          if (!isStillValid()) return { kind: 'aborted' };
+          for (let j = i; j < policies.length; j++) {
+            const candidate = policies[j]!;
+            if (evalOne(candidate, quotaFullNow)) return { kind: 'matched', policy: candidate };
+          }
+          return { kind: 'none' };
+        })();
+      }
+      if (evalOne(policy, null)) return { kind: 'matched', policy };
     }
     return { kind: 'none' };
+  };
+
+  const toWaitPolicy = (policy: Policy): WaitPolicy | undefined => {
+    if (policy.dryRun) return undefined;
+    const primary = policy.actions[0];
+    if (primary?.kind !== 'wait_network_retry') return undefined;
+    return {
+      policyId: policy.id,
+      maxRetries: policy.guard.maxAttemptsPerReply,
+      maxWaitMs: (primary.maxWaitMinutes ?? DEFAULT_OUTAGE_MAX_WAIT_MINUTES) * 60_000,
+    };
+  };
+
+  const decideWait = (
+    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
+    networkUnreachable: boolean | null,
+  ): WaitPolicy | undefined | Promise<WaitPolicy | undefined> => {
+    if (stopped) return undefined;
+    const list = outagePolicies();
+    if (!list.length) return undefined;
+    const member = members.get(item.memberId);
+    if (!member?.adapter || !member.enabled) return undefined;
+    const scoped = list.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
+    if (!scoped.length) return undefined;
+    const snapshot = active();
+    const res = evaluatePolicies(
+      scoped, member, item.topicId, item.reason, networkUnreachable,
+      () => !stopped && active() === snapshot,
+    );
+    if (res instanceof Promise) {
+      return res.then((decision) => (decision.kind === 'matched' ? toWaitPolicy(decision.policy) : undefined));
+    }
+    return res.kind === 'matched' ? toWaitPolicy(res.policy) : undefined;
   };
 
   const recordOutageRetry = (ref: ReleasedFailure, policyId: string) => {
@@ -1145,15 +1201,6 @@ export function startRelay(
     }
   }
 
-  const fetchQuotaFull = async (member: Member): Promise<boolean | null> => {
-    try {
-      const windows = await entry.invoke('keys.quota', { name: member.adapter!, member: member.id, fresh: true }, {}) as QuotaWindow[];
-      return quotaFull(windows, models()?.effectiveModel(member.id));
-    } catch {
-      return null;
-    }
-  };
-
   async function recoverItem(
     item: RecoveringItem,
     isStillActive: () => boolean,
@@ -1167,30 +1214,44 @@ export function startRelay(
     if (outage.owns(item.replyId)) return { kind: 'yielded' };
 
     const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
-    if (!policies.length) return { kind: 'giveup' };
-
-    let quotaFetched = false;
-    let quotaFullNow: boolean | null = null;
-    let matchedPolicy: Policy | undefined;
-    for (const policy of policies) {
-      if (!quotaFetched && policyUsesQuota(policy)) {
-        quotaFetched = true;
-        quotaFullNow = await fetchQuotaFull(member);
-        if (stopped || !isStillActive()) return { kind: 'stale' };
-        if (outage.owns(item.replyId)) return { kind: 'yielded' };
-        if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
-      }
-      let matched = false;
-      try {
-        matched = evaluateCondition({
-          member: { id: member.id, adapter: member.adapter },
-          issue: { networkUnreachable, quotaFull: quotaFullNow, reason: item.reason, topicId: item.topicId },
-          topic: { id: item.topicId },
-        }, policy.when);
-      } catch { matched = false; }
-      if (matched) { matchedPolicy = policy; break; }
+    if (!policies.length) {
+      outage.abandonAttempt(item);
+      return { kind: 'giveup' };
     }
-    if (!matchedPolicy) return { kind: 'giveup' };
+
+    const decision = await evaluatePolicies(
+      policies, member, item.topicId, item.reason, networkUnreachable,
+      () => !stopped && isStillActive() && !outage.owns(item.replyId) && active() === approved,
+    );
+    if (decision.kind === 'aborted') {
+      if (outage.owns(item.replyId)) return { kind: 'yielded' };
+      if (stopped || !isStillActive()) return { kind: 'stale' };
+      return { kind: 'giveup', detail: '恢复策略已变更' };
+    }
+    if (decision.kind === 'none') {
+      outage.abandonAttempt(item);
+      return { kind: 'giveup' };
+    }
+    const matchedPolicy = decision.policy;
+
+    const waitPolicy = toWaitPolicy(matchedPolicy);
+    if (waitPolicy) {
+      if (networkUnreachable === true) {
+        const queued = outage.enqueueWait({
+          topicId: item.topicId, memberId: item.memberId, replyId: item.replyId, turnId: item.turnId,
+          failedAt: item.failedAt, reason: item.reason,
+          ...(item.afterSeq !== undefined ? { afterSeq: item.afterSeq } : {}),
+          networkUnreachable: true,
+        }, waitPolicy);
+        if (queued) return { kind: 'yielded' };
+        if (matchedPolicy.actions.length === 1) return { kind: 'giveup', detail: '断网重试已达上限或超期' };
+      } else {
+        outage.abandonAttempt(item);
+        if (matchedPolicy.actions.length === 1) return { kind: 'giveup', detail: '当前网络未确认中断，未进入断网等待' };
+      }
+    } else {
+      outage.abandonAttempt(item);
+    }
 
     const work: Work = { memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, turnId: item.turnId };
     let resolved: Resolved;
@@ -1205,9 +1266,6 @@ export function startRelay(
     if (matchedPolicy.dryRun) {
       await recordDryRun(matchedPolicy, resolved);
       return { kind: 'giveup' };
-    }
-    if (!matchedPolicy.actions.some((act) => act.kind !== 'wait_network_retry')) {
-      return { kind: 'giveup', detail: '断网重试已达上限或超期' };
     }
 
     const prevAttempt = attempts.get(item.replyId);
@@ -1297,83 +1355,104 @@ export function startRelay(
   }
 
   /**
-   * Handle a single failure that was NOT taken over at `takeOverFailure` (e.g. `dryRun`, `notify`-only,
-   * or a failure explicitly released by outage when no active wait_network_retry policy applies). Never scans historical `failures.json`.
+   * Handle a single failure that was NOT taken over at `takeOverFailure` (e.g. `wait_network_retry`, `dryRun`,
+   * `notify`-only, or a failure explicitly released by outage). Runs synchronously when no earlier policy needs
+   * `issue.quotaFull` so outage waiting registers immediately in the same tick. Never scans historical `failures.json`.
    */
-  async function handlePassiveFailure(ref: ReleasedFailure) {
-    const approved = active();
-    if (stopped || !approved || outage.owns(ref.replyId)) return;
+  function handlePassiveFailure(ref: ReleasedFailure): Promise<void> | void {
+    if (stopped || outage.owns(ref.replyId)) return;
+    const list = outagePolicies();
+    if (!list.length) return;
     const member = members.get(ref.memberId);
     if (!member?.adapter || !member.enabled) return;
-    const issue = failures.resolveAttempt(ref, OWNER_ID);
-    if (!issue) return;
-    const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, ref.topicId));
-    if (!policies.length) return;
-    const networkUnreachable = ref.networkUnreachable ?? null;
-    let quotaFetched = false;
-    let quotaFullNow: boolean | null = null;
-    for (const policy of policies) {
-      if (!quotaFetched && policyUsesQuota(policy)) {
-        quotaFetched = true;
-        quotaFullNow = await fetchQuotaFull(member);
-        if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
-      }
-      let matched = false;
-      try {
-        matched = evaluateCondition({
-          member: { id: member.id, adapter: member.adapter },
-          issue: { networkUnreachable, quotaFull: quotaFullNow, reason: issue.reason, topicId: ref.topicId },
-          topic: { id: ref.topicId },
-        }, policy.when);
-      } catch { matched = false; }
-      if (!matched) continue;
-      let resolved: Resolved;
-      try {
-        resolved = await resolveWork({ memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, turnId: ref.turnId }, OWNER_ID);
-      } catch { return; }
-      if (!resolved.failure) return;
-      if (policy.dryRun) {
-        await recordDryRun(policy, resolved);
-        return;
-      }
-      if (!policy.actions.some((act) => act.kind === 'notify' || act.kind === 'handoff')) return;
-      const prevAttempt = attempts.get(ref.replyId);
-      if (prevAttempt?.turnId === ref.turnId) return;
-      if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) return;
-      attempts.set(ref.replyId, { turnId: ref.turnId, count: (prevAttempt?.count ?? 0) + 1 });
-      saveAttempts();
-      for (const action of policy.actions) {
-        if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
-        if (action.kind === 'wait_network_retry') continue;
-        if (action.kind === 'notify') {
-          notices.add({
-            key: `recovery-relay:${ref.replyId}`, from: { kind: 'system', id: 'recovery' },
-            text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
-          });
-          record({ at: Date.now(), kind: 'notify', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });
-          return;
-        }
-        if (action.kind === 'handoff' && !resolved.bound) {
-          try {
-            const { to, listed } = await pickMember(resolved, action as Filter, undefined);
-            const res = failures.handoffAttempt(ref, to);
-            if (!res.handed) continue;
-            record({
-              at: Date.now(), kind: 'handoff', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
-              policyId: policy.id, action: 'handoff', target: to, candidates: listed, outcome: '已转交',
-            });
-            return;
-          } catch {
-            record({
-              at: Date.now(), kind: 'error', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
-              policyId: policy.id, action: 'handoff', outcome: '动作未生效',
-            });
-          }
-        }
-      }
+    const policies = list.filter((policy) => policy.enabled && inScope(policy, member, ref.topicId));
+    if (!policies.length) {
+      outage.abandonAttempt(ref);
       return;
     }
+    const reason = ref.reason !== undefined ? ref.reason : (failures.resolveAttempt(ref, OWNER_ID)?.reason ?? null);
+    const networkUnreachable = ref.networkUnreachable ?? null;
+    const approvedSnapshot = active();
+
+    const applyDecision = (decision: PolicyDecision): Promise<void> | void => {
+      if (decision.kind === 'aborted') return;
+      if (decision.kind === 'none') {
+        outage.abandonAttempt(ref);
+        return;
+      }
+      const policy = decision.policy;
+      const waitPolicy = toWaitPolicy(policy);
+      if (waitPolicy) {
+        if (networkUnreachable === true) {
+          const queued = outage.enqueueWait(ref, waitPolicy);
+          if (queued || policy.actions.length === 1) return;
+        } else {
+          outage.abandonAttempt(ref);
+          if (policy.actions.length === 1) return;
+        }
+      } else {
+        outage.abandonAttempt(ref);
+      }
+      if (!approvedSnapshot || active() !== approvedSnapshot) return;
+      return (async () => {
+        const issue = failures.resolveAttempt(ref, OWNER_ID);
+        if (!issue) return;
+        let resolved: Resolved;
+        try {
+          resolved = await resolveWork({ memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, turnId: ref.turnId }, OWNER_ID);
+        } catch { return; }
+        if (!resolved.failure) return;
+        if (policy.dryRun) {
+          await recordDryRun(policy, resolved);
+          return;
+        }
+        if (!policy.actions.some((act) => act.kind === 'notify' || act.kind === 'handoff')) return;
+        const prevAttempt = attempts.get(ref.replyId);
+        if (prevAttempt?.turnId === ref.turnId) return;
+        if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) return;
+        attempts.set(ref.replyId, { turnId: ref.turnId, count: (prevAttempt?.count ?? 0) + 1 });
+        saveAttempts();
+        for (const action of policy.actions) {
+          if (stopped || active() !== approvedSnapshot || outage.owns(ref.replyId)) return;
+          if (action.kind === 'wait_network_retry') continue;
+          if (action.kind === 'notify') {
+            notices.add({
+              key: `recovery-relay:${ref.replyId}`, from: { kind: 'system', id: 'recovery' },
+              text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
+            });
+            record({ at: Date.now(), kind: 'notify', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });
+            return;
+          }
+          if (action.kind === 'handoff' && !resolved.bound) {
+            try {
+              const { to, listed } = await pickMember(resolved, action as Filter, undefined);
+              const res = failures.handoffAttempt(ref, to);
+              if (!res.handed) continue;
+              record({
+                at: Date.now(), kind: 'handoff', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
+                policyId: policy.id, action: 'handoff', target: to, candidates: listed, outcome: '已转交',
+              });
+              return;
+            } catch {
+              record({
+                at: Date.now(), kind: 'error', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
+                policyId: policy.id, action: 'handoff', outcome: '动作未生效',
+              });
+            }
+          }
+        }
+      })();
+    };
+
+    const decisionOrPromise = evaluatePolicies(
+      policies, member, ref.topicId, reason, networkUnreachable,
+      () => !stopped && active() === approvedSnapshot && !outage.owns(ref.replyId),
+    );
+    if (decisionOrPromise instanceof Promise) {
+      return decisionOrPromise.then((decision) => applyDecision(decision));
+    }
+    return applyDecision(decisionOrPromise);
   }
 
-  return { canTakeOverFailure, hasNetworkPolicy, needsNetworkProbe, matchOutagePolicy, recordOutageRetry, recoverItem, handlePassiveFailure };
+  return { canTakeOverFailure, hasNetworkPolicy, needsNetworkProbe, decideWait, recordOutageRetry, recoverItem, handlePassiveFailure };
 }

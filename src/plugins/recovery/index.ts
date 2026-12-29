@@ -277,9 +277,11 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           for (const ref of released) {
             const cur = recovering.get(ref.replyId);
             if (cur && cur.turnId === ref.turnId && cur.phase === 'recovering') {
+              if (ref.afterSeq !== undefined) cur.afterSeq = ref.afterSeq;
               runRecovering(cur, ref.networkUnreachable !== undefined ? ref.networkUnreachable : (cur.networkUnreachable ?? null));
             } else if (!cur) {
-              void relay.handlePassiveFailure(ref).catch((error) => log(id, errorText(error)));
+              const task = relay.handlePassiveFailure(ref);
+              if (task) void task.catch((error) => log(id, errorText(error)));
             }
           }
         },
@@ -294,7 +296,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         },
         hasNetworkPolicy: () => relay.hasNetworkPolicy(),
         needsNetworkProbe: (item, canWait) => relay.needsNetworkProbe(item, canWait),
-        matchOutagePolicy: (item) => relay.matchOutagePolicy(item),
+        decideWait: (item, networkUnreachable) => relay.decideWait(item, networkUnreachable),
       });
       relay = startRelay(home, plugin, ctx, failures, outage, () => outage.reconcilePolicies());
 
@@ -350,6 +352,8 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             return;
           }
           if (turn.status !== 'failed' || !message) return;
+          const located = messages.forMember(OWNER_ID).locate(turn.topicId, turn.replyId);
+          const floorSeq = located.status === 'ok' ? located.floorSeq : (typeof message.seq === 'number' ? message.seq : undefined);
           const item = recovering.get(turn.replyId);
           if (item && item.turnId === turn.id) {
             if (discardedReplyId) {
@@ -358,6 +362,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
             }
             item.failedAt = turn.endedAt ?? item.failedAt;
             item.reason = turn.error;
+            if (typeof floorSeq === 'number') item.afterSeq = floorSeq;
             saveRecovering();
             outage.onTurnFailed(turn, message, discardedReplyId);
             if (recovering.get(item.replyId)?.turnId !== item.turnId) return;
@@ -367,10 +372,13 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           outage.onTurnFailed(turn, message, discardedReplyId);
           failures.onTurnFailed(turn, message);
           if (!outage.owns(turn.replyId)) {
-            void relay.handlePassiveFailure({
+            const task = relay.handlePassiveFailure({
               topicId: turn.topicId, memberId: turn.memberId, replyId: turn.replyId, turnId: turn.id,
+              failedAt: turn.endedAt ?? Date.now(), reason: turn.error,
+              ...(typeof floorSeq === 'number' ? { afterSeq: floorSeq } : {}),
               networkUnreachable: outage.isOutage() ? true : null,
-            }).catch((error) => log(id, errorText(error)));
+            });
+            if (task) void task.catch((error) => log(id, errorText(error)));
           }
         },
         get: () => ({

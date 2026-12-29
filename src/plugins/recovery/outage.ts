@@ -61,15 +61,18 @@ export interface ReleasedFailure {
   memberId: string;
   replyId: string;
   turnId: string;
+  failedAt?: number;
+  reason?: string | null;
+  afterSeq?: number;
   /** Confirmed connectivity state when released: `true` offline, `false` online, `null` unknown (unprobed/aborted). */
   networkUnreachable?: boolean | null;
 }
 
-export type OutagePolicyMatch =
-  | { kind: 'wait'; policyId: string; maxRetries: number; maxWaitMs: number }
-  | { kind: 'dryrun'; policyId: string }
-  | { kind: 'relay' }
-  | { kind: 'none' };
+export interface WaitPolicy {
+  policyId: string;
+  maxRetries: number;
+  maxWaitMs: number;
+}
 
 export interface OutagePolicyHooks {
   onReleased(items: readonly ReleasedFailure[]): void;
@@ -80,7 +83,11 @@ export interface OutagePolicyHooks {
     item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
     canWait: (maxRetries: number, maxWaitMs: number) => boolean,
   ): boolean;
-  matchOutagePolicy(item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null }): OutagePolicyMatch;
+  /** Re-evaluate a pending outage item through the single policy evaluator (for policy changes and retryAll). */
+  decideWait(
+    item: { topicId: string; memberId: string; replyId: string; turnId: string; reason: string | null },
+    networkUnreachable: boolean | null,
+  ): WaitPolicy | undefined | Promise<WaitPolicy | undefined>;
 }
 
 export interface OutageController {
@@ -90,8 +97,12 @@ export interface OutageController {
   isOutage(): boolean;
   /** Whether connectivity probe endpoints are configured. */
   canProbe(): boolean;
+  /** Execution entry for a matched `wait_network_retry` policy: checks retry cap & max wait, enqueues into outage pending. */
+  enqueueWait(ref: ReleasedFailure, policy: WaitPolicy): boolean;
+  /** Record that outage recovery gave up on this failed attempt (not waiting). */
+  abandonAttempt(ref: { topicId: string; replyId: string; turnId: string }): void;
   /** Reconcile active outage queues when recovery policies change (live, no plugin reload). */
-  reconcilePolicies(): void;
+  reconcilePolicies(): Promise<void>;
   onTurnCompleted(replyId: string): void;
   onTurnFailed(turn: TurnRecord, message: Message | undefined, discardedReplyId?: string): void;
   restore(): void;
@@ -149,6 +160,7 @@ export function startOutage(
   let step = 0, poll: NodeJS.Timeout | undefined;
   let checking: { control: AbortController; task: Promise<boolean | null> } | undefined;
   let dispatching: { control: AbortController; task: Promise<void> } | undefined;
+  let reconcileSeq = 0;
   let stopped = false;
 
   const { db } = ctx.get('store');
@@ -190,10 +202,10 @@ export function startOutage(
   };
   const canWait = (item: Failure, maxRetries: number, maxWaitMs: number) =>
     (retryCounts.get(item.replyId) ?? 0) < maxRetries && !outageExpired(item, maxWaitMs);
-  const matchWait = (item: Failure): Extract<OutagePolicyMatch, { kind: 'wait' }> | undefined => {
+  const matchWait = async (item: Failure, networkUnreachable: boolean | null): Promise<WaitPolicy | undefined> => {
     if (!endpoints.length) return undefined;
-    const matched = hooks.matchOutagePolicy(item);
-    if (matched.kind !== 'wait') return undefined;
+    const matched = await hooks.decideWait(item, networkUnreachable);
+    if (!matched) return undefined;
     if (!canWait(item, matched.maxRetries, matched.maxWaitMs)) return undefined;
     return matched;
   };
@@ -283,8 +295,9 @@ export function startOutage(
     checking?.control.abort();
     checking = undefined;
   };
-  const toReleased = ({ topicId, memberId, replyId, turnId }: Failure, networkUnreachable?: boolean | null): ReleasedFailure => ({
-    topicId, memberId, replyId, turnId,
+  const toReleased = ({ topicId, memberId, replyId, turnId, failedAt, reason, afterSeq }: Failure, networkUnreachable?: boolean | null): ReleasedFailure => ({
+    topicId, memberId, replyId, turnId, failedAt, reason,
+    ...(afterSeq !== undefined ? { afterSeq } : {}),
     ...(networkUnreachable !== undefined ? { networkUnreachable } : {}),
   });
   const notifyReleased = (items: readonly ReleasedFailure[]) => {
@@ -361,7 +374,8 @@ export function startOutage(
           const reply = failedReply(item.replyId);
           const advanced = !!reply && floorAdvanced(reply, item.afterSeq);
           const valid = current(item);
-          const waitMatch = automatic ? matchWait(item) : undefined;
+          // Re-validate the matched wait policy as an offline failure (for which it was queued) before dispatching retry.
+          const waitMatch = automatic ? await matchWait(item, true) : undefined;
           let handedOff = false;
           if (valid && (!automatic || (!advanced && !!waitMatch))) {
             try {
@@ -402,35 +416,27 @@ export function startOutage(
       if (signal.aborted) return null;
       lastProbeAt = Date.now();
       const released: ReleasedFailure[] = [];
-      const enteredOutage: { replyId: string; turnId: string }[] = [];
-      // Reachable means this failure was not the network's: release it so inbox notices and auto-relay take over.
-      for (const item of candidates.values()) {
+      const batch = [...candidates.values()];
+      candidates.clear();
+      // Do not evaluate policies here with partial signals: release probed candidates with confirmed
+      // connectivity (`networkUnreachable = !reachable`) so the single policy evaluator decides once.
+      for (const item of batch) {
         if (reachable || !current(item)) {
           abandon(item);
           if (reachable) released.push(toReleased(item, false));
           continue;
         }
-        const waitMatch = matchWait(item);
-        if (!waitMatch) {
-          abandon(item);
-          released.push(toReleased(item, true));
-          continue;
-        }
-        if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
-        pending.set(item.replyId, item);
-        enteredOutage.push({ replyId: item.replyId, turnId: item.turnId });
+        released.push(toReleased(item, true));
       }
-      candidates.clear();
+      save();
       if (reachable) {
-        save();
         if (pending.size) background(retryAll(true));
         notifyReleased(released);
       } else {
-        outage = pending.size > 0;
-        if (outage) schedule(backoffMs[Math.min(step++, backoffMs.length - 1)]!);
-        persistPending();
-        for (const item of enteredOutage) hooks.onEnteredOutage?.(item.replyId, item.turnId);
         notifyReleased(released);
+        outage = pending.size > 0;
+        if (outage && !poll) schedule(backoffMs[Math.min(step++, backoffMs.length - 1)]!);
+        persistPending();
       }
       return reachable;
     }).finally(() => {
@@ -467,10 +473,9 @@ export function startOutage(
     save();
     notifyReleased(released);
   };
-  const dropIneligible = () => {
+  const dropIneligibleCandidates = () => {
     const released: ReleasedFailure[] = [];
     let droppedCandidates = false;
-    let droppedPending = false;
     for (const [replyId, item] of candidates) {
       if (needsProbe(item)) continue;
       candidates.delete(replyId);
@@ -478,18 +483,33 @@ export function startOutage(
       released.push(toReleased(item, outage ? true : null));
       droppedCandidates = true;
     }
-    for (const [replyId, item] of pending) {
-      if (matchWait(item)) continue;
+    return { droppedCandidates, released };
+  };
+  const dropIneligiblePending = async (seq: number) => {
+    const released: ReleasedFailure[] = [];
+    let droppedPending = false;
+    const wasOutage = outage;
+    for (const [replyId, item] of [...pending.entries()]) {
+      const keep = endpoints.length > 0 ? !!(await matchWait(item, wasOutage ? true : false)) : false;
+      if (stopped || seq !== reconcileSeq) return { droppedPending: false, released: [] as ReleasedFailure[] };
+      if (pending.get(replyId) !== item) continue;
+      if (keep) continue;
       pending.delete(replyId);
       abandon(item);
-      released.push(toReleased(item, outage ? true : false));
+      released.push(toReleased(item, wasOutage ? true : false));
       droppedPending = true;
     }
-    return { droppedCandidates, droppedPending, released };
+    return { droppedPending, released };
   };
-  const reconcileState = (probeChanged: boolean) => {
+  const reconcileState = async (probeChanged: boolean) => {
     if (stopped || home.checkOnly) return;
-    const { droppedCandidates, droppedPending, released } = dropIneligible();
+    const seq = ++reconcileSeq;
+    const cand = dropIneligibleCandidates();
+    const pend = await dropIneligiblePending(seq);
+    if (stopped || seq !== reconcileSeq) return;
+    const droppedCandidates = cand.droppedCandidates;
+    const droppedPending = pend.droppedPending;
+    const released = [...cand.released, ...pend.released];
     const activeDetect = detects();
     const needReset = probeChanged || !endpoints.length
       || ((!pending.size && !candidates.size) && (droppedPending || droppedCandidates || outage || !!poll));
@@ -522,7 +542,29 @@ export function startOutage(
     if (!probeChanged) return;
     endpoints = next.endpoints;
     timeoutMs = next.timeoutMs;
-    reconcileState(true);
+    if (!endpoints.length) {
+      reconcileSeq++;
+      // Clearing endpoints needs no async signal checks: drop immediately so config saves observe clean state.
+      const released: ReleasedFailure[] = [];
+      for (const item of candidates.values()) {
+        abandon(item);
+        released.push(toReleased(item, outage ? true : null));
+      }
+      candidates.clear();
+      const wasOutage = outage;
+      for (const item of pending.values()) {
+        abandon(item);
+        released.push(toReleased(item, wasOutage ? true : false));
+      }
+      pending.clear();
+      abortProbe();
+      clearPoll();
+      step = 0;
+      persistPending();
+      notifyReleased(released);
+      return;
+    }
+    background(reconcileState(true));
   };
   ctx.on('config.changed', ({ scope, key }) => {
     if (scope === 'plugin:recovery' && (!key || outageConfigKeys.has(key))) reconfigure();
@@ -591,12 +633,51 @@ export function startOutage(
     });
   }
 
+  const buildFailure = (ref: ReleasedFailure): Failure => {
+    const reply = failedReply(ref.replyId);
+    let afterSeq = ref.afterSeq;
+    if (afterSeq === undefined) {
+      const located = history.locate(ref.topicId, ref.replyId);
+      if (located.status === 'ok') afterSeq = located.floorSeq;
+      else if (reply && typeof reply.seq === 'number') afterSeq = reply.seq;
+    }
+    const failedAt = ref.failedAt ?? a2a.turns(ref.topicId, { turnId: ref.turnId })[0]?.endedAt ?? Date.now();
+    const reason = ref.reason !== undefined ? ref.reason : (reply?.terminal?.reason ?? null);
+    return {
+      topicId: ref.topicId, memberId: ref.memberId, replyId: ref.replyId, turnId: ref.turnId,
+      failedAt, reason,
+      ...(typeof afterSeq === 'number' ? { afterSeq } : {}),
+    };
+  };
+
   return {
     owns: (replyId) => pending.has(replyId) || candidates.has(replyId),
     isOutage: () => outage,
     canProbe: () => endpoints.length > 0,
+    enqueueWait(ref, policy) {
+      if (stopped || home.checkOnly) return false;
+      const item = buildFailure(ref);
+      if (!endpoints.length || !current(item) || !canWait(item, policy.maxRetries, policy.maxWaitMs)) {
+        abandon(item);
+        return false;
+      }
+      if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
+      pending.set(item.replyId, item);
+      outage = true;
+      if (!poll && !checking) schedule(backoffMs[Math.min(step++, backoffMs.length - 1)]!);
+      persistPending();
+      hooks.onEnteredOutage?.(item.replyId, item.turnId);
+      return true;
+    },
+    abandonAttempt(ref) {
+      if (stopped || home.checkOnly || pending.has(ref.replyId) || candidates.has(ref.replyId)) return;
+      abandon({
+        topicId: ref.topicId, memberId: '', replyId: ref.replyId, turnId: ref.turnId,
+        failedAt: Date.now(), reason: null,
+      });
+    },
     reconcilePolicies() {
-      reconcileState(false);
+      return reconcileState(false);
     },
     onTurnCompleted(replyId) {
       if (!stopped) forget(replyId, true);
@@ -614,18 +695,8 @@ export function startOutage(
         abandon(item);
         return;
       }
-      if (outage) {
-        const waitMatch = matchWait(item);
-        if (waitMatch) {
-          if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
-          pending.set(item.replyId, item);
-          persistPending();
-          hooks.onEnteredOutage?.(item.replyId, item.turnId);
-          return;
-        }
-        abandon(item);
-        return;
-      }
+      // When already in confirmed outage, skip probing: the single policy evaluator runs right away with networkUnreachable=true.
+      if (outage) return;
       if (needsProbe(item)) {
         candidates.set(item.replyId, item);
         save();
@@ -636,11 +707,29 @@ export function startOutage(
     },
     restore() {
       prune();
-      const { released } = dropIneligible();
+      if (pending.size && !endpoints.length) {
+        const wasOutage = outage;
+        const released = [...pending.values()].map((item) => {
+          abandon(item);
+          return toReleased(item, wasOutage ? true : false);
+        });
+        pending.clear();
+        persistPending();
+        notifyReleased(released);
+        return;
+      }
       if (pending.size) {
         if (outage) schedule(Math.min(1000, backoffMs[0]!));
-        else background(retryAll(true));
-      } else if (candidates.size) background(check());
+        if (saved.items.length || saved.candidates?.length || saved.outage) persistPending();
+        background(reconcileState(false).then(() => {
+          if (stopped) return;
+          if (pending.size && !outage) background(retryAll(true));
+          else if (!pending.size && candidates.size && !dispatching) background(check());
+        }));
+        return;
+      }
+      const { released } = dropIneligibleCandidates();
+      if (candidates.size) background(check());
       if (saved.items.length || saved.candidates?.length || saved.outage) persistPending();
       notifyReleased(released);
     },
