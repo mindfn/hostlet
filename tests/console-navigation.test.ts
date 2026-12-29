@@ -27710,17 +27710,52 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
   assert.equal(vm2.activeTabId, 2, 'unpinned spectator follows new active Agent tab');
   assert.equal(vm2.isEphemeral, true, 'ephemeral notice & open-in-normal-tab action exposed');
 
-  // 4. User manually selects tab 1 -> pins focus; subsequent Agent activity on tab 2 must NOT steal screen and shows agentDot on tab 2!
+  // 3b. Unpinned user closes workbench (or switches to another panel) -> Agent switches back to tab 1 -> panel stays hidden & badge lights up -> reopening preview from workbench entry (A.wsTool) lands straight on Agent tab 1 and clears badge!
+  nav.run(`
+    navTabs('panel').open = false;
+    __pushState({
+      revision: 31, dockedTabId: null, activeAgentTabs: { top_a: 1 },
+      tabs: [
+        { tabId: 1, topicId: 'top_a', url: 'https://a.example/step2', title: 'Agent A', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 2500 },
+        { tabId: 2, topicId: 'top_a', url: 'https://b.example/', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 2000 },
+      ],
+    });
+  `);
+  assert.equal(nav.run('hlViewOpen("preview")'), false, 'background Agent tab switch must keep workbench closed');
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), true, 'preview workbench entry badge lights up while closed');
+  nav.run("A.wsTool({ k: 'preview' })");
+  assert.equal(nav.run('hlViewOpen("preview")'), true);
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 1, 'reopening unpinned preview from workbench entry must land on current active Agent tab 1');
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), false, 'badge clears after landing on current Agent tab');
+  // Switch back to tab 2 unpinned (Agent moves to tab 2 again) before step 4 tests manual pinning.
+  nav.run(`
+    __pushState({
+      revision: 32, dockedTabId: null, activeAgentTabs: { top_a: 2 },
+      tabs: [
+        { tabId: 1, topicId: 'top_a', url: 'https://a.example/step2', title: 'Agent A', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 2500 },
+        { tabId: 2, topicId: 'top_a', url: 'https://b.example/', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 2600 },
+      ],
+    });
+  `);
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 2);
+
+  // 4. User manually selects tab 1 -> pins focus; subsequent Agent activity on tab 2 must NOT steal screen and shows agentDot on tab 2, INCLUDING after closing and reopening preview from workbench entry!
   nav.run("A['plugin:works/hlPreviewSelectTab']({ tabId: 1 })");
-  nav.run(`__pushState({
-    revision: 4, dockedTabId: 1, activeAgentTabs: { top_a: 2 },
-    tabs: [
-      { tabId: 1, topicId: 'top_a', url: 'https://a.example/', title: 'Human Pick', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: true, ephemeral: false, mode: 'docked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 1000 },
-      { tabId: 2, topicId: 'top_a', url: 'https://b.example/step2', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 3000 },
-    ],
-  })`);
+  nav.run(`
+    navTabs('panel').open = false;
+    __pushState({
+      revision: 4, dockedTabId: 1, activeAgentTabs: { top_a: 2 },
+      tabs: [
+        { tabId: 1, topicId: 'top_a', url: 'https://a.example/', title: 'Human Pick', loading: false, canGoBack: false, canGoForward: false, origin: 'agent', adoptedByHuman: true, ephemeral: false, mode: 'docked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 1000 },
+        { tabId: 2, topicId: 'top_a', url: 'https://b.example/step2', title: 'Agent B', loading: false, canGoBack: true, canGoForward: false, origin: 'agent', adoptedByHuman: false, ephemeral: true, mode: 'parked', devToolsOpen: false, activeAgent: true, lastAgentActivityAt: 3000 },
+      ],
+    });
+  `);
+  assert.equal(nav.run('hlViewOpen("preview")'), false, 'pinned hidden panel must stay hidden on background Agent activity');
+  assert.equal(nav.run("!!VIEW_ENTRIES.get('preview').badge?.()"), true);
+  nav.run("A.wsTool({ k: 'preview' })");
   const vmPinned = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string);
-  assert.equal(vmPinned.activeTabId, 1, 'pinned user selection must NOT be stolen by Agent activity');
+  assert.equal(vmPinned.activeTabId, 1, 'pinned user selection must NOT be stolen by Agent activity even after closing and reopening preview');
   assert.equal(vmPinned.desktopTabs.find((t: { tabId: number }) => t.tabId === 2).agentDot, true, 'inactive Agent tab shows live activity dot');
 
   // 4b. Popped-out tab shows dock-back notice instead of nativeViewport; clicking open-in-normal-tab calls shell IPC.

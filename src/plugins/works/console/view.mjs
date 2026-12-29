@@ -999,8 +999,6 @@ export default function (ui) {
   const selectedTabByTopic = new Map();
   const humanPinnedByTopic = new Map();
   const lastSeenAgentActByTopic = new Map();
-  const lastKnownAgentTabByTopic = new Map();
-  const lastKnownAgentActByTopic = new Map();
   let pendingDesktopFocus = null;
   let unsubDesktopState = null;
   let unsubDesktopFocus = null;
@@ -1020,17 +1018,19 @@ export default function (ui) {
 
   function resolveDesktopSelection(topicId, topicTabs) {
     const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
+    const hasTab = function (id) { return id != null && topicTabs.some(function (t) { return t.tabId === id; }); };
     let selectedId = selectedTabByTopic.get(topicId) ?? null;
-    if (selectedId != null && !topicTabs.some(function (t) { return t.tabId === selectedId; })) {
+    if (selectedId != null && !hasTab(selectedId)) {
       selectedId = null;
       selectedTabByTopic.delete(topicId);
       humanPinnedByTopic.delete(topicId);
     }
-    if (selectedId == null && topicTabs.length > 0) {
-      const preferred = (activeAgentTabId != null && topicTabs.find(function (t) { return t.tabId === activeAgentTabId; }))
-        || topicTabs[topicTabs.length - 1];
-      selectedId = preferred ? preferred.tabId : null;
-      if (selectedId != null) selectedTabByTopic.set(topicId, selectedId);
+    if (!humanPinnedByTopic.get(topicId) && hasTab(activeAgentTabId)) {
+      selectedId = activeAgentTabId;
+      selectedTabByTopic.set(topicId, selectedId);
+    } else if (selectedId == null && topicTabs.length > 0) {
+      selectedId = topicTabs[topicTabs.length - 1].tabId;
+      selectedTabByTopic.set(topicId, selectedId);
     }
     return { selectedId, activeAgentTabId };
   }
@@ -1067,26 +1067,11 @@ export default function (ui) {
     const topicId = ui.topic()?.id;
     if (topicId) {
       const topicTabs = desktopTabsForTopic(topicId);
-      const activeAgentTabId = desktopSnapshot.activeAgentTabs?.[topicId] ?? null;
-      const maxAct = desktopMaxAgentActivity(topicTabs);
-      const prevAgentTab = lastKnownAgentTabByTopic.get(topicId) ?? null;
-      const prevAgentAct = lastKnownAgentActByTopic.get(topicId) || 0;
-      const agentMoved = activeAgentTabId != null && (activeAgentTabId !== prevAgentTab || maxAct > prevAgentAct);
-      lastKnownAgentTabByTopic.set(topicId, activeAgentTabId);
-      lastKnownAgentActByTopic.set(topicId, maxAct);
-
-      const previewVisible = ui.route().route === 'chat' && ui.viewOpen(PREVIEW_VIEW_ID);
-      if (previewVisible) {
+      /* Always reconcile selection without stealing panel focus; unpinned topics track activeAgentTabId so reopening preview lands on it immediately. */
+      resolveDesktopSelection(topicId, topicTabs);
+      if (ui.route().route === 'chat' && ui.viewOpen(PREVIEW_VIEW_ID)) {
+        const maxAct = desktopMaxAgentActivity(topicTabs);
         if (maxAct > (lastSeenAgentActByTopic.get(topicId) || 0)) lastSeenAgentActByTopic.set(topicId, maxAct);
-        const { selectedId } = resolveDesktopSelection(topicId, topicTabs);
-        if (agentMoved && !humanPinnedByTopic.get(topicId) && topicTabs.some(function (t) { return t.tabId === activeAgentTabId; })) {
-          selectedTabByTopic.set(topicId, activeAgentTabId);
-        } else if (selectedId == null && activeAgentTabId != null && topicTabs.some(function (t) { return t.tabId === activeAgentTabId; })) {
-          selectedTabByTopic.set(topicId, activeAgentTabId);
-        }
-      } else {
-        /* Workbench closed or showing another panel: never steal panel focus; keep fallback selection ready. */
-        resolveDesktopSelection(topicId, topicTabs);
       }
     }
     previewVer.touch(PREVIEW_VIEW_ID);
@@ -1584,7 +1569,7 @@ export default function (ui) {
       if (pendingDesktopFocus && pendingDesktopFocus.topicId === nextId) {
         const focus = pendingDesktopFocus;
         pendingDesktopFocus = null;
-        selectedTabByTopic.set(nextId, focus.tabId);
+        pinHumanSelection(nextId, focus.tabId);
         previewVer.touch(PREVIEW_VIEW_ID);
         desktopBrowserVer.touch('state');
         if (ui.viewOpen(PREVIEW_VIEW_ID)) ui.render([]);
