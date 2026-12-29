@@ -172,16 +172,23 @@ export function createBrowserPool({
     bridge?.onTabDetached(entry, sid, tid);
   }
 
-  function removeFromPark(entry) {
-    if (!entry.view || !parkWindow || parkWindow.isDestroyed()) return;
-    try { parkWindow.contentView.removeChildView(entry.view); } catch {}
+  function removeFromContainer(entry) {
+    if (!entry.view) return;
+    if (entry.containerWindow && !entry.containerWindow.isDestroyed()) {
+      try { entry.containerWindow.contentView.removeChildView(entry.view); } catch {}
+    }
+    entry.containerWindow = null;
+    if (parkWindow && !parkWindow.isDestroyed()) {
+      try { parkWindow.contentView.removeChildView(entry.view); } catch {}
+    }
   }
 
   function parkEntry(entry) {
     if (!entry.view) return;
     const park = ensureParkWindow();
-    removeFromPark(entry);
+    removeFromContainer(entry);
     park.contentView.addChildView(entry.view);
+    entry.containerWindow = park;
     entry.view.setBounds({ x: 0, y: 0, width: 1280, height: 800 });
     entry.mode = 'parked';
   }
@@ -198,13 +205,20 @@ export function createBrowserPool({
       if (!isAllowedPageUrl(url)) event.preventDefault();
     });
 
-    wc.on('before-input-event', (_event, input) => {
+    const noteHumanInput = () => {
       if (entry.mode === 'parked' || entry.cdpInputInFlight > 0) return;
-      if (input.type === 'mouseDown' || input.type === 'keyDown') {
-        entry.lastHumanInputAt = Date.now();
-        // Ephemeral (isolatedContext: true) tabs are NEVER adopted for persistent retention.
-        if (!entry.ephemeral) entry.adoptedByHuman = true;
-      }
+      entry.lastHumanInputAt = Date.now();
+      // Ephemeral (isolatedContext: true) tabs are NEVER adopted for persistent retention.
+      if (!entry.ephemeral) entry.adoptedByHuman = true;
+    };
+
+    // Electron delivers keyboard events on `before-input-event` and mouse events on `before-mouse-event`.
+    wc.on('before-mouse-event', (_event, mouse) => {
+      if (mouse?.type === 'mouseDown') noteHumanInput();
+    });
+
+    wc.on('before-input-event', (_event, input) => {
+      if (input?.type === 'keyDown') noteHumanInput();
     });
 
     wc.setWindowOpenHandler(({ url }) => {
@@ -337,6 +351,7 @@ export function createBrowserPool({
       adoptedByHuman: !ephemeral && origin === 'human',
       popupOf: null,
       mode,
+      containerWindow: null,
       cdpInputInFlight: 0,
       lastHumanInputAt: 0,
       debuggerWired: false,
@@ -352,7 +367,7 @@ export function createBrowserPool({
 
   function closeTab(entry) {
     if (!entry) return;
-    removeFromPark(entry);
+    removeFromContainer(entry);
     detachEntry(entry);
     entries.delete(entry.tabId);
     if (entry.popupWin && !entry.popupWin.isDestroyed()) {
@@ -543,6 +558,24 @@ export function createBrowserPool({
     return true;
   }
 
+  function attachViewToHostWindow(tabId, hostWindow, bounds = { x: 0, y: 0, width: 1280, height: 800 }, mode = 'docked') {
+    const entry = entries.get(tabId);
+    if (!entry?.view || !hostWindow || hostWindow.isDestroyed()) return false;
+    removeFromContainer(entry);
+    hostWindow.contentView.addChildView(entry.view);
+    entry.containerWindow = hostWindow;
+    entry.view.setBounds(bounds);
+    entry.mode = mode;
+    return true;
+  }
+
+  function parkTab(tabId) {
+    const entry = entries.get(tabId);
+    if (!entry?.view) return false;
+    parkEntry(entry);
+    return true;
+  }
+
   function dispose() {
     for (const ctxId of [...ephemerals.keys()]) disposeSingleEphemeral(ctxId);
     if (standaloneWindow && !standaloneWindow.isDestroyed()) standaloneWindow.close();
@@ -637,6 +670,8 @@ export function createBrowserPool({
     handleToolbarCommand,
     getStandaloneRefs,
     markHumanInteraction,
+    attachViewToHostWindow,
+    parkTab,
     getEntry(tabId) { return entries.get(tabId) ?? null; },
     dispose,
   };

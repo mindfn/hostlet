@@ -484,7 +484,7 @@ async function smoke() {
   result.otherHost = (await forward(new Request('hostlet://other/api/openapi.json'))).status;
   // Built-in browser pool & private CDP bridge security gate (runs while standalone window is open to check non-topic isolation).
   const { smokeBrowserBridge } = await import('./smoke-browser.mjs');
-  result.browserBridge = await smokeBrowserBridge({ bridge: browserBridge, pool: browserPool, key: BROWSER_KEY, session, downloadTelemetry });
+  result.browserBridge = await smokeBrowserBridge({ BaseWindow, bridge: browserBridge, pool: browserPool, key: BROWSER_KEY, session, downloadTelemetry });
   // Closing the built-in browser destroys its pages.
   const pages = [browserPage, browserBar];
   browserWindow?.close();

@@ -308,17 +308,14 @@ export function canonicalPath(rawPath) {
   }
 }
 
-export function insideFileRoot(targetPath, rootPath, { platform = process.platform } = {}) {
+export function insideFileRoot(targetPath, rootPath) {
   const canonTarget = canonicalPath(targetPath);
   const canonRoot = canonicalPath(rootPath);
-  const fold = platform === 'win32' || platform === 'darwin';
-  const r = fold ? canonRoot.toLowerCase() : canonRoot;
-  const t = fold ? canonTarget.toLowerCase() : canonTarget;
-  const rel = relative(r, t);
+  const rel = relative(canonRoot, canonTarget);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
 }
 
-export function validatePathsInRoots(paths, roots, { platform = process.platform } = {}) {
+export function validatePathsInRoots(paths, roots) {
   if (!Array.isArray(roots) || roots.length === 0) {
     return { ok: false, error: 'File operation requires an active call lease with authorized roots' };
   }
@@ -352,7 +349,7 @@ export function validatePathsInRoots(paths, roots, { platform = process.platform
     } catch (error) {
       return { ok: false, error: `Cannot resolve file path: ${error instanceof Error ? error.message : String(error)}` };
     }
-    const allowed = canonRoots.some((root) => insideFileRoot(canonTarget, root, { platform }));
+    const allowed = canonRoots.some((root) => insideFileRoot(canonTarget, root));
     if (!allowed) {
       return { ok: false, error: `File path is outside authorized topic roots: ${raw}` };
     }
@@ -382,12 +379,12 @@ export function sanitizeDownloadFilename(suggested) {
  * Compute a safe destination inside `<roots[0]>/tmp/browser/` for an unambiguously attributed
  * Agent download, ensuring no symlink or filename traversal can escape `roots[0]`.
  */
-export function resolveAgentDownloadPath(roots, suggestedFilename, { exists = existsSync, platform = process.platform } = {}) {
-  const rootCheck = validatePathsInRoots([], roots, { platform });
+export function resolveAgentDownloadPath(roots, suggestedFilename, { exists = existsSync } = {}) {
+  const rootCheck = validatePathsInRoots([], roots);
   if (!rootCheck.ok) return rootCheck;
   const topicRoot = canonicalPath(roots[0]);
   const dir = join(topicRoot, 'tmp', 'browser');
-  const dirCheck = validatePathsInRoots([dir], [topicRoot], { platform });
+  const dirCheck = validatePathsInRoots([dir], [topicRoot]);
   if (!dirCheck.ok) return { ok: false, error: 'Download directory resolves outside topic root' };
   const safeName = sanitizeDownloadFilename(suggestedFilename);
   const ext = extname(safeName);
@@ -396,7 +393,7 @@ export function resolveAgentDownloadPath(roots, suggestedFilename, { exists = ex
   for (let i = 1; exists(candidate) && i < 10_000; i++) {
     candidate = join(dir, `${stem}-${i}${ext}`);
   }
-  const finalCheck = validatePathsInRoots([candidate], [topicRoot], { platform });
+  const finalCheck = validatePathsInRoots([candidate], [topicRoot]);
   if (!finalCheck.ok) return { ok: false, error: 'Download destination resolves outside topic root' };
   return { ok: true, dir: dirCheck.paths[0], path: finalCheck.paths[0] };
 }
@@ -464,7 +461,7 @@ export function cdpCookieToElectron(cookie) {
   return details;
 }
 
-export function validateRootCommand(method, params = {}, { activeRoots = null, platform = process.platform } = {}) {
+export function validateRootCommand(method, params = {}, { activeRoots = null } = {}) {
   if (typeof method !== 'string' || !ROOT_COMMAND_ALLOWLIST.has(method)) {
     return { ok: false, error: `Disallowed root CDP command: ${String(method)}` };
   }
@@ -480,7 +477,7 @@ export function validateRootCommand(method, params = {}, { activeRoots = null, p
       return { ok: false, error: `Unsupported download behavior: ${String(behavior)}` };
     }
     if (params?.downloadPath !== undefined && params?.downloadPath !== '') {
-      const checked = validatePathsInRoots([params.downloadPath], activeRoots, { platform });
+      const checked = validatePathsInRoots([params.downloadPath], activeRoots);
       if (!checked.ok) return checked;
     }
   }
@@ -501,7 +498,6 @@ export function validateTabCommand(method, params = {}, {
   activeRoots = null,
   isMainTabSession = true,
   isRegisteredChildSession = () => false,
-  platform = process.platform,
 } = {}) {
   if (typeof method !== 'string' || !TAB_COMMAND_ALLOWLIST.has(method)) {
     return { ok: false, error: `Disallowed tab CDP command: ${String(method)}` };
@@ -517,7 +513,7 @@ export function validateTabCommand(method, params = {}, {
       return { ok: false, error: `Unsupported download behavior: ${String(behavior)}` };
     }
     if (params?.downloadPath !== undefined && params?.downloadPath !== '') {
-      const checked = validatePathsInRoots([params.downloadPath], activeRoots, { platform });
+      const checked = validatePathsInRoots([params.downloadPath], activeRoots);
       if (!checked.ok) return checked;
     }
   }
@@ -526,9 +522,11 @@ export function validateTabCommand(method, params = {}, {
       return { ok: false, error: 'DOM.setFileInputFiles requires a files array' };
     }
     if (params.files.length > 0) {
-      const checked = validatePathsInRoots(params.files, activeRoots, { platform });
+      const checked = validatePathsInRoots(params.files, activeRoots);
       if (!checked.ok) return checked;
+      return { ok: true, sanitizedParams: { ...params, files: checked.paths } };
     }
+    return { ok: true, sanitizedParams: { ...params, files: [] } };
   }
   if (method === 'Fetch.continueRequest') {
     if (params?.url !== undefined && (typeof params.url !== 'string' || !isAllowedSubresourceUrl(params.url))) {

@@ -2,7 +2,7 @@
 // Enforces constant-time 32B key auth, per-connection topicId binding, per-call file-root leases,
 // exact per-method / per-event allowlists, partition-scoped cookie routing and download attribution.
 import { timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { dirname } from 'node:path';
 import {
@@ -41,8 +41,10 @@ async function prepareEndpoint(socketPath, platform) {
   const dir = dirname(socketPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
-  if (existsSync(socketPath)) {
-    if (!statSync(socketPath).isSocket()) {
+  let st = null;
+  try { st = lstatSync(socketPath); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  if (st) {
+    if (!st.isSocket()) {
       throw new Error(`${socketPath} exists and is not a socket`);
     }
     if (await socketAnswers(socketPath)) {
@@ -65,10 +67,10 @@ export function createCdpBridge({
   if (typeof socketPath !== 'string' || !socketPath) throw new Error('createCdpBridge requires socketPath');
 
   let server = null;
+  let ownsSocketPath = false;
+  let ownedSocketIno = null;
   let nextConnId = 1;
-  const connections = new Map(); // connId -> state
-  /** Active tool-call authorization leases: callId -> { callId, topicId, tabId, roots, connId, startedAt, timer } */
-  const callLeases = new Map();
+  const connections = new Map(); // connId -> state (owns state.callLeases)
   /** Per-topic download deny flags set via Browser/Page.setDownloadBehavior */
   const downloadDeniedTopics = new Set();
 
@@ -77,39 +79,49 @@ export function createCdpBridge({
     state.socket.write(`${JSON.stringify(payload)}\n`);
   }
 
-  function revokeLease(callId) {
-    const lease = callLeases.get(callId);
+  function revokeLeaseOnConn(state, callId) {
+    const lease = state?.callLeases?.get(callId);
     if (!lease) return false;
     clearTimeout(lease.timer);
-    callLeases.delete(callId);
+    state.callLeases.delete(callId);
     return true;
   }
 
-  function revokeLeasesForConn(connId) {
-    for (const [callId, lease] of callLeases) {
-      if (lease.connId === connId) revokeLease(callId);
-    }
+  function revokeAllLeasesOnConn(state) {
+    if (!state?.callLeases) return;
+    for (const callId of [...state.callLeases.keys()]) revokeLeaseOnConn(state, callId);
   }
 
-  function matchingLeases(topicId, tabId = null, preferredConnId = null) {
+  function matchingLeasesOnConn(state, tabId = null) {
+    if (!state?.topicId || !state.callLeases) return [];
+    const own = [];
+    for (const lease of state.callLeases.values()) {
+      if (lease.topicId !== state.topicId) continue;
+      if (tabId != null && lease.tabId != null && lease.tabId !== tabId) continue;
+      own.push(lease);
+    }
+    return own;
+  }
+
+  function matchingLeasesAcrossConns(topicId, tabId = null) {
     if (!topicId) return [];
     const all = [];
-    for (const lease of callLeases.values()) {
-      if (lease.topicId !== topicId) continue;
-      if (tabId != null && lease.tabId != null && lease.tabId !== tabId) continue;
-      all.push(lease);
-    }
-    if (preferredConnId != null) {
-      const own = all.filter((l) => l.connId === preferredConnId);
-      if (own.length > 0) return own;
+    for (const state of connections.values()) {
+      if (state.closed || state.role !== 'cdp' || state.topicId !== topicId) continue;
+      for (const lease of state.callLeases.values()) {
+        if (lease.topicId !== topicId) continue;
+        if (tabId != null && lease.tabId != null && lease.tabId !== tabId) continue;
+        all.push(lease);
+      }
     }
     return all;
   }
 
+  /** File operations on a CDP connection may ONLY use a single unambiguous lease owned by that same connection. */
   function getActiveRootsForCommand(state, entry = null) {
-    const leases = matchingLeases(state.topicId, entry?.tabId ?? null, state.id);
-    if (leases.length !== 1) return null;
-    return leases[0].roots;
+    const own = matchingLeasesOnConn(state, entry?.tabId ?? null);
+    if (own.length !== 1) return null;
+    return own[0].roots;
   }
 
   /**
@@ -123,7 +135,7 @@ export function createCdpBridge({
     if (downloadDeniedTopics.has(entry.topicId)) {
       return { attributed: false, reason: 'download-denied', deny: true };
     }
-    const leases = matchingLeases(entry.topicId, entry.tabId);
+    const leases = matchingLeasesAcrossConns(entry.topicId, entry.tabId);
     if (leases.length === 0) return { attributed: false, reason: 'no-active-call' };
     if (leases.length > 1) return { attributed: false, reason: 'competing-calls' };
     const [lease] = leases;
@@ -233,7 +245,7 @@ export function createCdpBridge({
 
   async function handleRootCommand(state, method, params = {}) {
     const activeRoots = getActiveRootsForCommand(state, null);
-    const check = validateRootCommand(method, params, { activeRoots, platform });
+    const check = validateRootCommand(method, params, { activeRoots });
     if (!check.ok) throw new Error(check.error);
 
     switch (method) {
@@ -374,9 +386,10 @@ export function createCdpBridge({
       activeRoots,
       isMainTabSession: !childSessionId,
       isRegisteredChildSession: (sid) => !!entry.childSessions?.has(sid),
-      platform,
     });
     if (!check.ok) throw new Error(check.error);
+
+    const forwardedParams = check.sanitizedParams ?? params;
 
     if (method === 'Target.getTargetInfo') {
       if (!childSessionId) return { targetInfo: entry.targetInfo };
@@ -393,7 +406,7 @@ export function createCdpBridge({
     }
 
     if (method === 'Page.setDownloadBehavior') {
-      if (params.behavior === 'deny') downloadDeniedTopics.add(state.topicId);
+      if (forwardedParams.behavior === 'deny') downloadDeniedTopics.add(state.topicId);
       else downloadDeniedTopics.delete(state.topicId);
       return {};
     }
@@ -403,7 +416,7 @@ export function createCdpBridge({
       return {};
     }
 
-    return await pool.sendTabCommand(entry, method, params, childSessionId);
+    return await pool.sendTabCommand(entry, method, forwardedParams, childSessionId);
   }
 
   async function handleControlOp(state, op, args = {}) {
@@ -418,35 +431,36 @@ export function createCdpBridge({
         return { ok: true, role: state.role, topicId: state.topicId };
 
       case 'call.begin': {
+        if (state.role !== 'cdp' || !state.topicId) {
+          throw new Error('call.begin is only allowed on a topic-bound CDP connection');
+        }
         const callId = typeof args.callId === 'string' && args.callId ? args.callId : null;
         if (!callId) throw new Error('call.begin requires callId');
-        if (!topicId) throw new Error('call.begin requires topicId');
         if (!Array.isArray(args.roots) || args.roots.length === 0 || !args.roots.every((r) => typeof r === 'string' && r)) {
           throw new Error('call.begin requires non-empty roots array');
         }
         const tabId = args.tabId != null ? args.tabId : null;
-        revokeLease(callId);
+        revokeLeaseOnConn(state, callId);
         const lease = {
           callId,
-          topicId,
+          topicId: state.topicId,
           tabId,
           roots: [...args.roots],
           connId: state.id,
           startedAt: Date.now(),
-          timer: setTimeout(() => revokeLease(callId), callLeaseTtlMs),
+          timer: setTimeout(() => revokeLeaseOnConn(state, callId), callLeaseTtlMs),
         };
         lease.timer.unref?.();
-        callLeases.set(callId, lease);
-        return { ok: true, callId, topicId };
+        state.callLeases.set(callId, lease);
+        return { ok: true, callId, topicId: state.topicId };
       }
 
       case 'call.end': {
-        const callId = typeof args.callId === 'string' ? args.callId : '';
-        const existing = callLeases.get(callId);
-        if (existing && state.role === 'cdp' && existing.topicId !== state.topicId) {
-          throw new Error('Cannot end call lease of another topic');
+        if (state.role !== 'cdp' || !state.topicId) {
+          throw new Error('call.end is only allowed on a topic-bound CDP connection');
         }
-        return { ok: revokeLease(callId) };
+        const callId = typeof args.callId === 'string' ? args.callId : '';
+        return { ok: revokeLeaseOnConn(state, callId) };
       }
 
       case 'listTabs': {
@@ -563,6 +577,7 @@ export function createCdpBridge({
         topicId: null,
         autoAttach: false,
         attachedSessions: new Set(),
+        callLeases: new Map(),
         closed: false,
         buf: '',
         authTimer: setTimeout(() => {
@@ -600,7 +615,7 @@ export function createCdpBridge({
         state.closed = true;
         clearTimeout(state.authTimer);
         connections.delete(state.id);
-        revokeLeasesForConn(state.id);
+        revokeAllLeasesOnConn(state);
         void Promise.resolve(pool.disposeEphemeralsByOwner?.(state.id)).catch(() => {});
       };
       sock.once('close', cleanup);
@@ -608,10 +623,15 @@ export function createCdpBridge({
     });
 
     await new Promise((resolve, reject) => {
-      server.once('error', reject);
+      server.once('error', (err) => {
+        server = null;
+        reject(err);
+      });
       server.listen(socketPath, () => {
+        ownsSocketPath = true;
         if (platform !== 'win32') {
           try { chmodSync(socketPath, 0o600); } catch {}
+          try { ownedSocketIno = statSync(socketPath).ino; } catch { ownedSocketIno = null; }
         }
         resolve();
       });
@@ -621,10 +641,14 @@ export function createCdpBridge({
   }
 
   async function close() {
-    for (const leaseId of [...callLeases.keys()]) revokeLease(leaseId);
+    const shouldUnlink = ownsSocketPath;
+    const expectedIno = ownedSocketIno;
+    ownsSocketPath = false;
+    ownedSocketIno = null;
     for (const state of [...connections.values()]) {
       state.closed = true;
       clearTimeout(state.authTimer);
+      revokeAllLeasesOnConn(state);
       try { state.socket.destroy(); } catch {}
     }
     connections.clear();
@@ -633,8 +657,13 @@ export function createCdpBridge({
       server = null;
       await new Promise((resolve) => s.close(() => resolve()));
     }
-    if (platform !== 'win32' && existsSync(socketPath)) {
-      try { rmSync(socketPath, { force: true }); } catch {}
+    if (platform !== 'win32' && shouldUnlink) {
+      try {
+        const st = lstatSync(socketPath);
+        if (st.isSocket() && (expectedIno == null || st.ino === expectedIno)) {
+          rmSync(socketPath, { force: true });
+        }
+      } catch {}
     }
   }
 

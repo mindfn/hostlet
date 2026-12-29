@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 // @ts-expect-error The desktop shell is plain JavaScript without types.
+import { createBrowserPool } from '../packages/desktop/browser-pool.mjs';
+// @ts-expect-error The desktop shell is plain JavaScript without types.
 import { createCdpBridge } from '../packages/desktop/cdp-bridge.mjs';
 import {
+  canonicalPath,
   cdpCookieToElectron,
   CONTROL_OP_ALLOWLIST,
   electronCookieToCdp,
@@ -446,6 +450,19 @@ test('file root containment blocks traversal, symlink escapes and sanitizes down
   assert.equal(validatePathsInRoots([join(topicDir, '..', 'outside', 'secret.txt')], [topicDir]).ok, false);
   assert.equal(validatePathsInRoots([`${insideFile}\0.png`], [topicDir]).ok, false);
 
+  // Distinct-case directories must NOT be blindly case-folded (protects case-sensitive APFS/Linux volumes).
+  const caseRoot = join(scratch, 'CaseTopic');
+  const caseOther = join(scratch, 'casetopic', 'secret.txt');
+  assert.equal(insideFileRoot(caseOther, caseRoot), false);
+  // Real canonicalization still matches an actual path on the mounted volume (e.g. Case-Insensitive APFS).
+  const canonicalInside = canonicalPath(insideFile);
+  const uploadCheck = validateTabCommand('DOM.setFileInputFiles', {
+    nodeId: 1,
+    files: [join(topicDir, '.', 'ok.txt')],
+  }, { activeRoots: [topicDir] });
+  assert.equal(uploadCheck.ok, true);
+  assert.deepEqual(uploadCheck.sanitizedParams?.files, [canonicalInside]);
+
   // Symlink inside topicDir pointing outside MUST be rejected (skip on Windows if unprivileged symlink fails).
   const linkPath = join(topicDir, 'escape-link.txt');
   let symlinkCreated = false;
@@ -577,7 +594,7 @@ test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering,
   await clientA.cdp('Runtime.evaluate', { expression: '1+1' }, 'good-iframe');
   await assert.rejects(() => clientA.cdp('Target.getTargets', {}, 'good-iframe'), /Disallowed tab CDP command/);
 
-  // 4. Call lease (`call.begin` / `call.end`) governs file upload & download paths.
+  // 4. Call lease (`call.begin` / `call.end`) is strictly scoped to its owning connection & forwards canonicalized paths.
   await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA), /active call lease/i);
   await assert.rejects(() => clientA.cdp('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: topicADir }), /active call lease/i);
 
@@ -585,8 +602,35 @@ test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering,
   const leaseRes = await clientA.control('call.begin', { callId: 'c1', topicId: 'top_b', tabId: tabA.tabId, roots: [topicADir] }) as { topicId: string };
   assert.equal(leaseRes.topicId, 'top_a');
 
+  // A second concurrent CDP connection on the SAME topic (`top_a`) must NOT borrow, overwrite or end clientA's lease!
+  const clientAOther = await connectBridge(socketPath);
+  suite.after(() => clientAOther.close());
+  await clientAOther.auth({ key, role: 'cdp', topicId: 'top_a' });
+  await assert.rejects(
+    () => clientAOther.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA),
+    /active call lease/i,
+  );
+  await assert.rejects(
+    () => clientAOther.cdp('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: topicADir }),
+    /active call lease/i,
+  );
+  // clientAOther ending the same callId ('c1') must NOT touch clientA's lease.
+  assert.deepEqual(await clientAOther.control('call.end', { callId: 'c1' }), { ok: false });
+
+  // clientAOther starting a lease with the SAME callId ('c1') creates its own lease and triggers competing-calls on download!
+  await clientAOther.control('call.begin', { callId: 'c1', tabId: tabA.tabId, roots: [topicADir] });
+  assert.equal(bridge.resolveDownloadAttribution(tabA).reason, 'competing-calls');
+  assert.deepEqual(await clientAOther.control('call.end', { callId: 'c1' }), { ok: true });
+  // After clientAOther ends its own 'c1', clientA's 'c1' is STILL intact!
+  assert.equal(bridge.resolveDownloadAttribution(tabA).attributed, true);
+
   await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [outsideFile] }, sidA), /outside authorized topic roots/i);
-  await clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA);
+  const unnormalizedInside = join(topicADir, '..', 'topic-a', 'upload.txt');
+  const cmdsBefore = pool.sentTabCommands.length;
+  await clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [unnormalizedInside] }, sidA);
+  const forwardedUpload = pool.sentTabCommands.slice(cmdsBefore).find((c) => c.method === 'DOM.setFileInputFiles');
+  assert.ok(forwardedUpload);
+  assert.deepEqual(forwardedUpload.params.files, [canonicalPath(allowedFile)]);
   await clientA.cdp('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: topicADir }, sidA);
 
   // 5. Download attribution: unambiguous -> attributed; human contention -> user confirmation; competing calls -> user confirmation; non-topic -> no-topic.
@@ -603,7 +647,7 @@ test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering,
   assert.equal(attrHuman.reason, 'human-contention');
   tabA.lastHumanInputAt = 0;
 
-  // Competing lease on the same topic/tab also makes attribution ambiguous!
+  // Competing lease on the same connection/tab also makes attribution ambiguous!
   await clientA.control('call.begin', { callId: 'c2', tabId: tabA.tabId, roots: [topicADir] });
   const attrCompeting = bridge.resolveDownloadAttribution(tabA);
   assert.equal(attrCompeting.attributed, false);
@@ -611,6 +655,9 @@ test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering,
   await clientA.control('call.end', { callId: 'c2' });
   await clientA.control('call.end', { callId: 'c1' });
   assert.equal(bridge.resolveDownloadAttribution(tabA).reason, 'no-active-call');
+  // Once clientA's lease ends, file upload on clientA is rejected again.
+  await assert.rejects(() => clientA.cdp('DOM.setFileInputFiles', { nodeId: 1, files: [allowedFile] }, sidA), /active call lease/i);
+  await clientAOther.close();
 
   // 6. Partition-scoped cookies + ephemeral contexts scoped per topic and auto-disposed on disconnect while adopted tab survives.
   const ephA = await clientA.cdp('Target.createBrowserContext') as { browserContextId: string };
@@ -648,4 +695,199 @@ test('cdp-bridge enforces key auth, dual-topic isolation, exact event filtering,
   assert.deepEqual({ closed: reapB.closed, kept: reapB.kept }, { closed: 1, kept: 0 });
   assert.ok(pool.tabs.has(tabA.tabId));
   assert.equal(pool.tabs.has(tabB.tabId), false);
+});
+
+test('cdp-bridge never unlinks an endpoint it failed to acquire (existing file or live socket)', { skip: process.platform === 'win32' }, async (suite) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hl-cdp-own-'));
+  suite.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const key = randomBytes(32).toString('base64url');
+
+  // 1. Existing regular file at socketPath: start() must fail and close() must NOT delete the file!
+  const filePath = join(scratch, 'run', 'browser.sock');
+  mkdirSync(join(scratch, 'run'), { recursive: true });
+  writeFileSync(filePath, 'do-not-delete');
+  const bridgeOnFile = createCdpBridge({ pool: makeMockPool(), key, socketPath: filePath });
+  await assert.rejects(() => bridgeOnFile.start(), /not a socket/i);
+  await bridgeOnFile.close();
+  assert.equal(existsSync(filePath), true);
+  assert.equal(readFileSync(filePath, 'utf8'), 'do-not-delete');
+
+  // 2. Existing live socket owned by bridge1: bridge2.start() must fail and bridge2.close() must leave bridge1 intact!
+  const livePath = join(scratch, 'live', 'browser.sock');
+  const bridge1 = createCdpBridge({ pool: makeMockPool(), key, socketPath: livePath });
+  await bridge1.start();
+  suite.after(() => bridge1.close());
+
+  const bridge2 = createCdpBridge({ pool: makeMockPool(), key, socketPath: livePath });
+  await assert.rejects(() => bridge2.start(), /still listening/i);
+  await bridge2.close();
+  assert.equal(existsSync(livePath), true);
+
+  // bridge1 still accepts authenticated connections!
+  const client = await connectBridge(livePath);
+  suite.after(() => client.close());
+  const ok = await client.auth({ key, role: 'control' });
+  assert.equal(ok.type, 'auth_ok');
+});
+
+test('browser-pool tracks real before-mouse-event adoption, protects adopted tabs on reap, and enforces human-contention on will-download', async (suite) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hl-pool-mouse-'));
+  suite.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const topicDir = join(scratch, 'topic');
+  mkdirSync(topicDir, { recursive: true });
+
+  // Minimal Electron doubles verifying browser-pool.mjs real event wiring without a GUI.
+  class FakeBaseWindow extends EventEmitter {
+    destroyed = false;
+    children = new Set<unknown>();
+    contentView = {
+      addChildView: (v: unknown) => { this.children.add(v); },
+      removeChildView: (v: unknown) => { this.children.delete(v); },
+    };
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    close() { this.destroy(); }
+    getContentBounds() { return { x: 0, y: 0, width: 800, height: 600 }; }
+  }
+
+  class FakeWebContents extends EventEmitter {
+    destroyed = false;
+    url = 'about:blank';
+    attached = false;
+    debugger = Object.assign(new EventEmitter(), {
+      isAttached: () => this.attached,
+      attach: () => { this.attached = true; },
+      detach: () => { this.attached = false; },
+      sendCommand: async (method: string) => {
+        if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: `t-${Math.random().toString(36).slice(2)}`, url: this.url, title: 'T' } };
+        if (method === 'Input.dispatchMouseEvent') {
+          // Simulate Chromium emitting before-mouse-event synchronously during CDP input dispatch.
+          this.emit('before-mouse-event', {}, { type: 'mouseDown' });
+        }
+        return {};
+      },
+    });
+    isDestroyed() { return this.destroyed; }
+    getURL() { return this.url; }
+    getTitle() { return 'T'; }
+    setWindowOpenHandler() {}
+    async loadURL(u: string) { this.url = u; }
+    close() { this.destroyed = true; this.emit('destroyed'); }
+  }
+
+  class FakeWebContentsView {
+    webContents = new FakeWebContents();
+    setBounds() {}
+  }
+
+  const sessions = new Map<string, EventEmitter>();
+  const fakeSession = {
+    fromPartition(partition: string) {
+      let s = sessions.get(partition);
+      if (!s) {
+        const created = Object.assign(new EventEmitter(), {
+          setPermissionRequestHandler() {},
+          setPermissionCheckHandler() {},
+          setDevicePermissionHandler() {},
+          webRequest: { onBeforeRequest() {} },
+          getUserAgent: () => 'FakeElectron',
+          cookies: { get: async () => [], set: async () => {} },
+          clearStorageData: async () => {},
+          clearCache: async () => {},
+        });
+        sessions.set(partition, created);
+        s = created;
+      }
+      return s;
+    },
+  };
+
+  const telemetry: Array<Record<string, unknown>> = [];
+  const pool = createBrowserPool({
+    BaseWindow: FakeBaseWindow,
+    WebContentsView: FakeWebContentsView,
+    session: fakeSession,
+    shell: { openExternal() {} },
+    here: scratch,
+    smoke: false,
+    onDownloadTelemetry: (t: Record<string, unknown>) => telemetry.push(t),
+  });
+  const key = randomBytes(32).toString('base64url');
+  const socketPath = resolveBrowserSocketPath(scratch);
+  const bridge = createCdpBridge({ pool, key, socketPath });
+  await bridge.start();
+  suite.after(async () => { await bridge.close(); pool.dispose(); });
+
+  const client = await connectBridge(socketPath);
+  suite.after(() => client.close());
+  await client.auth({ key, role: 'cdp', topicId: 'top_m' });
+  await client.cdp('Target.setAutoAttach', { autoAttach: true, flatten: true });
+
+  const hostWin = new FakeBaseWindow();
+  const created1 = await client.cdp('Target.createTarget', { url: 'https://a.example/' });
+  const created2 = await client.cdp('Target.createTarget', { url: 'https://b.example/' });
+  const listed = await client.control('listTabs') as Array<{ tabId: number; targetId: string; sessionId: string; adoptedByHuman: boolean }>;
+  const meta1 = listed.find((t) => t.targetId === created1.targetId)!;
+  const meta2 = listed.find((t) => t.targetId === created2.targetId)!;
+  const entry1 = pool.getEntry(meta1.tabId);
+  pool.attachViewToHostWindow(meta1.tabId, hostWin);
+
+  // 1. CDP mouse click on visible tab must NOT adopt it (cdpInputInFlight filters it out).
+  await client.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left' }, meta1.sessionId);
+  assert.equal(entry1.adoptedByHuman, false);
+  assert.equal(entry1.lastHumanInputAt, 0);
+
+  // 2. Start an active call lease; trigger a download BEFORE human input -> unambiguously agent-saved.
+  await client.control('call.begin', { callId: 'dl-1', tabId: meta1.tabId, roots: [topicDir] });
+  const persistSess = sessions.get(PERSIST_BROWSER_PARTITION)!;
+  const makeDownloadItem = (name: string) => {
+    const state = { savedTo: null as string | null, canceled: false };
+    const item = Object.assign(new EventEmitter(), {
+      getFilename: () => name,
+      getURL: () => `https://a.example/${name}`,
+      getTotalBytes: () => 5,
+      getReceivedBytes: () => 5,
+      setSavePath: (p: string) => { state.savedTo = p; },
+      cancel: () => { state.canceled = true; },
+    });
+    return { item, state };
+  };
+
+  const d1 = makeDownloadItem('agent.txt');
+  persistSess.emit('will-download', {}, d1.item, entry1.wc);
+  assert.ok(d1.state.savedTo && insideFileRoot(d1.state.savedTo, topicDir));
+  assert.equal(d1.state.canceled, false);
+
+  // 3. Real human mouseDown via Electron's `before-mouse-event` adopts the tab AND causes human-contention!
+  await new Promise((r) => setTimeout(r, 15));
+  entry1.wc.emit('before-mouse-event', {}, { type: 'mouseDown' });
+  assert.equal(entry1.adoptedByHuman, true);
+  assert.ok(entry1.lastHumanInputAt > 0);
+
+  const d2 = makeDownloadItem('ambiguous.txt');
+  persistSess.emit('will-download', {}, d2.item, entry1.wc);
+  // Attribution is ambiguous -> MUST leave savePath unset for user confirmation and NOT cancel in non-smoke mode!
+  assert.equal(d2.state.savedTo, null);
+  assert.equal(d2.state.canceled, false);
+  assert.equal(telemetry.at(-1)?.action, 'user-confirmation');
+  assert.equal(telemetry.at(-1)?.reason, 'human-contention');
+  await client.control('call.end', { callId: 'dl-1' });
+
+  // 4. Real mouseDown on an ephemeral tab must NOT adopt it.
+  const eph = await client.cdp('Target.createBrowserContext') as { browserContextId: string };
+  const ephCreated = await client.cdp('Target.createTarget', { url: 'about:blank', browserContextId: eph.browserContextId });
+  const ephMeta = (await client.control('listTabs') as Array<{ tabId: number; targetId: string }>).find((t) => t.targetId === ephCreated.targetId)!;
+  const ephEntry = pool.getEntry(ephMeta.tabId);
+  pool.attachViewToHostWindow(ephMeta.tabId, hostWin);
+  ephEntry.wc.emit('before-mouse-event', {}, { type: 'mouseDown' });
+  assert.equal(ephEntry.adoptedByHuman, false);
+
+  // 5. Auto-reap (closeAgentTabs) keeps mouse-adopted meta1, closes unadopted meta2 and ephemeral tab.
+  const reaped = await client.control('closeAgentTabs') as { closed: number; kept: number; disposedEphemerals: number };
+  assert.equal(reaped.kept, 1);
+  assert.equal(reaped.closed, 2);
+  assert.equal(reaped.disposedEphemerals, 1);
+  assert.ok(pool.getEntry(meta1.tabId));
+  assert.equal(pool.getEntry(meta2.tabId), null);
+  assert.equal(pool.getEntry(ephMeta.tabId), null);
 });

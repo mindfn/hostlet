@@ -119,7 +119,7 @@ async function expectReject(promise, pattern) {
   }
 }
 
-export async function smokeBrowserBridge({ bridge, pool, key, session, downloadTelemetry }) {
+export async function smokeBrowserBridge({ BaseWindow, bridge, pool, key, session, downloadTelemetry }) {
   const scratch = mkdtempSync(join(tmpdir(), 'hl-desktop-browser-smoke-'));
   const topicADir = join(scratch, 'topic-a');
   const outsideFile = join(scratch, 'secret.txt');
@@ -264,30 +264,79 @@ export async function smokeBrowserBridge({ bridge, pool, key, session, downloadT
     const unattr = downloadTelemetry.slice(beforeUnattributed).find((t) => t.action === 'user-confirmation');
     out.unattributedDownloadNotAutoSaved = !!unattr && unattr.reason === 'no-active-call';
 
-    // 11. Ephemeral context stays non-adoptable and auto-disposes on disconnect while adopted persist tab survives.
-    pool.markHumanInteraction(tabsA[0].tabId);
-    const eph = await clientA.cdp('Target.createBrowserContext');
-    const ephTab = await clientA.cdp('Target.createTarget', { url: 'about:blank', browserContextId: eph.browserContextId });
-    const tabsWithEph = await clientA.control('listTabs');
-    const ephEntry = tabsWithEph.find((t) => t.targetId === ephTab.targetId);
-    if (ephEntry) pool.markHumanInteraction(ephEntry.tabId);
-    const tabsAfterMark = await clientA.control('listTabs');
-    const ephAfterMark = tabsAfterMark.find((t) => t.targetId === ephTab.targetId);
-    const persistAfterMark = tabsAfterMark.find((t) => t.tabId === tabsA[0].tabId);
-    out.ephemeralNonAdoptable = !!ephAfterMark && ephAfterMark.adoptedByHuman === false && persistAfterMark?.adoptedByHuman === true;
+    // 11. Real mouse input (`before-mouse-event`) vs CDP input, human-contention download fallback,
+    // ephemeral non-adoptability, and auto-reap preservation.
+    const hostWin = new BaseWindow({ width: 800, height: 600, show: false, paintWhenInitiallyHidden: true });
+    try {
+      const persistTabId = tabsA[0].tabId;
+      pool.attachViewToHostWindow(persistTabId, hostWin, { x: 0, y: 0, width: 800, height: 600 }, 'docked');
+      // CDP mouse click on a docked tab must NOT mark adoptedByHuman or lastHumanInputAt.
+      await clientA.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, sidA);
+      await clientA.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, sidA);
+      const afterCdpClick = (await clientA.control('listTabs')).find((t) => t.tabId === persistTabId);
+      const cdpDidNotAdopt = afterCdpClick?.adoptedByHuman === false;
 
+      // Start an active Agent lease, then send a REAL Electron mouseDown to trigger `before-mouse-event`.
+      await clientA.control('call.begin', { callId: 'smoke-contention', tabId: persistTabId, roots: [topicADir] });
+      await new Promise((r) => setTimeout(r, 20));
+      const persistEntry = pool.getEntry(persistTabId);
+      persistEntry.wc.sendInputEvent({ type: 'mouseDown', x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 });
+      persistEntry.wc.sendInputEvent({ type: 'mouseUp', x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 100));
+      const afterMouseClick = (await clientA.control('listTabs')).find((t) => t.tabId === persistTabId);
+      const mouseAdopted = afterMouseClick?.adoptedByHuman === true;
+
+      // Trigger download during active lease after real human mouse input -> MUST hit human-contention (user confirmation, not auto-saved).
+      const beforeContentionLen = downloadTelemetry.length;
+      await clientA.cdp('Runtime.evaluate', { expression: 'document.getElementById("dl").click(); true', userGesture: true }, sidA);
+      for (let i = 0; i < 40; i++) {
+        if (downloadTelemetry.length > beforeContentionLen) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const contentionRecord = downloadTelemetry.slice(beforeContentionLen).find((t) => t.action === 'user-confirmation');
+      await clientA.control('call.end', { callId: 'smoke-contention' });
+      out.mouseAdoptionAndContention = cdpDidNotAdopt && mouseAdopted
+        && !!contentionRecord && contentionRecord.reason === 'human-contention';
+
+      // Create an ephemeral tab, attach it to hostWin, send real mouseDown -> MUST stay adoptedByHuman === false.
+      const eph = await clientA.cdp('Target.createBrowserContext');
+      const ephTab = await clientA.cdp('Target.createTarget', { url: 'about:blank', browserContextId: eph.browserContextId });
+      const tabsWithEph = await clientA.control('listTabs');
+      const ephTabMeta = tabsWithEph.find((t) => t.targetId === ephTab.targetId);
+      if (ephTabMeta) {
+        pool.attachViewToHostWindow(ephTabMeta.tabId, hostWin, { x: 0, y: 0, width: 800, height: 600 }, 'docked');
+        const ephEntry = pool.getEntry(ephTabMeta.tabId);
+        ephEntry.wc.sendInputEvent({ type: 'mouseDown', x: 10, y: 10, button: 'left', clickCount: 1 });
+        ephEntry.wc.sendInputEvent({ type: 'mouseUp', x: 10, y: 10, button: 'left', clickCount: 1 });
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const tabsAfterEphClick = await clientA.control('listTabs');
+      const ephAfterClick = tabsAfterEphClick.find((t) => t.targetId === ephTab.targetId);
+      out.ephemeralNonAdoptable = !!ephAfterClick && ephAfterClick.adoptedByHuman === false;
+
+      // Return persist tab to parkWindow before closing temporary hostWin so its WebContents stays alive.
+      pool.parkTab(persistTabId);
+      if (ephTabMeta) pool.parkTab(ephTabMeta.tabId);
+    } finally {
+      if (!hostWin.isDestroyed()) hostWin.destroy();
+    }
+
+    // Create an unadopted Agent tab alongside the mouse-adopted persistent tab, disconnect, and verify reap behavior.
+    const unadopted = await clientA.cdp('Target.createTarget', { url: 'about:blank' });
     await clientA.close();
     await new Promise((r) => setTimeout(r, 200));
-    // Reconnect and confirm ephemeral context was auto-disposed while adopted persist tab stayed alive.
     const clientA2 = await openClient(bridge.socketPath);
     clients.push(clientA2);
     await clientA2.auth({ key, role: 'cdp', topicId: 'top_a' });
     const ctxAfterDisconnect = await clientA2.cdp('Target.getBrowserContexts');
     const tabsAfterDisconnect = await clientA2.control('listTabs');
     const closeAgentRes = await clientA2.control('closeAgentTabs');
+    const tabsAfterReap = await clientA2.control('listTabs');
     out.disconnectAndReapSafe = ctxAfterDisconnect.browserContextIds.length === 0
       && tabsAfterDisconnect.some((t) => t.tabId === tabsA[0].tabId)
-      && closeAgentRes.kept === 1 && closeAgentRes.closed === 0;
+      && tabsAfterDisconnect.some((t) => t.targetId === unadopted.targetId)
+      && closeAgentRes.kept === 1 && closeAgentRes.closed === 1
+      && tabsAfterReap.length === 1 && tabsAfterReap[0].tabId === tabsA[0].tabId;
 
     // Clean up adopted test tab explicitly.
     await clientA2.cdp('Target.closeTarget', { targetId: created.targetId });
