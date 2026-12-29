@@ -1174,7 +1174,6 @@ test('browser-pool coalesces concurrent attachTab calls and cancels stale in-fli
 
   // Reconnect with c4: must attach cleanly with a single valid, routable sessionId!
   const c4 = await connectBridge(socketPath);
-  t.after(() => c4.close());
   await c4.auth({ key, role: 'cdp', topicId: 'top_race' });
   await c4.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
   const attached4 = c4.events.filter((e: Record<string, unknown>) => e.method === 'Target.attachedToTarget');
@@ -1182,4 +1181,43 @@ test('browser-pool coalesces concurrent attachTab calls and cancels stale in-fli
   const sid4 = (attached4[0]!.params as { sessionId: string }).sessionId;
   assert.equal(sid4, entry.sessionId);
   await c4.cdp('Page.enable', {}, sid4);
+  c4.close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(entry.wc.debugger.isAttached(), false);
+
+  // 3. Overlapping reconnect + old disconnect while BOTH connections are waiting on the SAME in-flight
+  //    attachTab (before either reaches state.autoAttach = true): closing the older connection must NOT
+  //    detach the topic debugger or abort the surviving connection with "Tab detached during attach"!
+  const cOld = await connectBridge(socketPath);
+  const cNew = await connectBridge(socketPath);
+  t.after(() => { cOld.close(); cNew.close(); });
+  await Promise.all([
+    cOld.auth({ key, role: 'cdp', topicId: 'top_race' }),
+    cNew.auth({ key, role: 'cdp', topicId: 'top_race' }),
+  ]);
+  const enteredOverlap = new Promise<void>((resolve) => { getTargetInfoEntered = resolve; });
+  getTargetInfoGate = () => {};
+  const oldAuto = cOld.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }).catch(() => {});
+  const newAuto = cNew.cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  await enteredOverlap;
+  // Let both requests settle onto the shared in-flight attachTab before disconnecting cOld.
+  await new Promise((r) => setTimeout(r, 20));
+  const releaseOverlap = (entry.wc.debugger as unknown as { _releaseGate: () => void })._releaseGate;
+  cOld.close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(entry.wc.debugger.isAttached(), true, 'surviving pending-attach client must prevent topic detach');
+  releaseOverlap();
+  await Promise.all([oldAuto, newAuto]);
+
+  const attachedNew = cNew.events.filter((e: Record<string, unknown>) => e.method === 'Target.attachedToTarget');
+  assert.equal(attachedNew.length, 1, `surviving client should receive one attachedToTarget: ${JSON.stringify(attachedNew)}`);
+  const sidNew = (attachedNew[0]!.params as { sessionId: string }).sessionId;
+  assert.equal(sidNew, entry.sessionId);
+  await cNew.cdp('Page.enable', {}, sidNew);
+
+  // Closing the surviving client finally detaches the topic debugger cleanly.
+  cNew.close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(entry.wc.debugger.isAttached(), false);
+  assert.equal(entry.sessionId, null);
 });
