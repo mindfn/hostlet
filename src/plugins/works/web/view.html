@@ -748,7 +748,7 @@ function cellText(value) {
 }
 
 const SHEET_ROW_LIMIT = 2000;
-function showSheet(view, rows) {
+function showSheet(view, rows, sheetIndex = 0) {
   view.replaceChildren();
   const count = rows.length;
   $('sheet-rows').textContent = count + ' 行' + (count > SHEET_ROW_LIMIT ? ' · 显示前 ' + SHEET_ROW_LIMIT + ' 行' : '');
@@ -760,6 +760,7 @@ function showSheet(view, rows) {
   const columns = Math.max(...preview.map((row) => row.length));
   const table = element(view, 'table');
   table.className = 'sheet';
+  table.dataset.sheetIndex = String(sheetIndex);
   const head = element(element(table, 'thead'), 'tr');
   element(head, 'th').setAttribute('aria-label', '行号');
   for (let col = 0; col < columns; col++) element(head, 'th', columnName(col)).scope = 'col';
@@ -906,7 +907,7 @@ async function showSpreadsheet(content, ext, loading) {
   if (source !== undefined) sourceMode(view, source, '表格');
   if (ext === 'xlsx') xlsxState = { view, sheets, page: 1 };
   if (sheets.length < 2) {
-    showSheet(view, sheets[0]?.data ?? []);
+    showSheet(view, sheets[0]?.data ?? [], 0);
     return;
   }
   const picker = $('sheet-picker');
@@ -921,7 +922,7 @@ async function showSpreadsheet(content, ext, loading) {
     fileEditor?.beforeSheetChange?.();
     picker.value = page;
     if (xlsxState) xlsxState.page = page;
-    showSheet(view, sheets[page - 1].data);
+    showSheet(view, sheets[page - 1].data, page - 1);
     stage.scrollTo(0, 0);
     await fileEditor?.onSheetChanged?.(page - 1);
   });
@@ -1332,7 +1333,7 @@ try {
             restoreSheetRead() {
               if (!xlsxState) return;
               const top = stage.scrollTop, left = stage.scrollLeft;
-              showSheet(xlsxState.view, xlsxState.sheets[xlsxState.page - 1]?.data ?? []);
+              showSheet(xlsxState.view, xlsxState.sheets[xlsxState.page - 1]?.data ?? [], xlsxState.page - 1);
               stage.scrollTop = top;
               stage.scrollLeft = left;
               documentTools?.update();

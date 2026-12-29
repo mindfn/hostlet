@@ -26,7 +26,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
   // Only the person at this machine's console has the desktop the default app would open on.
   const local = (() => { try { return !!window.top.webLocalConsole?.(); } catch { return false; } })();
 
-  let editing = false, busy = false, writable = view.capabilities.editable, model = null, conflict = false;
+  let editing = false, busy = false, saving = false, writable = view.capabilities.editable, model = null, conflict = false;
   let officeSession = null, activeFormat = null, activeSheetModel = null;
   const sheetCache = new Map();
   let statusKey, statusDetail, statusExtraKey;
@@ -57,6 +57,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
     $('document-modes').hidden = !writable;
     launch.hidden = !local || !view.launch;
     $('file-read-mode').setAttribute('aria-pressed', String(!editing));
+    $('file-read-mode').disabled = saving;
     $('file-edit-mode').setAttribute('aria-pressed', String(editing));
     $('file-edit-mode').disabled = busy;
     commands.save.hidden = !writable || !editing;
@@ -212,6 +213,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
       }
 
       if (current.format === 'xlsx') {
+        if ((office?.activeSheetIndex?.() ?? sheetIndex) !== current.sheet.index) return;
         activeFormat = 'xlsx';
         sheetCache.clear();
         sheetCache.set(`${current.revision}:${current.sheet.index}`, current.sheet);
@@ -223,34 +225,50 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
         reportDraft();
       }
     } catch (error) {
-      teardownOffice(false);
-      report('editError', error.message);
+      if (token === modeToken) {
+        teardownOffice(false);
+        report('editError', error.message);
+      }
     } finally {
-      busy = false;
-      sync();
+      if (token === modeToken) {
+        busy = false;
+        sync();
+      }
     }
   }
 
   async function onSheetChanged(sheetIndex) {
-    if (!editing || activeFormat !== 'xlsx' || !model) return;
+    const token = ++modeToken;
+    if (!editing || activeFormat !== 'xlsx' || !model) {
+      if (busy) { busy = false; sync(); }
+      return;
+    }
     if (officeSession) {
       officeSession.dispose();
       officeSession = null;
     }
-    if (conflict) return;
+    if (conflict) {
+      busy = false;
+      sync();
+      return;
+    }
     const cacheKey = `${model.revision}:${sheetIndex}`;
     const cached = sheetCache.get(cacheKey);
     if (cached) {
-      mountSheet(cached);
-      reportDraft();
+      busy = false;
+      if ((office?.activeSheetIndex?.() ?? sheetIndex) === cached.index) {
+        mountSheet(cached);
+        reportDraft();
+      }
+      sync();
       return;
     }
-    const token = ++modeToken;
     busy = true;
     sync();
     try {
       const current = await get({ sheet: sheetIndex });
       if (token !== modeToken || !editing || activeFormat !== 'xlsx') return;
+      if ((office?.activeSheetIndex?.() ?? sheetIndex) !== sheetIndex || current.sheet.index !== sheetIndex) return;
       if (current.revision !== model.revision) {
         conflict = true;
         reportDraft();
@@ -260,14 +278,20 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
       mountSheet(current.sheet);
       reportDraft();
     } catch (error) {
-      report('editError', error.message);
+      if (token === modeToken) report('editError', error.message);
     } finally {
-      busy = false;
-      sync();
+      if (token === modeToken) {
+        busy = false;
+        sync();
+      }
     }
   }
 
   async function save() {
+    if (activeFormat === 'xlsx' && officeSession?.sheetIndex != null) {
+      const activeIdx = office?.activeSheetIndex?.();
+      if (activeIdx !== undefined && activeIdx !== officeSession.sheetIndex) return;
+    }
     if (officeSession?.commitActive && !officeSession.commitActive()) return;
     const draft = store.read();
     if (!editing || !draft || busy || conflict) return;
@@ -287,6 +311,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
       return;
     }
     busy = true;
+    saving = true;
     editor.inert = true;
     if (activeFormat !== 'text') stage.inert = true;
     sync();
@@ -303,6 +328,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
       if (conflict) reportDraft();
       else report('saveError', error.message);
     } finally {
+      saving = false;
       busy = false;
       editor.inert = false;
       stage.inert = false;
@@ -329,7 +355,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
 
   menu.hidden = false;
   commands.reveal.hidden = !view.reveal;
-  $('file-read-mode').onclick = () => { ++modeToken; mode(false); };
+  $('file-read-mode').onclick = () => { if (saving) return; ++modeToken; busy = false; mode(false); };
   $('file-edit-mode').onclick = edit;
   commands.reload.onclick = reload;
   commands.reveal.onclick = () => {
@@ -351,8 +377,9 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
   };
   commands.discard.onclick = () => {
     menu.open = false;
-    if (!confirm(t('confirmDiscard'))) return;
+    if (saving || !confirm(t('confirmDiscard'))) return;
     ++modeToken;
+    busy = false;
     store.write(null);
     conflict = false;
     model = null;
@@ -382,13 +409,13 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
   return {
     get active() { return editing; },
     translate,
-    read() { if (editing) { ++modeToken; return mode(false); } },
+    read() { if (editing && !saving) { ++modeToken; busy = false; return mode(false); } },
     beforeSheetChange() { return officeSession?.commitActive ? officeSession.commitActive() : true; },
     onSheetChanged(index) { return onSheetChanged(index); },
     updateAvailability(archived, current = view) {
       view = current;
       writable = view.capabilities.editable && !archived;
-      if (!writable && editing) { ++modeToken; mode(false); }
+      if (!writable && editing && !saving) { ++modeToken; busy = false; mode(false); }
       sync();
     },
     followInMemory(next) {

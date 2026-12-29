@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import JSZip from 'jszip';
 import { Parser } from 'saxen';
 import { HttpError } from 'hostlet/sdk';
@@ -7,6 +8,9 @@ const WORD = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const STRICT_WORD = 'http://purl.oclc.org/ooxml/wordprocessingml/main';
 const MATH = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
 const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+const REL_PKG = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const REL_OFFICE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const REL_STRICT = 'http://purl.oclc.org/ooxml/officeDocument/relationships';
 
 const BLOCKED_CONTAINERS = new Set([
   'w:txbxContent', 'w:ins', 'w:del', 'w:hyperlink', 'w:fldSimple',
@@ -35,16 +39,263 @@ function lineOffsets(xml: string): number[] {
   return [0, ...Array.from(xml.matchAll(/\r\n|\r|\n/g), (m) => m.index! + m[0].length)];
 }
 
+function resolveTarget(baseDir: string, target: string): string {
+  if (target.startsWith('/')) return posix.normalize(target.slice(1));
+  return posix.normalize(baseDir ? baseDir + '/' + target : target);
+}
+
+interface VisibilityFlags {
+  vanish?: boolean;
+  webHidden?: boolean;
+  blocked?: boolean;
+}
+
+function parseBoolFlag(rawTag: string): boolean {
+  const m = /\b(?:\w+:)?val\s*=\s*(["'])([^"']*)\1/.exec(rawTag);
+  if (!m) return true;
+  const val = m[2]!.toLowerCase();
+  return val !== '0' && val !== 'false' && val !== 'off';
+}
+
+function inspectRprVisibility(raw: string): VisibilityFlags {
+  if (!raw) return {};
+  const flags: VisibilityFlags = {};
+  if (/<(?:\w+:)?(?:rPrChange|del|ins)\b/.test(raw)) flags.blocked = true;
+  const vanishMatch = /<(?:\w+:)?vanish\b[^>]*>/.exec(raw);
+  if (vanishMatch) flags.vanish = parseBoolFlag(vanishMatch[0]);
+  const specVanishMatch = /<(?:\w+:)?specVanish\b[^>]*>/.exec(raw);
+  if (specVanishMatch && parseBoolFlag(specVanishMatch[0])) flags.vanish = true;
+  const webHiddenMatch = /<(?:\w+:)?webHidden\b[^>]*>/.exec(raw);
+  if (webHiddenMatch) flags.webHidden = parseBoolFlag(webHiddenMatch[0]);
+  return flags;
+}
+
+interface StyleEntry {
+  id: string;
+  type: string;
+  basedOn?: string;
+  isDefault: boolean;
+  flags: VisibilityFlags;
+}
+
+interface StyleVisibilityResolver {
+  readonly hasStylesPart: boolean;
+  readonly broken: boolean;
+  isRunHidden(inTable: boolean, tblStyleId: string | undefined, pStyleId: string | undefined, rStyleId: string | undefined, directRprRaw: string): boolean;
+  isParagraphStyleIndeterminate(pStyleId: string | undefined): boolean;
+}
+
+function parseStylesVisibility(stylesXml: string | null, broken: boolean): StyleVisibilityResolver {
+  const hasStylesPart = stylesXml !== null;
+  if (broken || stylesXml === null) {
+    return {
+      hasStylesPart,
+      broken,
+      isParagraphStyleIndeterminate(pStyleId) {
+        return broken || (!hasStylesPart && !!pStyleId);
+      },
+      isRunHidden(_inTable, tblStyleId, pStyleId, rStyleId, directRprRaw) {
+        if (broken) return true;
+        if (!hasStylesPart && (tblStyleId || pStyleId || rStyleId)) return true;
+        const direct = inspectRprVisibility(directRprRaw);
+        return !!(direct.blocked || direct.vanish || direct.webHidden);
+      },
+    };
+  }
+
+  const offsets = lineOffsets(stylesXml);
+  const pos = ({ line, column }: { line: number; column: number }) => offsets[line]! + column;
+  const parser = new Parser();
+  parser.ns({ [WORD]: 'w', [STRICT_WORD]: 'w' });
+
+  let defaults: VisibilityFlags = {};
+  const styles = new Map<string, StyleEntry>();
+  let defaultParagraphStyleId: string | undefined;
+  let defaultCharStyleId: string | undefined;
+  let defaultTableStyleId: string | undefined;
+
+  let inDocDefaults = false;
+  let inRprDefault = false;
+  let curStyle: StyleEntry | null = null;
+  let inStylePpr = false;
+  let stylePprDepth = 0;
+  let inStyleRpr = false;
+  let rprDepth = 0;
+  let rprStart = -1;
+  let inTblStylePr = false;
+
+  const mergeFlags = (target: VisibilityFlags, next: VisibilityFlags) => {
+    if (next.blocked) target.blocked = true;
+    if (next.vanish !== undefined) target.vanish = next.vanish;
+    if (next.webHidden !== undefined) target.webHidden = next.webHidden;
+  };
+
+  parser.on('openTag', (name, attrs, decode, empty, context) => {
+    if (inStyleRpr) {
+      if (!empty) rprDepth++;
+      return;
+    }
+    if (name === 'w:docDefaults') { if (!empty) inDocDefaults = true; return; }
+    if (inDocDefaults && name === 'w:rPrDefault') { if (!empty) inRprDefault = true; return; }
+    if (inRprDefault && name === 'w:rPr') {
+      const at = context();
+      rprStart = pos(at);
+      if (empty) mergeFlags(defaults, inspectRprVisibility(at.data));
+      else { inStyleRpr = true; rprDepth = 1; }
+      return;
+    }
+    if (name === 'w:style') {
+      const a = attrs();
+      const id = decode(a['w:styleId'] ?? a.styleId ?? '');
+      const type = decode(a['w:type'] ?? a.type ?? '');
+      const isDefault = parseBoolFlag(`<x val="${decode(a['w:default'] ?? a.default ?? '0')}"/>`);
+      if (id) {
+        curStyle = { id, type, isDefault, flags: {} };
+        styles.set(id, curStyle);
+        if (isDefault) {
+          if (type === 'paragraph' && !defaultParagraphStyleId) defaultParagraphStyleId = id;
+          else if (type === 'character' && !defaultCharStyleId) defaultCharStyleId = id;
+          else if (type === 'table' && !defaultTableStyleId) defaultTableStyleId = id;
+        }
+      }
+      return;
+    }
+    if (!curStyle) return;
+    // Skip <w:style><w:pPr> (paragraph-mark properties do not apply to text runs).
+    if (inStylePpr) {
+      if (!empty) stylePprDepth++;
+      return;
+    }
+    if (name === 'w:pPr') {
+      if (!empty) { inStylePpr = true; stylePprDepth = 1; }
+      return;
+    }
+    if (name === 'w:basedOn') {
+      const a = attrs();
+      const val = decode(a['w:val'] ?? a.val ?? '');
+      if (val) curStyle.basedOn = val;
+      return;
+    }
+    if (name === 'w:tblStylePr') {
+      if (!empty) inTblStylePr = true;
+      return;
+    }
+    if (name === 'w:rPr') {
+      const at = context();
+      rprStart = pos(at);
+      if (empty) {
+        const f = inspectRprVisibility(at.data);
+        if (inTblStylePr) {
+          if (f.blocked || f.vanish || f.webHidden) curStyle.flags.blocked = true;
+        } else {
+          mergeFlags(curStyle.flags, f);
+        }
+      } else {
+        inStyleRpr = true;
+        rprDepth = 1;
+      }
+    }
+  });
+
+  parser.on('closeTag', (name, _decode, empty, context) => {
+    if (inStylePpr) {
+      if (!empty) stylePprDepth--;
+      if (stylePprDepth === 0 && name === 'w:pPr') inStylePpr = false;
+      return;
+    }
+    if (inStyleRpr) {
+      if (!empty) rprDepth--;
+      if (rprDepth === 0 && name === 'w:rPr') {
+        const at = context();
+        const raw = stylesXml.slice(rprStart, pos(at) + at.data.length);
+        const f = inspectRprVisibility(raw);
+        if (inRprDefault) {
+          mergeFlags(defaults, f);
+        } else if (curStyle) {
+          if (inTblStylePr) {
+            if (f.blocked || f.vanish || f.webHidden) curStyle.flags.blocked = true;
+          } else {
+            mergeFlags(curStyle.flags, f);
+          }
+        }
+        inStyleRpr = false;
+      }
+      return;
+    }
+    if (name === 'w:tblStylePr') { inTblStylePr = false; return; }
+    if (name === 'w:style') { curStyle = null; inTblStylePr = false; inStylePpr = false; stylePprDepth = 0; return; }
+    if (name === 'w:rPrDefault') { inRprDefault = false; return; }
+    if (name === 'w:docDefaults') { inDocDefaults = false; inRprDefault = false; }
+  });
+
+  try {
+    parser.parse(stylesXml);
+  } catch {
+    return parseStylesVisibility(null, true);
+  }
+
+  // Memoized style chain resolution with cycle detection.
+  const resolvedCache = new Map<string, VisibilityFlags>();
+  const resolveStyle = (styleId: string | undefined): VisibilityFlags => {
+    if (!styleId) return {};
+    const cached = resolvedCache.get(styleId);
+    if (cached) return cached;
+    const chain: StyleEntry[] = [];
+    const seen = new Set<string>();
+    let curId: string | undefined = styleId;
+    while (curId) {
+      if (seen.has(curId)) {
+        const cyclic: VisibilityFlags = { blocked: true };
+        resolvedCache.set(styleId, cyclic);
+        return cyclic;
+      }
+      seen.add(curId);
+      const entry = styles.get(curId);
+      if (!entry) break;
+      chain.push(entry);
+      curId = entry.basedOn;
+    }
+    const merged: VisibilityFlags = {};
+    for (let i = chain.length - 1; i >= 0; i--) mergeFlags(merged, chain[i]!.flags);
+    resolvedCache.set(styleId, merged);
+    return merged;
+  };
+
+  const applyLayer = (state: { vanish: boolean; webHidden: boolean; blocked: boolean }, layer: VisibilityFlags) => {
+    if (layer.blocked) state.blocked = true;
+    if (layer.vanish !== undefined) state.vanish = layer.vanish;
+    if (layer.webHidden !== undefined) state.webHidden = layer.webHidden;
+  };
+
+  return {
+    hasStylesPart: true,
+    broken: false,
+    isParagraphStyleIndeterminate(pStyleId) {
+      const effectiveP = pStyleId ?? defaultParagraphStyleId;
+      return !!resolveStyle(effectiveP).blocked;
+    },
+    isRunHidden(inTable, tblStyleId, pStyleId, rStyleId, directRprRaw) {
+      const state = { vanish: false, webHidden: false, blocked: false };
+      applyLayer(state, defaults);
+      if (inTable) {
+        const effectiveTbl = tblStyleId ?? defaultTableStyleId;
+        if (effectiveTbl) applyLayer(state, resolveStyle(effectiveTbl));
+      }
+      applyLayer(state, resolveStyle(pStyleId ?? defaultParagraphStyleId));
+      const effectiveChar = rStyleId ?? defaultCharStyleId;
+      if (effectiveChar) applyLayer(state, resolveStyle(effectiveChar));
+      applyLayer(state, inspectRprVisibility(directRprRaw));
+      return state.blocked || state.vanish || state.webHidden;
+    },
+  };
+}
+
 /**
  * Normalize <w:rPr> for run-merge equivalence while strictly preserving w:rFonts/@w:hint and w:lang
  * so Word font-slot selection and language metadata remain lossless.
- * Returns null if the run is hidden (w:vanish / w:webHidden) or carries tracked formatting changes.
  */
-function normalizeRpr(raw: string): string | null {
+function normalizeRpr(raw: string): string {
   if (!raw) return '';
-  if (/<(?:\w+:)?(?:rPrChange|del|ins)\b/.test(raw)) return null;
-  if (/<(?:\w+:)?vanish\b(?![^>]*val=["'](?:0|false)["'])/.test(raw)) return null;
-  if (/<(?:\w+:)?webHidden\b(?![^>]*val=["'](?:0|false)["'])/.test(raw)) return null;
   return raw
     .replace(/^<(?:\w+:)?rPr\b[^>]*>/, '')
     .replace(/<\/(?:\w+:)?rPr>$/, '')
@@ -99,9 +350,12 @@ interface ActiveParagraph {
   start: number;
   empty: boolean;
   prefix: string;
+  pStyleId?: string;
   hasAnyContent: boolean;
   hasBlockedChild: boolean;
   pprRpr?: { start: number; end: number; raw: string };
+  pprRStyleId?: string;
+  pprRprHidden?: boolean;
   lastSeg: InternalSegment | null;
 }
 
@@ -114,6 +368,7 @@ interface ActiveRun {
   rprStart: number;
   rprEnd: number;
   rprRaw: string;
+  rStyleId?: string;
   pieces: RunPiece[];
   tCount: number;
   brCount: number;
@@ -122,7 +377,7 @@ interface ActiveRun {
   hasNonText: boolean;
 }
 
-function parseDocxBody(xml: string) {
+function parseDocxBody(xml: string, styles: StyleVisibilityResolver) {
   const offsets = lineOffsets(xml);
   const pos = ({ line, column }: { line: number; column: number }) => offsets[line]! + column;
   const parser = new Parser();
@@ -136,6 +391,8 @@ function parseDocxBody(xml: string) {
   let inPprRpr = false;
   let pprRprDepth = 0;
   let pprRprStart = -1;
+  let inTblPr = false;
+  const tblStyleStack: (string | undefined)[] = [];
 
   let curP: ActiveParagraph | null = null;
   let curR: ActiveRun | null = null;
@@ -143,7 +400,7 @@ function parseDocxBody(xml: string) {
 
   const segments: InternalSegment[] = [];
 
-  parser.on('openTag', (name, attrs, _decode, empty, context) => {
+  parser.on('openTag', (name, attrs, decode, empty, context) => {
     if (name === 'w:body') { inBody = true; return; }
     if (!inBody) return;
 
@@ -153,6 +410,20 @@ function parseDocxBody(xml: string) {
       return;
     }
     if (blockedDepth > 0) return;
+
+    if (name === 'w:tbl') {
+      if (!empty) tblStyleStack.push(undefined);
+      return;
+    }
+    if (!curP && tblStyleStack.length) {
+      if (name === 'w:tblPr') { if (!empty) inTblPr = true; return; }
+      if (inTblPr && name === 'w:tblStyle') {
+        const a = attrs();
+        const val = decode(a['w:val'] ?? a.val ?? '');
+        if (val) tblStyleStack[tblStyleStack.length - 1] = val;
+        return;
+      }
+    }
 
     if (name === 'w:p' && !curP) {
       const at = context();
@@ -176,18 +447,32 @@ function parseDocxBody(xml: string) {
       }
       if (inPpr) {
         if (name === 'w:pPrChange') curP.hasBlockedChild = true;
-        if (!inPprRpr && name === 'w:rPr') {
+        if (!inPprRpr && name === 'w:pStyle') {
+          const a = attrs();
+          const val = decode(a['w:val'] ?? a.val ?? '');
+          if (val) curP.pStyleId = val;
+        } else if (!inPprRpr && name === 'w:rPr') {
           const at = context();
           pprRprStart = pos(at);
           if (empty) {
             const raw = at.data;
-            if (normalizeRpr(raw) !== null) curP.pprRpr = { start: pprRprStart, end: pprRprStart + raw.length, raw };
+            const flags = inspectRprVisibility(raw);
+            if (flags.blocked || flags.vanish || flags.webHidden) {
+              curP.pprRprHidden = true;
+            } else {
+              curP.pprRpr = { start: pprRprStart, end: pprRprStart + raw.length, raw };
+            }
           } else {
             inPprRpr = true;
             pprRprDepth = 1;
           }
-        } else if (inPprRpr && !empty) {
-          pprRprDepth++;
+        } else if (inPprRpr) {
+          if (name === 'w:rStyle') {
+            const a = attrs();
+            const val = decode(a['w:val'] ?? a.val ?? '');
+            if (val) curP.pprRStyleId = val;
+          }
+          if (!empty) pprRprDepth++;
         }
         if (!empty) pprDepth++;
         return;
@@ -224,6 +509,11 @@ function parseDocxBody(xml: string) {
 
     // Inside <w:r>
     if (curR.inRpr) {
+      if (name === 'w:rStyle') {
+        const a = attrs();
+        const val = decode(a['w:val'] ?? a.val ?? '');
+        if (val) curR.rStyleId = val;
+      }
       if (!empty) curR.rprDepth++;
       return;
     }
@@ -295,6 +585,9 @@ function parseDocxBody(xml: string) {
     }
     if (blockedDepth > 0) return;
 
+    if (!curP && name === 'w:tblPr') { inTblPr = false; return; }
+    if (name === 'w:tbl') { if (!empty) tblStyleStack.pop(); return; }
+
     if (curT && name === 'w:t') {
       const at = context();
       const closeStart = pos(at);
@@ -321,12 +614,14 @@ function parseDocxBody(xml: string) {
       curR.end = empty ? curR.start + curR.tag.length : pos(at) + at.data.length;
       if (curR.fldCharType === 'begin') fldDepth++;
       const inField = fldDepth > 0 || curR.hasInstrText;
+      const inTable = tblStyleStack.length > 0;
+      const tblStyleId = tblStyleStack.at(-1);
+      const hidden = curP!.hasBlockedChild || styles.isParagraphStyleIndeterminate(curP!.pStyleId) ||
+        styles.isRunHidden(inTable, tblStyleId, curP!.pStyleId, curR.rStyleId, curR.rprRaw);
 
-      if (curR.tCount > 0 && !inField && !curR.hasNonText) {
+      if (curR.tCount > 0 && !inField && !curR.hasNonText && !hidden) {
         const rprSig = normalizeRpr(curR.rprRaw);
-        if (rprSig === null) {
-          curP!.lastSeg = null;
-        } else if (curR.brCount === 0 && curR.tCount === 1 && curR.pieces.length === 1 && curR.pieces[0]!.kind === 't') {
+        if (curR.brCount === 0 && curR.tCount === 1 && curR.pieces.length === 1 && curR.pieces[0]!.kind === 't') {
           const piece = curR.pieces[0]!;
           const span: TextSpan = {
             rStart: curR.start,
@@ -409,7 +704,12 @@ function parseDocxBody(xml: string) {
           const at = context();
           const end = pos(at) + at.data.length;
           const raw = xml.slice(pprRprStart, end);
-          if (normalizeRpr(raw) !== null) curP!.pprRpr = { start: pprRprStart, end, raw };
+          const flags = inspectRprVisibility(raw);
+          if (flags.blocked || flags.vanish || flags.webHidden) {
+            curP!.pprRprHidden = true;
+          } else {
+            curP!.pprRpr = { start: pprRprStart, end, raw };
+          }
           inPprRpr = false;
         }
       }
@@ -419,7 +719,11 @@ function parseDocxBody(xml: string) {
     }
 
     if (curP && name === 'w:p') {
-      if (!curP.hasAnyContent && !curP.hasBlockedChild) {
+      const inTable = tblStyleStack.length > 0;
+      const tblStyleId = tblStyleStack.at(-1);
+      const pHidden = curP.hasBlockedChild || curP.pprRprHidden || styles.isParagraphStyleIndeterminate(curP.pStyleId) ||
+        styles.isRunHidden(inTable, tblStyleId, curP.pStyleId, curP.pprRStyleId, curP.pprRpr?.raw ?? '');
+      if (!curP.hasAnyContent && !pHidden) {
         const at = context();
         const end = empty ? curP.start + curP.tag.length : pos(at);
         segments.push({
@@ -439,25 +743,62 @@ function parseDocxBody(xml: string) {
   return segments;
 }
 
+async function resolveStyles(zip: JSZip, docPart: string, contentTypeStylesPart?: string): Promise<StyleVisibilityResolver> {
+  const docDir = posix.dirname(docPart) === '.' ? '' : posix.dirname(docPart);
+  const relsPath = (docDir ? docDir + '/' : '') + '_rels/' + posix.basename(docPart) + '.rels';
+  let stylesPath: string | undefined;
+  const relsXml = await zip.file(relsPath)?.async('string');
+  if (relsXml) {
+    const p = new Parser();
+    p.ns({ [REL_PKG]: 'rel' });
+    p.on('openTag', (name, attrs, decode) => {
+      const local = name.includes(':') ? name.split(':')[1] : name;
+      if (local !== 'Relationship') return;
+      const a = attrs();
+      const type = decode(a.Type ?? '');
+      if (type === REL_OFFICE + '/styles' || type === REL_STRICT + '/styles') {
+        const target = decode(a.Target ?? '');
+        if (target) stylesPath = resolveTarget(docDir, target);
+      }
+    });
+    try { p.parse(relsXml); }
+    catch { return parseStylesVisibility(null, true); }
+  }
+  stylesPath ??= contentTypeStylesPart;
+  if (!stylesPath) {
+    const fallback = zip.file('word/styles.xml');
+    if (!fallback) return parseStylesVisibility(null, false);
+    return parseStylesVisibility(await fallback.async('string'), false);
+  }
+  const stylesFile = zip.file(stylesPath);
+  if (!stylesFile) return parseStylesVisibility(null, true);
+  return parseStylesVisibility(await stylesFile.async('string'), false);
+}
+
 async function loadDocx(bytes: Buffer) {
   try {
     const zip = await JSZip.loadAsync(bytes);
     const types = await zip.file('[Content_Types].xml')?.async('string');
     if (!types) throw new Error('missing content types');
     let part: string | undefined;
+    let stylesPart: string | undefined;
     const parser = new Parser();
     parser.ns({ 'http://schemas.openxmlformats.org/package/2006/content-types': 'ct' });
     parser.on('openTag', (name, attributes, decode) => {
       if (name !== 'ct:Override') return;
       const { ContentType, PartName } = attributes();
-      if (ContentType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml' && PartName) {
+      if (!PartName) return;
+      if (ContentType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml') {
         part = decode(PartName).replace(/^\//, '');
+      } else if (ContentType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml') {
+        stylesPart = decode(PartName).replace(/^\//, '');
       }
     });
     parser.parse(types);
     const xml = part && await zip.file(part)?.async('string');
     if (!part || !xml) throw new Error('missing Word main part');
-    const segments = parseDocxBody(xml);
+    const styles = await resolveStyles(zip, part, stylesPart);
+    const segments = parseDocxBody(xml, styles);
     return { zip, part, xml, segments };
   } catch {
     throw new HttpError(415, '无法编辑这个 DOCX 的正文');

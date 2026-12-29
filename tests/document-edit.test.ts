@@ -304,6 +304,90 @@ test('DOCX in-place editor merges identical runs, preserves hint/lang and read-o
   assert.equal(reread.segments[6].text, 'Plain empty cell');
 });
 
+test('DOCX editor locks runs hidden via inherited styles, cycles, or broken styles.xml across read and apply', async (tCtx) => {
+  const t = await testHost(), project = testDirectory('docx-styles-');
+  tCtx.after(() => t.close());
+  const topic = t.topics.create({ title: 'DOCX styles', refs: [{ path: project }] });
+  const ref = t.topics.refsOf(topic.id)[0]!;
+  const api = documentApi(t.host.url, topic.id);
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const rels = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+  // 1. Character style with w:vanish, paragraph style with basedOn w:vanish, explicit w:vanish val="0" override, and cyclic basedOn.
+  const styledPath = join(project, 'inherited-hidden.docx');
+  const styledRes = refResource(ref.refId, 'inherited-hidden.docx');
+  const styledZip = new JSZip();
+  styledZip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>');
+  styledZip.file('_rels/.rels', `<Relationships xmlns="${rels}"><Relationship Id="rId1" Type="${office}/officeDocument" Target="word/document.xml"/></Relationships>`);
+  styledZip.file('word/_rels/document.xml.rels', `<Relationships xmlns="${rels}"><Relationship Id="rId1" Type="${office}/styles" Target="styles.xml"/></Relationships>`);
+  styledZip.file('word/styles.xml', `<w:styles xmlns:w="${word}">
+    <w:style w:type="character" w:styleId="HiddenChar"><w:rPr><w:vanish/></w:rPr></w:style>
+    <w:style w:type="paragraph" w:styleId="HiddenParaBase"><w:rPr><w:webHidden/></w:rPr></w:style>
+    <w:style w:type="paragraph" w:styleId="HiddenParaChild"><w:basedOn w:val="HiddenParaBase"/></w:style>
+    <w:style w:type="paragraph" w:styleId="SepStyle"><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:style>
+    <w:style w:type="paragraph" w:styleId="CycleA"><w:basedOn w:val="CycleB"/></w:style>
+    <w:style w:type="paragraph" w:styleId="CycleB"><w:basedOn w:val="CycleA"/></w:style>
+  </w:styles>`);
+  styledZip.file('word/document.xml', `<w:document xmlns:w="${word}"><w:body>
+    <w:p>
+      <w:r><w:rPr><w:rStyle w:val="HiddenChar"/></w:rPr><w:t>CharHidden</w:t></w:r>
+      <w:r><w:rPr><w:rStyle w:val="HiddenChar"/><w:vanish w:val="0"/></w:rPr><w:t>ExplicitVisible</w:t></w:r>
+      <w:r><w:t>PlainVisible</w:t></w:r>
+    </w:p>
+    <w:p><w:pPr><w:pStyle w:val="SepStyle"/></w:pPr><w:r><w:t>ParaMarkVanishOnly</w:t></w:r></w:p>
+    <w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>
+    <w:p><w:pPr><w:pStyle w:val="HiddenParaChild"/></w:pPr><w:r><w:t>InheritedParaHidden</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="CycleA"/></w:pPr><w:r><w:t>CyclicStylePara</w:t></w:r></w:p>
+  </w:body></w:document>`);
+  writeFileSync(styledPath, await styledZip.generateAsync({ type: 'nodebuffer' }));
+
+  const data = await api.read(styledRes).then((r) => r.json());
+  assert.deepEqual(data.segments, [
+    { index: 0, text: 'ExplicitVisible' },
+    { index: 1, text: 'PlainVisible' },
+    { index: 2, text: 'ParaMarkVanishOnly' },
+  ]);
+  // Applying out-of-range segment (trying to touch hidden text) is rejected; editing visible text leaves hidden runs intact.
+  assert.equal((await api.save({ resource: styledRes, revision: data.revision, segments: [{ index: 3, text: 'Nope' }] })).status, 400);
+  assert.equal((await api.save({ resource: styledRes, revision: data.revision, segments: [{ index: 1, text: 'EditedVisible' }] })).status, 200);
+  const savedXml = await (await JSZip.loadAsync(readFileSync(styledPath))).file('word/document.xml')!.async('string');
+  assert(savedXml.includes('<w:t>CharHidden</w:t>'));
+  assert(savedXml.includes('<w:t>InheritedParaHidden</w:t>'));
+  assert(savedXml.includes('<w:t>CyclicStylePara</w:t>'));
+  assert(savedXml.includes('<w:t>EditedVisible</w:t>'));
+
+  // 2. Declared styles.xml missing from package -> indeterminate styles keep all runs read-only.
+  const brokenPath = join(project, 'broken-styles.docx');
+  const brokenRes = refResource(ref.refId, 'broken-styles.docx');
+  const brokenZip = new JSZip();
+  brokenZip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  brokenZip.file('word/_rels/document.xml.rels', `<Relationships xmlns="${rels}"><Relationship Id="rId1" Type="${office}/styles" Target="missing-styles.xml"/></Relationships>`);
+  brokenZip.file('word/document.xml', `<w:document xmlns:w="${word}"><w:body><w:p><w:r><w:t>Uncertain</w:t></w:r></w:p></w:body></w:document>`);
+  writeFileSync(brokenPath, await brokenZip.generateAsync({ type: 'nodebuffer' }));
+  const brokenData = await api.read(brokenRes).then((r) => r.json());
+  assert.deepEqual(brokenData.segments, []);
+
+  // 3. Absent styles.xml with styled run -> styled run locked, plain unstyled run editable; docDefaults vanish locks unstyled runs.
+  const noStylesPath = join(project, 'no-styles.docx');
+  const noStylesRes = refResource(ref.refId, 'no-styles.docx');
+  const noStylesZip = new JSZip();
+  noStylesZip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  noStylesZip.file('word/document.xml', `<w:document xmlns:w="${word}"><w:body><w:p><w:r><w:rPr><w:rStyle w:val="Unknown"/></w:rPr><w:t>StyledNoPart</w:t></w:r><w:r><w:t>PlainNoPart</w:t></w:r></w:p></w:body></w:document>`);
+  writeFileSync(noStylesPath, await noStylesZip.generateAsync({ type: 'nodebuffer' }));
+  assert.deepEqual((await api.read(noStylesRes).then((r) => r.json())).segments, [{ index: 0, text: 'PlainNoPart' }]);
+
+  const defaultsPath = join(project, 'defaults-hidden.docx');
+  const defaultsRes = refResource(ref.refId, 'defaults-hidden.docx');
+  const defaultsZip = new JSZip();
+  defaultsZip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>');
+  defaultsZip.file('word/_rels/document.xml.rels', `<Relationships xmlns="${rels}"><Relationship Id="rId1" Type="${office}/styles" Target="styles.xml"/></Relationships>`);
+  defaultsZip.file('word/styles.xml', `<w:styles xmlns:w="${word}"><w:docDefaults><w:rPrDefault><w:rPr><w:b></w:b><w:vanish/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>`);
+  defaultsZip.file('word/document.xml', `<w:document xmlns:w="${word}"><w:body><w:p><w:r><w:t>DefaultHidden</w:t></w:r><w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>ShownOverride</w:t></w:r></w:p></w:body></w:document>`);
+  writeFileSync(defaultsPath, await defaultsZip.generateAsync({ type: 'nodebuffer' }));
+  assert.deepEqual((await api.read(defaultsRes).then((r) => r.json())).segments, [{ index: 0, text: 'ShownOverride' }]);
+});
+
 test('XLSX in-place editor loads per sheet, locks formulas/array-ranges/merges/dates/rich-text/protected sheets, and writes losslessly', async (tCtx) => {
   const t = await testHost(), project = testDirectory('xlsx-edit-');
   tCtx.after(() => t.close());
@@ -488,11 +572,225 @@ test('office-edit browser helpers match Node SHA-256 fallback and enforce XLSX v
   assert.deepEqual(parseXlsxInputValue('2027', { origValue: '2026', textFormat: false }), { value: '2027' });
   // '@' text-formatted empty cell keeps string type.
   assert.deepEqual(parseXlsxInputValue('42', { origValue: null, textFormat: true }), { value: '42' });
-  // Leading-zero codes stay strings; plain numbers on numeric/empty cells become numbers.
+  // Leading-zero codes stay strings; plain numbers within 15 significant digits become numbers; >15 sig digits (int or decimal) stay strings.
   assert.deepEqual(parseXlsxInputValue('00123', { origValue: null, textFormat: false }), { value: '00123' });
   assert.deepEqual(parseXlsxInputValue('-88.5', { origValue: 10, textFormat: false }), { value: -88.5 });
+  assert.deepEqual(parseXlsxInputValue('0.123456789012345', { origValue: 0, textFormat: false }), { value: 0.123456789012345 });
+  assert.deepEqual(parseXlsxInputValue('0.1234567890123456', { origValue: 0, textFormat: false }), { value: '0.1234567890123456' });
+  assert.deepEqual(parseXlsxInputValue('0.123456789012345678', { origValue: 0, textFormat: false }), { value: '0.123456789012345678' });
+  assert.deepEqual(parseXlsxInputValue('-1234567890.123456', { origValue: 0, textFormat: false }), { value: '-1234567890.123456' });
   assert.deepEqual(parseXlsxInputValue('12345678901234567', { origValue: null, textFormat: false }), { value: '12345678901234567' });
   assert.deepEqual(parseXlsxInputValue('false', { origValue: true, textFormat: false }), { value: false });
+});
+
+test('XLSX sheet-switch race (First -> delayed Second -> cached First) keeps First bound and saves to sheet 0', async (tCtx) => {
+  const t = await testHost(), project = testDirectory('xlsx-race-');
+  tCtx.after(() => t.close());
+  const topic = t.topics.create({ title: 'XLSX race', refs: [{ path: project }] });
+  const ref = t.topics.refsOf(topic.id)[0]!;
+  const path = join(project, 'race.xlsx');
+  const resource = refResource(ref.refId, 'race.xlsx');
+  const ss = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const relPkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const relOffice = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>');
+  zip.file('_rels/.rels', `<Relationships xmlns="${relPkg}"><Relationship Id="rId1" Type="${relOffice}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+  zip.file('xl/workbook.xml', `<workbook xmlns="${ss}" xmlns:r="${relOffice}"><sheets><sheet name="First" sheetId="1" r:id="rId1"/><sheet name="Second" sheetId="2" r:id="rId2"/></sheets></workbook>`);
+  zip.file('xl/_rels/workbook.xml.rels', `<Relationships xmlns="${relPkg}"><Relationship Id="rId1" Type="${relOffice}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${relOffice}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`);
+  zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="${ss}"><sheetData><row r="1"><c r="A1"><v>11</v></c></row></sheetData></worksheet>`);
+  zip.file('xl/worksheets/sheet2.xml', `<worksheet xmlns="${ss}"><sheetData><row r="1"><c r="A1"><v>22</v></c></row></sheetData></worksheet>`);
+  writeFileSync(path, await zip.generateAsync({ type: 'nodebuffer' }));
+
+  const { documentEdit } = await import(new URL('../src/plugins/works/web/document-edit.js', import.meta.url).href) as {
+    documentEdit: (opts: Record<string, unknown>) => {
+      beforeSheetChange(): boolean;
+      onSheetChanged(index: number): Promise<void>;
+    };
+  };
+
+  type Listener = (ev: Record<string, unknown>) => void;
+  const makeEl = (tag = 'div') => {
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, Set<Listener>>();
+    const el: Record<string, unknown> = {
+      tag,
+      hidden: false,
+      disabled: false,
+      inert: false,
+      open: false,
+      isConnected: true,
+      textContent: '',
+      value: '',
+      title: '',
+      tabIndex: -1,
+      dataset: {} as Record<string, string>,
+      children: [] as unknown[],
+      classList: {
+        add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+        remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+        toggle: (n: string, force?: boolean) => (force === undefined ? (classes.has(n) ? (classes.delete(n), false) : (classes.add(n), true)) : (force ? classes.add(n) : classes.delete(n), force)),
+        contains: (n: string) => classes.has(n),
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      removeAttribute: (k: string) => attrs.delete(k),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      addEventListener: (name: string, fn: Listener) => {
+        if (!listeners.has(name)) listeners.set(name, new Set());
+        listeners.get(name)!.add(fn);
+      },
+      removeEventListener: (name: string, fn: Listener) => listeners.get(name)?.delete(fn),
+      dispatch: (name: string, ev: Record<string, unknown> = {}) => {
+        for (const fn of [...(listeners.get(name) ?? [])]) fn(ev);
+      },
+      contains: (node: unknown) => node === el || (el.children as unknown[]).includes(node),
+      closest: (sel: string) => {
+        if (sel === 'td[data-editable="1"]' && el.tag === 'td' && (el.dataset as Record<string, string>).editable === '1') return el;
+        return null;
+      },
+      replaceChildren: (...kids: unknown[]) => { el.children = kids; },
+      querySelector: (sel: string) => {
+        if (sel === 'table.sheet') return (el.children as Record<string, unknown>[]).find((c) => c.tag === 'table') ?? null;
+        return null;
+      },
+      querySelectorAll: (sel: string) => (sel === 'tbody td[data-ref]' ? (el.children as unknown[]) : []),
+      focus: () => {},
+      select: () => {},
+    };
+    return el;
+  };
+
+  const ids = new Map<string, ReturnType<typeof makeEl>>();
+  for (const id of [
+    'stage', 'file-status', 'file-status-text', 'file-status-save', 'file-actions', 'file-editor',
+    'file-reload', 'file-reveal', 'file-save', 'file-discard', 'file-launch', 'document-modes',
+    'file-read-mode', 'file-edit-mode', 'file-more', 'document-tools',
+  ]) ids.set(id, makeEl());
+
+  const stage = ids.get('stage')!;
+  let activeSheet = 0;
+  let currentTd!: ReturnType<typeof makeEl>;
+  let currentTable!: ReturnType<typeof makeEl>;
+  const renderSheetDom = (sheetIndex: number, initialValue: string) => {
+    if (currentTable) currentTable.isConnected = false;
+    const td = makeEl('td');
+    td.dataset = { ref: 'A1', row: '1', col: '1' };
+    td.textContent = initialValue;
+    const table = makeEl('table');
+    table.dataset = { sheetIndex: String(sheetIndex) };
+    table.children = [td];
+    stage.children = [table];
+    currentTable = table;
+    currentTd = td;
+  };
+  renderSheetDom(0, '11');
+
+  const records = new Map<string, string>();
+  const mockSessionStorage = {
+    get length() { return records.size; },
+    key: (i: number) => [...records.keys()][i] ?? null,
+    getItem: (k: string) => records.get(k) ?? null,
+    setItem: (k: string, v: string) => records.set(k, v),
+    removeItem: (k: string) => records.delete(k),
+  };
+  const draftFactory = runInNewContext(readFileSync(new URL('../console/app/document-drafts.js', import.meta.url), 'utf8') + '\ndocumentDraftStore') as unknown;
+  const mockWindow = { sessionStorage: mockSessionStorage, top: {}, addEventListener: () => {} };
+  const mockDocument = {
+    getElementById: (id: string) => ids.get(id) ?? null,
+    createElement: (tag: string) => makeEl(tag),
+    addEventListener: () => {},
+  };
+
+  const waiting = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const putPayloads: { cells?: { sheet: number; ref: string; value: unknown }[] }[] = [];
+  let reloaded = false;
+  const origFetch = globalThis.fetch;
+  const savedGlobals = {
+    document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+    window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
+    location: Object.getOwnPropertyDescriptor(globalThis, 'location'),
+    documentDraftStore: Object.getOwnPropertyDescriptor(globalThis, 'documentDraftStore'),
+  };
+
+  Object.defineProperty(globalThis, 'document', { value: mockDocument, configurable: true });
+  Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true });
+  Object.defineProperty(globalThis, 'location', { value: { reload: () => { reloaded = true; } }, configurable: true });
+  Object.defineProperty(globalThis, 'documentDraftStore', { value: draftFactory, configurable: true });
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const fullUrl = rawUrl.startsWith('/') ? t.host.url + rawUrl : rawUrl;
+    const parsed = new URL(fullUrl);
+    if (init?.method === 'PUT' && parsed.pathname.endsWith('/files/edit')) {
+      putPayloads.push(JSON.parse(String(init.body)));
+    }
+    if ((!init?.method || init.method === 'GET') && parsed.pathname.endsWith('/files/edit') && parsed.searchParams.get('sheet') === '1') {
+      waiting.resolve();
+      await release.promise;
+    }
+    return origFetch(fullUrl, init);
+  }) as typeof fetch;
+
+  try {
+    const words = new Proxy({}, { get: (_t, k) => String(k) });
+    const editor = documentEdit({
+      topic: topic.id,
+      resource,
+      view: { capabilities: { editable: true }, open: { renderer: 'xlsx' }, reveal: false, launch: false },
+      words,
+      windowWithDrafts: mockWindow,
+      onMode: () => {},
+      refreshReading: async () => {},
+      office: { activeSheetIndex: () => activeSheet },
+    });
+
+    // Enter edit mode on Sheet 0 (First)
+    await (ids.get('file-edit-mode')!.onclick as () => Promise<void>)();
+    assert.equal(currentTd!.textContent, '11');
+
+    // Switch to Sheet 1 (delayed), then immediately back to cached Sheet 0
+    editor.beforeSheetChange();
+    activeSheet = 1;
+    renderSheetDom(1, '22');
+    const staleLoad = editor.onSheetChanged(1);
+    await waiting.promise;
+
+    editor.beforeSheetChange();
+    activeSheet = 0;
+    renderSheetDom(0, '11');
+    await editor.onSheetChanged(0);
+    assert.equal(currentTd!.textContent, '11');
+
+    // Release delayed Sheet 1 response: Sheet 0 DOM & binding must stay intact
+    release.resolve();
+    await staleLoad;
+    assert.equal(activeSheet, 0);
+    assert.equal((currentTable.dataset as Record<string, string>).sheetIndex, '0');
+    assert.equal(currentTd.textContent, '11');
+
+    // Edit A1 -> 55 on Sheet 0 and save via quick Save button
+    (currentTable.dispatch as (n: string, e: Record<string, unknown>) => void)('dblclick', { target: currentTd });
+    const input = (currentTd.children as ReturnType<typeof makeEl>[])[0]!;
+    input.value = '55';
+    (input.dispatch as (n: string, e: Record<string, unknown>) => void)('keydown', { key: 'Enter', preventDefault: () => {} });
+    assert.equal(currentTd.textContent, '55');
+
+    await (ids.get('file-status-save')!.onclick as () => Promise<void>)();
+    assert.equal(reloaded, true);
+    assert.deepEqual(putPayloads.at(-1)?.cells, [{ sheet: 0, ref: 'A1', value: 55 }]);
+
+    const updated = await JSZip.loadAsync(readFileSync(path));
+    assert.match(await updated.file('xl/worksheets/sheet1.xml')!.async('string'), /<v>55<\/v>/);
+    assert.match(await updated.file('xl/worksheets/sheet2.xml')!.async('string'), /<v>22<\/v>/);
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const [k, desc] of Object.entries(savedGlobals)) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete (globalThis as Record<string, unknown>)[k];
+    }
+  }
 });
 
 test('archived, shared, internal and unsupported resources stay read-only', async () => {

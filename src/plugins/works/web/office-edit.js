@@ -327,7 +327,7 @@ export function formatSheetValue(value) {
  * - Empty string -> null (clear cell).
  * - Existing text cells and '@' text-formatted cells keep string type.
  * - Existing boolean cells accept TRUE/FALSE as boolean.
- * - Strict finite decimal numbers (no leading zeros, <= 15 integer digits) on numeric/empty cells become number.
+ * - Strict finite decimal numbers (no leading zeros, <= 15 significant digits) on numeric/empty cells become number.
  */
 export function parseXlsxInputValue(raw, { origValue, textFormat }) {
   if (raw.startsWith('=')) return { error: 'formula' };
@@ -338,17 +338,17 @@ export function parseXlsxInputValue(raw, { origValue, textFormat }) {
     return { value: trimmed.toLowerCase() === 'true' };
   }
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
-    const intPart = trimmed.replace(/^-/, '').split('.')[0];
+    const sig = trimmed.replace(/^-/, '').replace('.', '').replace(/^0+/, '');
     const num = Number(trimmed);
-    if (intPart.length <= 15 && Number.isFinite(num)) return { value: num };
+    if (sig.length <= 15 && Number.isFinite(num)) return { value: num };
   }
   return { value: raw };
 }
 
 export function mountEditableSheet(stage, sheetModel, edits, { t, onChange, onFormulaBlocked, onSaveShortcut }) {
   const table = stage.querySelector('table.sheet');
-  if (!table) {
-    return { commitActive: () => true, translate: () => {}, dispose: () => {} };
+  if (!table || (table.dataset.sheetIndex !== undefined && Number(table.dataset.sheetIndex) !== sheetModel.index)) {
+    return { sheetIndex: null, commitActive: () => true, translate: () => {}, dispose: () => {} };
   }
   const sheetIndex = sheetModel.index;
   const mergeRanges = parseRangeList(sheetModel.merges);
@@ -412,6 +412,7 @@ export function mountEditableSheet(stage, sheetModel, edits, { t, onChange, onFo
   }
 
   function commitValue(td, ref, nextVal) {
+    if (!table.isConnected || (table.dataset.sheetIndex !== undefined && Number(table.dataset.sheetIndex) !== sheetIndex)) return;
     const orig = Object.hasOwn(rawValues, ref) ? rawValues[ref] : null;
     const key = editKey(ref);
     if (nextVal === orig && (nextVal === null || typeof nextVal === typeof orig)) {
@@ -519,6 +520,7 @@ export function mountEditableSheet(stage, sheetModel, edits, { t, onChange, onFo
   table.addEventListener('keydown', onKeyDown);
 
   return {
+    sheetIndex,
     commitActive: () => closeActive(true),
     translate() {
       for (const td of cells) applyLockTitle(td);
