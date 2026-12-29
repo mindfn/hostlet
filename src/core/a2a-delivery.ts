@@ -200,11 +200,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   function* recentContacts(topicId: string): Iterable<string> {
-    // Only what the owner (or an ownerAlias) said moves this: notices, schedules, relays, and incoming external
-    // messages never steal the recent conversation. Both local agents and external plugin members count.
-    const senders = [OWNER_ID, ...members.ownerAliases()];
+    // Only what the owner said moves this. Both local agents and external participants can be contacts.
     const seen = new Set<string>();
-    for (const { id: messageId, to } of messages.recentBySenders(topicId, senders)) {
+    for (const { id: messageId, to } of messages.recentBySenders(topicId, [OWNER_ID])) {
       for (const id of to) {
         if (seen.has(id) || isPerson(id)) continue;
         if (members.get(id)?.kind === 'agent' && kernel.dismissedInput(topicId, id, messageId)) continue;
@@ -1112,7 +1110,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       // Said is said: the message is in the channel at once. Who it asks decides who is woken to read it.
       message = messages.publish({
         ...(returning ? { id: returning.replyId } : input.id ? { id: input.id } : {}),
-        topicId, from, content: person ? stripMentionMarks(content) : content, to, visibility,
+        topicId, from, source: input.source, content: person ? stripMentionMarks(content) : content, to, visibility,
         replyTo: quote ? undefined : replyTo,
         ...(threadable !== undefined ? { threadable } : {}), ...(storedAttachments ? { attachments: storedAttachments } : {}),
         parts: relay ? [...(parts ?? []), {

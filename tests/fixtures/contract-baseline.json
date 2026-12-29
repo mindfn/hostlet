@@ -19,7 +19,7 @@
   "service instances": ["accepts","adapters","adopt","append","canAppend","detect","hasAdopted","interrupt","list","opening","registerOptions","registerWork","resolveKey","seal","send","session","sessionEnds","sessionPromptParts","sessions","stop","storedSessionAdapter","topicSessions","work"],
   "service measurements": [],
   "service memberHealth": ["status"],
-  "service members": ["acceptsDelivery","canReceive","channelFor","clientEnv","get","isLocal","isRegisteredSender","list","owner","ownerAliases","ownsSender","participants","people","picture","receiver","register","registerChannel","remove","requireId","resolve","resolveExternal","save","setOwner"],
+  "service members": ["acceptsDelivery","canReceive","channelFor","clientEnv","get","isLocal","isRegisteredSender","list","owner","ownsSender","participants","people","picture","receiver","register","registerChannel","remove","requireId","resolve","resolveExternal","save","setOwner"],
   "service memory.sources": ["register"],
   "service messages": ["after","attachTurn","attachment","checkpointReply","closeReply","countAfter","countsAfter","deletedIds","discardReply","floorBefore","floorCount","forMember","get","heads","lastReplier","lastSeq","locate","move","onAppend","openReplies","openReply","page","publish","range","readBy","receipts","remove","reopenReply","repliers","revise","saveAttachment","search","stored","storedRouting","turnsOf","unseen","withPart"],
   "service modelProfiles": ["checkExpiry","checkWakeup","rebuild"],

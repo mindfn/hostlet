@@ -124,7 +124,7 @@ export interface Messages extends MessageReader {
   /** Resolve a topic-bound attachment name for validation, reading and preview. */
   attachment(topicId: string, path: string): AttachmentLocation | undefined;
   /** Add a complete message, optionally recording related state in the same transaction. */
-  publish(input: Pick<Message, 'visibility' | 'threadable'> & { id?: string; topicId: string; from: Sender; content: string; to?: string[]; replyTo?: string; attachments?: string[]; note?: string; parts?: Part[]; steps?: StepSummary; read?: string[] }, recordChange?: (message: Message) => void): Message;
+  publish(input: Pick<Message, 'visibility' | 'threadable' | 'source'> & { id?: string; topicId: string; from: Sender; content: string; to?: string[]; replyTo?: string; attachments?: string[]; note?: string; parts?: Part[]; steps?: StepSummary; read?: string[] }, recordChange?: (message: Message) => void): Message;
   /**
    * Register work that must be recorded in the same transaction as a newly appended message (a reply taking its
    * position included). It runs after the message row and caller bookkeeping, before the channel file is appended;
@@ -360,9 +360,10 @@ export function visibleInTurn(
   return visibleTo(messageVisibility, null);
 }
 
-type Routing = Pick<Message, 'to' | 'visibility'>;
-// The routing cell of older rows is just the recipient list. Keep the scope with that list in the same index.
-const pack = (to: string[], visibility: Message['visibility']) => JSON.stringify(visibility === undefined ? to : { to, visibility });
+type Routing = Pick<Message, 'to' | 'visibility' | 'source'>;
+// The channel is authoritative. Index optional envelope fields with the recipient list.
+const pack = (to: string[], visibility: Message['visibility'], source?: string) =>
+  JSON.stringify(visibility === undefined && source === undefined ? to : { to, visibility, source });
 function routing(raw: string): Routing {
   const value = JSON.parse(raw) as string[] | Routing;
   return Array.isArray(value) ? { to: value } : value;
@@ -524,7 +525,7 @@ export const messagesPlugin: Plugin = {
               }
             }
             partsCount.set(line.id, parts.length);
-            insert.run(line.id, topic.id, line.seq ?? null, line.from.kind, line.from.id, pack(line.to ?? [], line.visibility), line.replyTo ?? null, line.id, line.threadable === undefined ? null : Number(line.threadable), JSON.stringify(line.attachments ?? []),
+            insert.run(line.id, topic.id, line.seq ?? null, line.from.kind, line.from.id, pack(line.to ?? [], line.visibility, line.source), line.replyTo ?? null, line.id, line.threadable === undefined ? null : Number(line.threadable), JSON.stringify(line.attachments ?? []),
               line.content ?? '', JSON.stringify(parts), steps ? JSON.stringify(steps) : null, line.status ?? null, line.turnId ?? null, line.retryOf ?? null,
               line.note ?? null, line.terminal?.reason ?? null, JSON.stringify(line.read ?? []), line.createdAt ?? 0, null, null);
             count++;
@@ -1024,12 +1025,12 @@ export const messagesPlugin: Plugin = {
         }
         return undefined;
       },
-      publish({ id = newId('msg'), topicId, from, content, to = [], visibility, replyTo, threadable, attachments = [], note, parts = [], steps, read = [] }, recordChange) {
+      publish({ id = newId('msg'), topicId, from, source, content, to = [], visibility, replyTo, threadable, attachments = [], note, parts = [], steps, read = [] }, recordChange) {
         if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
         const packed = packParts(parts, steps);
         const message = store.tx(() => {
           db.prepare('INSERT INTO messages (id, topic_id, seq, from_kind, from_id, to_members, reply_to, root, threadable, attachments, content, parts, steps, note, read_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            .run(id, topicId, lastSeq(topicId) + 1, from.kind, from.id, pack(to, visibility), replyTo ?? null, rootFor(topicId, id, replyTo), threadable === undefined ? null : Number(threadable), JSON.stringify(attachments), content, packed.parts, packed.steps, note ?? null, JSON.stringify(read), Date.now());
+            .run(id, topicId, lastSeq(topicId) + 1, from.kind, from.id, pack(to, visibility, source), replyTo ?? null, rootFor(topicId, id, replyTo), threadable === undefined ? null : Number(threadable), JSON.stringify(attachments), content, packed.parts, packed.steps, note ?? null, JSON.stringify(read), Date.now());
           const saved = stored(id)!;
           recordChange?.(saved);
           appended(saved);
@@ -1049,7 +1050,7 @@ export const messagesPlugin: Plugin = {
         const packed = packParts(parts, steps, was.steps);
         const message = store.tx(() => {
           db.prepare('UPDATE messages SET content = ?, parts = ?, steps = ?, to_members = ? WHERE id = ?')
-            .run(content, packed.parts, packed.steps, pack([...new Set([...was.to, ...tell])], was.visibility), id);
+            .run(content, packed.parts, packed.steps, pack([...new Set([...was.to, ...tell])], was.visibility, was.source), id);
           const now = stored(id)!;
           recordChange?.();
           record(now.topicId, now);
@@ -1099,7 +1100,7 @@ export const messagesPlugin: Plugin = {
         const packed = packParts(parts, steps);
         const message = store.tx(() => {
           db.prepare('UPDATE messages SET seq = ?, to_members = ?, content = ?, parts = ?, steps = ?, status = ?, note = ?, terminal_reason = ?, read_ids = ?, created_at = ? WHERE id = ?')
-            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, nextVisibility), content, packed.parts, packed.steps, status, note ?? open.note, reason ?? null, JSON.stringify(read), publishedAt, id);
+            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, nextVisibility, open.source), content, packed.parts, packed.steps, status, note ?? open.note, reason ?? null, JSON.stringify(read), publishedAt, id);
           const message = stored(id)!;
           settle?.(message);
           if (open.seq === null) appended(message);

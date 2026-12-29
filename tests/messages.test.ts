@@ -473,7 +473,11 @@ test('messages project per-member readBy receipts from the SQLite index across f
 
   // 9. attachTurn attaches a later message's id onto an earlier published post (reply.seq < source.seq) and pushes message.reads.
   const earlyPost = t.messages.publish({ topicId: topic.id, from: fromMember(ann.id), content: 'Early independent post' });
-  const appendedSource = t.messages.publish({ topicId: topic.id, from: owner, content: 'Arrived mid-turn' });
+  const appendedSource = t.a2a.send({
+    topicId: topic.id, from: owner, source: 'feishu', targets: [], content: 'Arrived mid-turn',
+  }).message;
+  const revisedSource = t.messages.revise(appendedSource.id, { content: appendedSource.content, parts: [] });
+  assert.equal(revisedSource.source, 'feishu');
   t.messages.attachTurn(earlyPost.id, { turnId: 'turn_attached', parts: [], read: [appendedSource.id] });
   assert.ok(earlyPost.seq! < appendedSource.seq!);
   assert.deepEqual(readsEvents.at(-1), {
@@ -500,7 +504,9 @@ test('messages project per-member readBy receipts from the SQLite index across f
   db2.exec('DROP TABLE messages');
   db2.close();
   rebuilt = await testHost(t.home);
-  assert.deepEqual((await detail(appendedSource.id, rebuilt)).readBy, { [ann.id]: { replyId: earlyPost.id, state: 'answered' } });
+  const afterRebuild = await detail(appendedSource.id, rebuilt);
+  assert.equal(afterRebuild.source, 'feishu');
+  assert.deepEqual(afterRebuild.readBy, { [ann.id]: { replyId: earlyPost.id, state: 'answered' } });
 
   // 12. Rebuilding when a revised message in channel.jsonl carries duplicate read IDs succeeds cleanly.
   const dupReply = rebuilt.messages.publish({

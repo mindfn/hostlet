@@ -101,11 +101,6 @@ export type PluginMemberRegistration = Omit<Identity, 'needsHandling'> & {
   needsHandling?: boolean;
   /** Resolving acknowledges delivery. Keep the credential to reply after the receive call. */
   receive?: (delivery: PluginDelivery) => void | Promise<void>;
-  /**
-   * This identity is the owner's own private chat (the plugin is trusted in-process to say so): what it sends counts
-   * as the owner's own words, like the console. Declare it only for a chat bound to the owner themself.
-   */
-  ownerAlias?: true;
 };
 export type PluginMemberSend = Pick<Message, 'topicId' | 'content' | 'visibility' | 'threadable'> & {
   targets?: string[];
@@ -218,8 +213,6 @@ export interface Members {
   channelFor(id: string): ExternalChannelHandler | undefined;
   receiver(id: string): PluginMemberRegistration['receive'];
   isRegisteredSender(sender: Sender): boolean;
-  /** The plugin members registered now as the owner's own private chat (`ownerAlias`). */
-  ownerAliases(): string[];
   /** The active plugin context which registered this channel identity may receive its private submission. */
   ownsSender(plugin: Ctx, id: string): boolean;
   register(ctx: Ctx, declaration: PluginMemberRegistration): PluginMember;
@@ -252,7 +245,7 @@ export function membersPlugin(home: Home): Plugin {
         withPicture({ ...member, kind: 'agent' }, avatarPng ? profilePicture(avatarPng) : undefined));
       let profiles = readAll();
       const find = (id: string) => profiles.find(({ member }) => member.id === id);
-      const registered = new Map<string, { plugin: Ctx; sender: PluginMember['sender']; receive?: PluginMemberRegistration['receive']; ownerAlias?: true }>();
+      const registered = new Map<string, { plugin: Ctx; sender: PluginMember['sender']; receive?: PluginMemberRegistration['receive'] }>();
       const pluginProfile = (stored: StoredPluginMember, enabled = registered.has(stored.id)): PluginProfile => {
         const { avatarPng, ...override } = stored.override ?? {};
         const member: MemberProfile = {
@@ -553,9 +546,8 @@ export function membersPlugin(home: Home): Plugin {
       },
       receiver: (id) => registered.get(id)?.receive,
       isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender || senders.has(sender),
-      ownerAliases: () => [...registered].filter(([, one]) => one.ownerAlias).map(([id]) => id),
       ownsSender: (plugin, id) => registered.get(id)?.plugin === plugin,
-      register(plugin, { namespace, receive, needsHandling, ownerAlias, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest, topics, ...unknown }) {
+      register(plugin, { namespace, receive, needsHandling, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest, topics, ...unknown }) {
         // The host always supplies identity and adapter. Unsupported declarations must never silently grant local access.
         const unsupported = Object.keys(unknown).filter((key) => !['id', 'kind', 'adapter'].includes(key));
         if (unsupported.length) throw new ArgsError('未知的本机成员字段 ' + unsupported.join(', '));
@@ -581,7 +573,7 @@ export function membersPlugin(home: Home): Plugin {
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
         const sender = Object.freeze({ kind: 'member' as const, id });
         // Each registration gets a fresh callback, even if plugin code reuses the same function after reload.
-        const active = { plugin, sender, receive: receive && ((input: PluginDelivery) => receive(input)), ...(ownerAlias === true ? { ownerAlias } : {}) };
+        const active = { plugin, sender, receive: receive && ((input: PluginDelivery) => receive(input)) };
         writePlugin({ id, identity, receives: receive !== undefined, override: previous?.override }, true);
         registered.set(id, active);
         plugin.effect(() => {

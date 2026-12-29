@@ -43,13 +43,11 @@ const demo: Plugin = {
   },
 };
 
-const channels: Record<string, import('../src/core/members.ts').PluginMember> = {};
+let group: import('../src/core/members.ts').PluginMember;
 const im: Plugin = {
   name: 'owner-im',
   start(ctx) {
-    const members = ctx.get('members');
-    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerAlias: true, receive: () => {} });
-    channels.group = members.register(ctx, { namespace: 'group', name: '群聊', handle: 'group-im' });
+    group = ctx.get('members').register(ctx, { namespace: 'group', name: '群聊', handle: 'group-im' });
   },
 };
 
@@ -100,8 +98,9 @@ async function consentHost(home?: string) {
 
 type DemoHost = Awaited<ReturnType<typeof consentHost>>;
 
-const chat = (t: DemoHost, content: string, replyTo?: string, from = channels.mine!) =>
-  from.send({ topicId: t.topic.id, content, targets: [], ...(replyTo ? { replyTo } : {}) }).message.id;
+const chat = (t: DemoHost, content: string, replyTo?: string) =>
+  t.a2a.send({ topicId: t.topic.id, from: { kind: 'member', id: 'owner' }, source: 'weixin',
+    content, replyTo, targets: [] }).message.id;
 
 test('the owner replying yes to an approval card settles it on their words, and the step runs once', async (suite) => {
   const t = await consentHost();
@@ -279,14 +278,12 @@ test('members.save binds the member as it was: an unchanged member is updated, a
   assert.equal((t.members.get(t.bob.id)!.options as { model?: string }).model, 'm-newer');
 });
 
-test('a plugin member not declared as ownerAlias, or an unregistered ownerAlias, settles nothing even replying to the card', async (suite) => {
+test('a group member cannot relay consent to an owner card even when replying directly', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
   const id = await t.ask('demo.flip', { what: 'a' });
-  assert.match(await t.consent(chat(t, '好', id, channels.group!)), /不是这张卡的收件人说的/);
-  const wordsFromMine = chat(t, '可以', id, channels.mine!);
-  await t.host.runtime.disable('owner-im');
-  assert.match(await t.consent(wordsFromMine), /不是这张卡的收件人说的/);
+  const words = group.send({ topicId: t.topic.id, content: '好', replyTo: id, targets: [] }).message.id;
+  assert.match(await t.consent(words), /不是这张卡的收件人说的/);
   assert.equal(t.card(id).state, 'pending');
   assert.deepEqual(state.runs, []);
 });
@@ -299,11 +296,13 @@ test('the owner\'s own chat answers only the card it directly replies to, once, 
   // No reply: answers nothing.
   assert.match(await answer(chat(t, '好')), /不是直接回复这张卡/);
   // Replying to an ordinary message: settles no card.
-  const note = await t.say('普通消息', { targets: [channels.mine!.id] });
+  const note = await t.say('普通消息', { targets: ['owner'] });
   assert.match(await answer(chat(t, '可以', note.id)), /不是直接回复这张卡/);
   assert.equal(t.card(card).state, 'pending');
   // Replying to the card settles it once even hours later.
   const words = chat(t, '可以', card);
+  assert.equal(t.messages.get(words)?.source, 'weixin');
+  await t.host.runtime.disable('owner-im');
   const now = Date.now;
   try {
     Date.now = () => now() + 6 * 3_600_000;

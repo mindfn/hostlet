@@ -260,7 +260,7 @@ export const stepsSchema = object({ count: countValue, tools: countValue, failed
 
 export const messageSchema = object({
   id: stringValue, topicId: stringValue, seq: { type: ['integer', 'null'] },
-  from: senderSchema, to: strings, replyTo: nullableString, thread: nullableString, floorEarlier: countValue, threadable: booleanValue, attachments: strings,
+  from: senderSchema, source: stringValue, to: strings, replyTo: nullableString, thread: nullableString, floorEarlier: countValue, threadable: booleanValue, attachments: strings,
   content: stringValue, parts: partsSchema, steps: stepsSchema,
   /** Absent or `all`: everyone. `local`: only confirmed local identities. A list: those members. */
   visibility: { oneOf: [{ type: 'string', enum: ['all', 'local'] }, strings] },

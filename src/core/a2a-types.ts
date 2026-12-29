@@ -206,7 +206,7 @@ export const floorExcerpt = (message?: Message) => {
   return chars.length > 16 ? `${chars.slice(0, 16).join('')}…` : clean || '原楼';
 };
 
-export type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
+export type SendInput = Pick<Message, 'visibility' | 'threadable' | 'source'> & {
   id?: string;
   topicId: string; from: Sender; content: string; targets?: string[]; replyTo?: string;
   requireRecipient?: boolean;
@@ -253,6 +253,7 @@ export interface A2A extends HandoffConsumer {
    * On a hand-off, the root bounds the audience. Omit `replyTo` to start a new main-line message.
    * `quote` keeps a citation on the main line. `gather` asks for a single completion once all clients finish.
    *
+   * `source`: the entry surface, set by the trusted in-process caller. It does not change the sender's identity.
    * `parts`: structured content such as a card or an external excerpt. Excerpts carry their own original text.
    * Plugin members use explicit targets. Identities declared as conversation input share the
    * person's recipient fallback when their target list is empty.

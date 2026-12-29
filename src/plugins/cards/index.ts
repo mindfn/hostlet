@@ -883,9 +883,7 @@ export default function cardsPlugin(home?: Home): Plugin {
       http: ['POST', '/api/cards/:id/answer'], agent: true,
       async run({ id, on, ...answer }, { member, topicId }) {
         if (member && on !== undefined) {
-          // A recipient's own words replying directly to this card are their answer; a member relays them. A plugin
-          // member declared as the owner's own chat speaks as the owner. Whether the card still waits, and whether
-          // that recipient may answer it, is the answer's own check.
+          // A recipient's own words replying directly to this card are their answer; a member relays them.
           const history = messages.forMember(member.id);
           const words = history.get(on);
           const rawAsked = history.get(id);
@@ -893,9 +891,9 @@ export default function cardsPlugin(home?: Home): Plugin {
           if (!words) throw new HttpError(404, '没有这条消息');
           if (!asked) throw new HttpError(404, '没有这张卡');
           if (words.replyTo !== id) throw new HttpError(409, '这条消息不是直接回复这张卡的');
-          const speaker = words.from.kind === 'member' && members.ownerAliases().includes(words.from.id) && members.get(words.from.id)?.enabled ? OWNER_ID : words.from.id;
-          if (!(cardOf(asked)?.to ?? []).includes(speaker)) throw new HttpError(403, '这条消息不是这张卡的收件人说的');
-          return cards.answer(id, speaker, { ...answer, consent: { evidence: on, relayedBy: member.id } });
+          if (words.from.kind !== 'member' || !cardOf(asked)?.to?.includes(words.from.id))
+            throw new HttpError(403, '这条消息不是这张卡的收件人说的');
+          return cards.answer(id, words.from.id, { ...answer, consent: { evidence: on, relayedBy: member.id } });
         }
         if (member) {
           const turnId = topicId ? a2a.live(topicId).find((turn) => turn.memberId === member.id)?.turnId : undefined;
