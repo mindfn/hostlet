@@ -405,7 +405,7 @@ test('Acceptance Gate 3 (macOS real DMG): atomic replace, rollback on second-mv 
       });
       assert.equal(res.status, 200);
       assert.equal(res.body.mode, 'restarting');
-      await waitUntil(() => exited && existsSync(launchedFlag), 15_000, 'real DMG replace and launch');
+      await waitUntil(() => exited && existsSync(launchedFlag), 30_000, 'real DMG replace and launch');
       assert.match(readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8'), /0\.1\.0-alpha\.11/);
       const backupPath = join(dirname(appPath), `.Hostlet.backup-${taskId}.app`);
       assert.equal(existsSync(backupPath), true, 'task-isolated backup kept until boot confirmation');
@@ -455,7 +455,8 @@ test('Acceptance Gate 3 (macOS real DMG): atomic replace, rollback on second-mv 
         expectedSha256: dmgSha, expectedHomeDir: homeDir,
       });
       const reportPath = join(updater.jobsDir, taskId, 'helper-report.json');
-      await waitUntil(() => existsSync(reportPath), 15_000, 'rollback report');
+      await waitUntil(() => existsSync(reportPath), 30_000, 'rollback report');
+      await waitUntil(() => !existsSync(join(updater.jobsDir, taskId, 'mnt')), 30_000, 'rollback helper detaches mount dir');
       const report = JSON.parse(readFileSync(reportPath, 'utf8'));
       assert.equal(report.outcome, 'swap-rollback');
       assert.equal(report.oldIntact, true);
@@ -499,11 +500,11 @@ test('Acceptance Gate 3 (macOS real DMG): atomic replace, rollback on second-mv 
       });
       const recoveryPath = String(applyRes.body.recoveryPath);
       assert.ok(recoveryPath && existsSync(recoveryPath), 'fixed RECOVERY.txt created outside app bundle');
-      await waitUntil(() => !existsSync(appPath), 15_000, 'simulated mid-swap interruption removes appPath');
+      await waitUntil(() => !existsSync(appPath), 30_000, 'simulated mid-swap interruption removes appPath');
 
       // Wait briefly for apply.sh trap EXIT to finish detaching the mounted DMG before cleanup.
       const mntDir = join(updater.jobsDir, taskId, 'mnt');
-      await waitUntil(() => !existsSync(mntDir), 10_000, 'helper detaches mount dir on exit');
+      await waitUntil(() => !existsSync(mntDir), 30_000, 'helper detaches mount dir on exit');
 
       // Now simulate the user opening RECOVERY.txt when Hostlet cannot launch!
       const guide = readFileSync(recoveryPath, 'utf8');

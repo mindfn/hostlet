@@ -778,12 +778,8 @@ function hostUpdateView(ui) {
   let state = null;
   let seen = false;
   let busyAction = false;
-  /** Bound strictly AFTER POST /api/host/update/download is accepted (HTTP 200), matching its taskId. */
-  let acceptedDownloadTaskId = '';
-  let priorReadyTaskId = '';
-  let inFlightDownloads = 0;
-  let sseVersion = 0;
-  let lastAttemptSse = 0;
+  /** Task IDs accepted by THIS tab's POST /api/host/update/download (HTTP 200). */
+  const acceptedDownloadTaskIds = new Set();
   let promptedTaskId = '';
 
   const formatBytes = (bytes) => {
@@ -808,8 +804,10 @@ function hostUpdateView(ui) {
     let latest = state;
     try {
       latest = await ui.request('GET', '/api/host/update');
-      state = latest;
-      ui.render('hostUpdate');
+      if (!seen) {
+        state = latest;
+        ui.render('hostUpdate');
+      }
     } catch {}
     const ready = latest?.ready;
     if (!ready) return;
@@ -850,15 +848,11 @@ function hostUpdateView(ui) {
   }
 
   function maybePromptReady(next) {
-    if (!ui.isLocalConsole() || !acceptedDownloadTaskId) return;
     const readyId = next?.phase === 'ready' ? next.ready?.taskId : '';
-    if (!readyId || readyId === promptedTaskId) return;
-    const matches = acceptedDownloadTaskId === '*'
-      ? readyId !== priorReadyTaskId
-      : readyId === acceptedDownloadTaskId;
-    if (!matches) return;
-    acceptedDownloadTaskId = '';
-    priorReadyTaskId = '';
+    if (!ui.isLocalConsole() || !readyId || readyId === promptedTaskId || !acceptedDownloadTaskIds.has(readyId)) {
+      return;
+    }
+    acceptedDownloadTaskIds.delete(readyId);
     promptedTaskId = readyId;
     void openApplyConfirm(readyId);
   }
@@ -866,68 +860,25 @@ function hostUpdateView(ui) {
   function applyState(next) {
     if (!next || typeof next !== 'object') return;
     state = next;
-    if (!inFlightDownloads && next.phase !== 'downloading' && next.phase !== 'verifying' && next.phase !== 'ready') {
-      acceptedDownloadTaskId = '';
-      priorReadyTaskId = '';
-    }
     ui.render('hostUpdate');
     maybePromptReady(next);
   }
 
-  function beginDownloadAttempt() {
-    inFlightDownloads += 1;
-    lastAttemptSse = sseVersion;
-    if (!acceptedDownloadTaskId) priorReadyTaskId = state?.ready?.taskId || '';
-  }
-
-  function acceptDownloadAttempt(result) {
-    inFlightDownloads = Math.max(0, inFlightDownloads - 1);
-    const boundTaskId = result?.taskId || result?.ready?.taskId || '*';
-    acceptedDownloadTaskId = boundTaskId;
-    // If SSE already delivered ready or error for THIS accepted download before HTTP 200 resolved, keep SSE state.
-    if (result && result.phase !== 'ready' && state?.phase === 'ready' && state.ready?.taskId) {
-      const matches = boundTaskId === '*'
-        ? state.ready.taskId !== priorReadyTaskId
-        : state.ready.taskId === boundTaskId;
-      if (matches) {
-        ui.render('hostUpdate');
-        maybePromptReady(state);
-        return;
-      }
-    }
-    if (result && result.phase === 'downloading' && sseVersion > lastAttemptSse && state?.phase === 'error') {
-      acceptedDownloadTaskId = '';
-      priorReadyTaskId = '';
-      ui.render('hostUpdate');
-      return;
-    }
-    if (result) applyState(result);
-    else maybePromptReady(state);
-  }
-
-  function rejectDownloadAttempt() {
-    inFlightDownloads = Math.max(0, inFlightDownloads - 1);
-  }
-
-  function cancelDownloadAttempt() {
-    acceptedDownloadTaskId = '';
-    priorReadyTaskId = '';
+  function acceptDownloadTask(result) {
+    const taskId = typeof result?.taskId === 'string' ? result.taskId : '';
+    if (!taskId) return;
+    acceptedDownloadTaskIds.add(taskId);
+    maybePromptReady(state);
   }
 
   function onNoticeAction(detail) {
     if (!detail || detail.method !== 'POST' || detail.path !== '/api/host/update/download') return;
-    if (detail.stage === 'start') {
-      beginDownloadAttempt();
-    } else if (detail.stage === 'error') {
-      rejectDownloadAttempt();
-    } else if (detail.stage === 'done') {
-      acceptDownloadAttempt(detail.result);
-    }
+    acceptDownloadTask(detail.result);
   }
   const offNoticeAction = typeof ui.io === 'function' ? ui.io('notice.action', onNoticeAction) : null;
 
   ui.request('GET', '/api/host/update').then(function (current) {
-    if (seen || acceptedDownloadTaskId || inFlightDownloads) return;
+    if (seen) return;
     applyState(current);
   }).catch(function () {});
 
@@ -1058,9 +1009,7 @@ function hostUpdateView(ui) {
         if (busyAction || !ui.isLocalConsole()) return;
         busyAction = true;
         ui.render('hostUpdate');
-        return ui.request('POST', '/api/host/update/check', {}).then(function (next) {
-          applyState(next);
-        }, ui.fail).finally(function () {
+        return ui.request('POST', '/api/host/update/check', {}).catch(ui.fail).finally(function () {
           busyAction = false;
           ui.render('hostUpdate');
         });
@@ -1068,15 +1017,11 @@ function hostUpdateView(ui) {
       updateDownload() {
         if (busyAction || !ui.isLocalConsole()) return;
         busyAction = true;
-        beginDownloadAttempt();
         ui.render('hostUpdate');
         return ui.request('POST', '/api/host/update/download', {}).then(function (next) {
           if (typeof next?.feedback === 'string') ui.toast(next.feedback);
-          acceptDownloadAttempt(next);
-        }, function (error) {
-          rejectDownloadAttempt();
-          ui.fail(error);
-        }).finally(function () {
+          acceptDownloadTask(next);
+        }, ui.fail).finally(function () {
           busyAction = false;
           ui.render('hostUpdate');
         });
@@ -1084,11 +1029,9 @@ function hostUpdateView(ui) {
       updateCancel() {
         if (busyAction || !ui.isLocalConsole()) return;
         busyAction = true;
-        cancelDownloadAttempt();
+        acceptedDownloadTaskIds.clear();
         ui.render('hostUpdate');
-        return ui.request('POST', '/api/host/update/cancel', {}).then(function (next) {
-          applyState(next);
-        }, ui.fail).finally(function () {
+        return ui.request('POST', '/api/host/update/cancel', {}).catch(ui.fail).finally(function () {
           busyAction = false;
           ui.render('hostUpdate');
         });
@@ -1101,11 +1044,11 @@ function hostUpdateView(ui) {
       'host.update'(change) {
         if (change?.op !== 'replace' || !change.items?.[0]) return;
         seen = true;
-        sseVersion += 1;
         applyState(change.items[0]);
       },
     },
     dispose() {
+      acceptedDownloadTaskIds.clear();
       if (typeof offNoticeAction === 'function') offNoticeAction();
     },
   };

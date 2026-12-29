@@ -684,7 +684,7 @@ test('macOS data-inside-app guard keeps verified image without opening DMG or pr
 });
 
 test('console update confirm dialog opens only in the initiating tab (About or Inbox) and never in a bystander About tab', async (t) => {
-  const makeTab = (opts: { shownAbout: boolean }) => {
+  const makeTab = (opts: { shownAbout: boolean; downloadTaskId?: string }) => {
     const ioHandlers = new Map<string, Set<(data: unknown) => void>>();
     const dialogs: unknown[] = [];
     let currentState: Record<string, unknown> = {
@@ -756,8 +756,8 @@ test('console update confirm dialog opens only in the initiating tab (About or I
       request: async (method: string, path: string) => {
         if (method === 'GET' && path === '/api/host/update') return currentState;
         if (method === 'POST' && path === '/api/host/update/download') {
-          currentState = { ...currentState, phase: 'downloading', progress: { downloaded: 0, total: 100 } };
-          return { ...currentState, feedback: 'started' };
+          const next = { ...currentState, phase: 'downloading', progress: { downloaded: 0, total: 100 } };
+          return { ...next, taskId: opts.downloadTaskId, feedback: 'started' };
         }
         return {};
       },
@@ -782,8 +782,8 @@ test('console update confirm dialog opens only in the initiating tab (About or I
   };
 
   const bystanderAbout = makeTab({ shownAbout: true });
-  const initiatorInbox = makeTab({ shownAbout: false });
-  const initiatorAbout = makeTab({ shownAbout: true });
+  const initiatorInbox = makeTab({ shownAbout: false, downloadTaskId: 'upd_111111111111111111111111' });
+  const initiatorAbout = makeTab({ shownAbout: true, downloadTaskId: 'upd_222222222222222222222222' });
   t.after(() => { bystanderAbout.dispose(); initiatorInbox.dispose(); initiatorAbout.dispose(); });
 
   const downloadingSnap = {
@@ -793,7 +793,7 @@ test('console update confirm dialog opens only in the initiating tab (About or I
   };
   const readySnap1 = {
     ...downloadingSnap, phase: 'ready', progress: { downloaded: 100, total: 100 },
-    ready: { taskId: 'upd_1111111111111111', version: '0.1.0-alpha.11', assetName: 'Hostlet-0.1.0-alpha.11-arm64.dmg', sha256: 'a'.repeat(64), verifiedAt: Date.now(), installMode: 'macos-replace', recoveryPath: '/tmp/RECOVERY.txt' },
+    ready: { taskId: 'upd_111111111111111111111111', version: '0.1.0-alpha.11', assetName: 'Hostlet-0.1.0-alpha.11-arm64.dmg', sha256: 'a'.repeat(64), verifiedAt: Date.now(), installMode: 'macos-replace', recoveryPath: '/tmp/RECOVERY.txt' },
   };
 
   // Scenario 1: Tab on another page initiates download from Inbox notice; bystander tab is open on #about.
@@ -812,7 +812,7 @@ test('console update confirm dialog opens only in the initiating tab (About or I
   assert.equal(initiatorInbox.dialogs.length, 1, 'tab that clicked Download in Inbox MUST pop confirm dialog even off About page');
 
   // Scenario 2: Tab on #about clicks Download directly -> pops confirm in that tab only, still 0 in bystander About tab.
-  const readySnap2 = { ...readySnap1, ready: { ...readySnap1.ready, taskId: 'upd_2222222222222222' } };
+  const readySnap2 = { ...readySnap1, ready: { ...readySnap1.ready, taskId: 'upd_222222222222222222222222' } };
   await initiatorAbout.ops.actions.updateDownload();
   bystanderAbout.pushUpdate(downloadingSnap);
   initiatorAbout.pushUpdate(downloadingSnap);
@@ -1094,6 +1094,54 @@ test('console confirm dialog binds strictly after HTTP 200 across About and Inbo
     tab.pushUpdate(makeReady('upd_other_bbbbbbbbbbbbbb'));
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(tab.dialogs.length, 0, 'accepted taskId A must never prompt for unrelated ready taskId B');
+  }
+
+  // 4. Late HTTP 200 downloading snapshot must NEVER overwrite newer SSE available or newer SSE ready (About and Inbox).
+  const availableSnap = {
+    currentVersion: '0.1.0-alpha.10', mode: 'desktop', installMode: 'macos-replace', phase: 'available',
+    checkedAt: Date.now(), available: { version: '0.1.0-alpha.11', releaseUrl: 'https://example.com', canDownload: true },
+    progress: null, ready: null, busyCount: 0, error: null, lastResult: null,
+  };
+  const downloadingSnap = {
+    ...availableSnap, phase: 'downloading', progress: { downloaded: 5, total: 10 },
+  };
+  for (const entry of ['about', 'inbox'] as const) {
+    for (const targetPhase of ['available', 'ready'] as const) {
+      const tab = makeControlledTab();
+      t.after(() => tab.dispose());
+      const post = tab.armPost();
+      const click = entry === 'about'
+        ? tab.ops.actions.updateDownload()
+        : tab.inbox.actions.noticeAct({ id: 'ntc_dl', i: 0 });
+      tab.pushUpdate(downloadingSnap);
+      tab.pushUpdate(availableSnap);
+      if (targetPhase === 'ready') {
+        tab.pushUpdate(downloadingSnap);
+        tab.pushUpdate(makeReady('upd_retry_cccccccccccccc'));
+      }
+      const before = tab.ops.models.hostUpdate();
+      post.resolve({ ...downloadingSnap, taskId: 'upd_stale_dddddddddddddd', feedback: 'started' });
+      await click;
+      await new Promise((r) => setTimeout(r, 15));
+      const after = tab.ops.models.hostUpdate();
+      assert.equal(tab.dialogs.length, 0, `${entry}/${targetPhase}: stale taskId must not prompt`);
+      assert.equal(after.statusText, before.statusText, `${entry}/${targetPhase}: late HTTP 200 must never overwrite SSE ${targetPhase}`);
+      assert.equal(after.showDownload, before.showDownload);
+      assert.equal(after.showApply, before.showApply);
+    }
+  }
+
+  // 5. Response without taskId must NOT wildcard-match any ready task.
+  {
+    const tab = makeControlledTab();
+    t.after(() => tab.dispose());
+    const post = tab.armPost();
+    const click = tab.ops.actions.updateDownload();
+    post.resolve({ ...downloadingSnap, feedback: 'started' });
+    await click;
+    tab.pushUpdate(makeReady('upd_unmatched_eeeeeeeeee'));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(tab.dialogs.length, 0, 'response missing taskId must never wildcard-prompt');
   }
 });
 
