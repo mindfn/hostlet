@@ -22439,9 +22439,11 @@ test('touch devices do not expose hover-reveal rules that cause iOS Safari doubl
 
   assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-end > \.lr-acts/);
   assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.nav-row:hover \.nav-pin/);
-  const touch = hoverCss.split('@media (hover: none) {')[1].split('\n}')[0];
-  assert.match(touch, /\.lr\.click > \.lr-head > \.lr-aside > \.lr-acts\.swap\s*\{[^}]*grid-column: 2;[^}]*visibility: visible/, 'touch menus must be reachable before activating a row');
-  assert.match(touch, /\.lr\.click > \.lr-head > \.lr-aside > \.swap-d\s*\{[^}]*opacity: 1/, 'the count and mentions stay visible beside the menu');
+  const touch = /@media \(hover: none\)\s*\{([\s\S]*?)\n\}/.exec(hoverCss)?.[1] ?? '';
+  const singleMenu = '.lr.click:not([data-open]) > .lr-head > .lr-aside:has(> .lr-acts.swap > [data-act="menu"]:only-child)';
+  assert.ok(touch.includes(singleMenu + ' > .lr-acts.swap { grid-column: 2; visibility: visible;'), 'touch menus must be reachable before activating a row');
+  assert.ok(touch.includes(singleMenu + ' > .swap-d { opacity: 1;'), 'counts and mentions stay visible beside the menu');
+  assert.doesNotMatch(touch, /\.lr\.click(?::not\(\[data-open\]\))? > \.lr-head > \.lr-aside > \.lr-acts\.swap/, 'schedule and plan action groups must not reserve a second column');
   const hoverUnconditional = stripHoverOnly(hoverCss);
   assert.doesNotMatch(hoverUnconditional, /\.lr-head:hover/, 'lr-head:hover reveal must stay inside @media (hover: hover)');
   assert.doesNotMatch(hoverUnconditional, /\.nav-row:hover/, 'nav-row:hover reveal must stay inside @media (hover: hover)');
