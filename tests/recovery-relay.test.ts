@@ -1737,3 +1737,84 @@ test('host restart while an offline passive policy awaits quota preserves the ca
   await fetch(`${t2.host.url}/api/recovery/probe`, { method: 'POST' });
   await until(() => t2.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'restarted outage wait retried and completed');
 });
+
+test('relay notices default to source:recovery with message open links, and opening/clearing them leaves the member-health actionable notice intact', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  t.members.save({ id: ann.id, options: { model: 'fixture-x' } });
+
+  // Policy with notify action: passive failure posts recovery-relay:<replyId>, while failures.ts owns member-health:<ann.id>.
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'notify' }], true, false, '策略 A'));
+  failuresLeft = 1;
+  const turn1 = await sendFailing(t, { ann, topic });
+  const notices = t.host.runtime.get('notices');
+  await until(() => notices.list().some((n) => n.key === `recovery-relay:${turn1.replyId}`), 'relay notify notice posted');
+  const relay1 = notices.list().find((n) => n.key === `recovery-relay:${turn1.replyId}`)!;
+  assert.deepEqual(relay1.group, {
+    key: 'source:recovery',
+    title: '异常恢复',
+    titleI18n: { key: 'host.notice.sources.recovery' },
+  });
+  assert.equal(relay1.open, `chat-${topic.id}/${turn1.replyId}`);
+  const health1 = notices.list().find((n) => n.key === `member-health:${turn1.replyId}`);
+  assert.ok(health1 && health1.actions?.length, 'member-health actionable notice exists alongside relay explanation');
+
+  // Opening the relay notice clears only the informational relay notice; the member-health actionable notice stays.
+  const clearRelay = await fetch(`${t.host.url}/api/notices/${relay1.id}?at=${relay1.at}`, { method: 'DELETE' });
+  assert.equal(clearRelay.status, 200);
+  assert.equal(notices.list().some((n) => n.id === relay1.id), false);
+  assert.equal(notices.list().some((n) => n.id === health1!.id), true, 'member-health actionable notice survives after opening relay notice');
+
+  // Agent-to-agent failure enters takeOverFailure -> recoverItem: policy 1 retries once (count=1),
+  // then the failed retry hits maxAttemptsPerReply=1 while policy 2 keeps takeOver active, emitting recovery-relay-limit:<replyId>.
+  const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+  t.registerAdapter('alwaysfail', {
+    ...echo,
+    title: 'AlwaysFail client',
+    protocols: ['openai'],
+    append: false,
+    options: async () => [{ key: 'model', kind: 'string', label: 'Model', options: [{ value: 'fixture-x', label: 'Fixture X' }] }],
+    open: (instCtx: InstanceContext): Instance => ({
+      async start() { return 'session-af-' + Math.random().toString(36).slice(2); },
+      send(input) {
+        setTimeout(() => {
+          instCtx.emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error: 'always fails' });
+        }, 10);
+      },
+      async interrupt() {},
+      answer() {},
+      async stop() {},
+    }),
+    quota: fixtureQuota,
+  } as never);
+  const doomed = t.members.save({ name: 'Doomed', handle: 'doomedlimit', adapter: 'alwaysfail', options: { model: 'fixture-x' } });
+  const caller = t.members.save({ name: 'Caller', handle: 'callerlimit', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', {
+    policies: [
+      {
+        id: 'p-limit', enabled: true, dryRun: false,
+        when: { path: 'issue.quotaFull', equals: true },
+        actions: [{ kind: 'retry' }],
+        guard: { memberIds: [doomed.id], maxAttemptsPerReply: 1, cooldownSeconds: 1 },
+      },
+      {
+        id: 'p-fallback', enabled: true, dryRun: false,
+        when: { path: 'issue.quotaFull', equals: true },
+        actions: [{ kind: 'retry' }],
+        guard: { memberIds: [doomed.id], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
+      },
+    ],
+  });
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: caller.id }, content: 'retry limit check', targets: [doomed.id] });
+  await until(() => notices.list().some((n) => n.key?.startsWith('recovery-relay-limit:')), 'relay limit notice posted');
+  const limitNotice = notices.list().find((n) => n.key?.startsWith('recovery-relay-limit:'))!;
+  const limitReplyId = limitNotice.key!.slice('recovery-relay-limit:'.length);
+  assert.deepEqual(limitNotice.group, {
+    key: 'source:recovery',
+    title: '异常恢复',
+    titleI18n: { key: 'host.notice.sources.recovery' },
+  });
+  assert.equal(limitNotice.open, `chat-${topic.id}/${limitReplyId}`);
+  await until(() => notices.list().some((n) => n.key === `member-health:${limitReplyId}`), 'member-health notice posted after retry limit');
+});

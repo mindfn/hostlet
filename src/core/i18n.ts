@@ -35,7 +35,7 @@ export function normalizeLang(value: unknown): Lang {
 function mergeDict(target: I18nDict, patch: I18nDict): I18nDict {
   const out: I18nDict = { ...target };
   for (const [k, v] of Object.entries(patch)) {
-    const prev = out[k];
+    const prev = Object.hasOwn(out, k) ? out[k] : undefined;
     out[k] = prev && v && typeof prev === 'object' && typeof v === 'object' && !Array.isArray(prev) && !Array.isArray(v)
       ? mergeDict(prev as I18nDict, v as I18nDict)
       : v;
@@ -46,7 +46,7 @@ function mergeDict(target: I18nDict, patch: I18nDict): I18nDict {
 function lookupLeaf(tree: I18nDict | undefined, path: string): unknown {
   let cur: unknown = tree;
   for (const seg of path.split('.')) {
-    if (cur == null || typeof cur !== 'object') return undefined;
+    if (cur == null || typeof cur !== 'object' || !Object.hasOwn(cur, seg)) return undefined;
     cur = (cur as I18nDict)[seg];
   }
   return cur;
@@ -128,6 +128,19 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
           clientSetup: '客户端安装与升级',
           pluginUpdate: '插件更新',
           pluginFailed: '插件启动失败',
+          hostRestart: '宿主重启',
+          tree: '主题树整理',
+          approval: '审批',
+        },
+        sources: {
+          a2a: '对话投递',
+          recovery: '异常恢复',
+          signals: '信号',
+          schedule: '定时任务',
+          storage: '存储空间',
+          ops: '运维',
+          inbox: '收件箱',
+          'host-api': '宿主接口',
         },
         restart: {
           pending: '待重启 · 请选择重启时间',
@@ -287,6 +300,19 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
           clientSetup: 'Client install & upgrade',
           pluginUpdate: 'Plugin updates',
           pluginFailed: 'Plugins failed to start',
+          hostRestart: 'Host restart',
+          tree: 'Topic tree updates',
+          approval: 'Approvals',
+        },
+        sources: {
+          a2a: 'Messaging',
+          recovery: 'Recovery',
+          signals: 'Signals',
+          schedule: 'Schedule',
+          storage: 'Storage',
+          ops: 'Operations',
+          inbox: 'Inbox',
+          'host-api': 'Host API',
         },
         restart: {
           pending: 'Restart pending · choose when to restart',
@@ -447,7 +473,8 @@ export function createI18n(getLang: () => Lang, setLang: (lang: Lang) => void): 
     let leaf = resolveKey(key, lang);
     if (leaf === undefined) return key;
     if (leaf && typeof leaf === 'object' && Array.isArray(args) && args.length) {
-      const sub = (leaf as I18nDict)[String(args[0])];
+      const subKey = String(args[0]);
+      const sub = Object.hasOwn(leaf, subKey) ? (leaf as I18nDict)[subKey] : undefined;
       if (sub === undefined) return args[0] == null ? '' : String(args[0]);
       leaf = sub;
       args = args.slice(1);

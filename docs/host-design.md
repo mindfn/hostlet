@@ -932,7 +932,7 @@ manager.stop(scope, { force })
 - `.env` 只放启动时就要定下来的几项：端口、监听地址、日志级别。界面上只读显示，成员不能改。
 - 根目录本身由启动参数 `--home` 或环境变量 `HOSTLET_HOME` 给出，默认 `~/.hostlet/`，因为要先知道它才能找到 `.env`。 启动参数未通过上述校验时，不会读取环境变量、`.env` 或创建任何数据目录。
 - 一个数据目录同一时间只由一个宿主使用。TCP、桌面壳的本机 socket 或命名管道、`--check` 都在打开 `hostlet.db` 和恢复回合前，按实际数据根的真实路径取得 `.hostlet.lock` 上的 SQLite 独占事务。文件固定为零字节，事务使用内存日志。目录可写即可，无需写父目录。占用冲突直接拒启。正常停机在服务退出后释放，启动失败也释放，进程异常退出由系统释放。在线自检用 `hostlet doctor` 的临时目录。唯一例外是旧目录里还没有锁文件时的 `--check`，见下文「数据升级」。Dex (@codex)
-- **数据升级**：`hostlet.db` 的 `PRAGMA user_version` 是唯一的数据版本号，当前为 1。宿主拿到数据目录锁后、读配置和加载插件前，由 `src/core/migrations.ts` 把旧数据转成当前格式。支持从 `v0.1.0-alpha.7` 起直接升级，不需要手工跑脚本。Clay (@claude) / Vela (@astra)
+- **数据升级**：`hostlet.db` 的 `PRAGMA user_version` 是唯一的数据版本号，当前为 6（v1 为 alpha.7 布局与结构归一化，v2 将 `member-health` / `member-relay` 并入 `recovery`，v3 将主题 `defaultMember` 转为 `routing`，v4 将成员人设从 `prompts/<handle>.md` 迁入 `members.json`，v5 为主题私有配置字段的降级保护空步骤，v6 为存量已知内置通知补齐结构化 `Notice.group`）。宿主拿到数据目录锁后、读配置和加载插件前，由 `src/core/migrations.ts` 把旧数据转成当前格式。支持从 `v0.1.0-alpha.7` 起直接升级，不需要手工跑脚本。Clay (@claude) / Vela (@astra) / Wasat (@wasat)
   - 版本号高于程序的数据直接拒绝启动，提示升级程序或用 `backups/` 还原。
   - 旧库没有版本号，所以每一步只看数据本身判断要不要转，做完的不会重做。版本 1 的步骤在 `src/core/migrations/v1.ts`，发布后不再改动；以后改落盘格式时把版本号加一，另写一个文件。核心只在这类历史文件里点插件的名字。
   - 顺序是先转换内容和数据库，最后把 `plugins/<id>/` 里的配置和数据搬到 `data/<id>/`。哪些是代码看安装登记：登记的外部插件只搬 `settings.json`，内置插件和 `.override/` 覆盖版除代码外全部搬走。同名时以 `plugins/` 的为准，另一份进备份。
@@ -1037,7 +1037,7 @@ manager.stop(scope, { force })
 - **手机与 PWA**。插件可在 settings 空间的非条目页声明 `configPage: true`，插件卡提供跳转。远程接入插件安装启用后用这一页设置服务、选择通道和管理设备。本地生成的二维码只有 `/pair` 地址。配对页忽略旧链接片段，要求手输电脑端显示的 8 位码。iOS 默认先引导添加到主屏幕，从图标打开后输入。通用 PWA 资源和离线支持归控制台维护。安全上下文按启动版本注册 Service Worker，导航优先联网，离线只显示重连入口，缓存白名单仅包含首页、启动脚本、启动样式和图标。页面恢复、回到前台和恢复联网时合并重连，沿用事件流打开后的增量重同步。Vela (@astra)
 
 - 控制台由内置 PDL 引擎（`console/pdl/engine/`）、组件库（`console/pdl/library/`）、主题声明（`console/theme/theme.json`）与应用层（`console/app/`）分层构成。
-- 主题包含主题列表和主题页、成员、扩展能力、设置，以及各插件挂载点。收件箱由 `inbox` 的 PDL 片段提供：角标和抽屉读同一份分节来源，待答卡由各自来源提供，待读消息、草稿与通知沿用对应宿主接口；频道提示可独立消费待答来源，不需要收件箱抽屉。
+- 主题包含主题列表和主题页、成员、扩展能力、设置，以及各插件挂载点。收件箱由 `inbox` 的 PDL 片段提供：角标和抽屉读同一份分节来源，待答卡由各自来源提供，待读消息、草稿与通知沿用对应宿主接口；频道提示可独立消费待答来源，不需要收件箱抽屉。通知服务通过 `ctx.provide('notices', notices, callerView)` 为未传显式 `group` 的 `notices.add` 自动补全隔离来源组（`key: 'source:<caller.name>'`，内置模块附双语 `titleI18n`，外部插件通过加载器投影 `manifest.name ?? plugin.title`），跨插件或同插件细分继续用显式 `group` 覆盖（如 `host-restart`、`tree`、`approval`、`client-update`、`plugin-update`、`plugin.failed`、`member-health:<id>`）；收件箱「通知」区按单条 `actions` 判定待处理并置前、同级按最新时间倒序，组头标题/时间/屏蔽取全组最新条、组级操作取最新带 `group.actions` 的条目，单条系统通知优先显示本地化组标题。Wasat (@wasat)
 - 应用层用原生 JS 实现，不用 React/Next，没有前端构建步骤，由同一个端口提供静态文件。
 - 控制台及其插件通过同一文件选择入口取得来源。插件调用 `ui.pickFileSources({ title, accept, multiple })`。本机顶层控制台调用 `console.pick_files`，返回每个所选原件的 `{ path, url }`，其中 `url` 是宿主生成的 `file:` 地址。远端及嵌入页面取得浏览器提供的 `{ file }`。取消选择返回空数组。
 - PDL 渲染入口在一帧意外失败时丢弃该帧的复用记录，下一次重画重新构建界面。引擎通过浏览器的 `reportError(error)` 上报原始异常，宿主沿用全局错误监听。发消息、保存等动作在渲染返回后继续执行；发送锁随请求完成或失败而释放。

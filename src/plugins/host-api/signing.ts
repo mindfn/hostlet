@@ -1,9 +1,15 @@
 import {
-  address, ArgsError, errorText, HttpError, log, OWNER_ID, readJson, writeDocuments,
+  address, ArgsError, errorText, HttpError, log, ltext, OWNER_ID, readJson, writeDocuments,
 } from 'hostlet/sdk';
 import type {
-  Card, CardAnswer, Ctx, Home, Message, PreparedOp, Quorum, ResolvedSign, Sender,
+  Card, CardAnswer, Ctx, Home, Message, NoticeGroup, PreparedOp, Quorum, ResolvedSign, Sender,
 } from 'hostlet/sdk';
+
+export const APPROVAL_NOTICE_GROUP: NoticeGroup = {
+  key: 'approval',
+  title: '审批',
+  titleI18n: ltext('host.notice.groups.approval'),
+};
 
 type Step = { op: string; args: unknown; targets?: string[]; grant?: string | null };
 
@@ -306,7 +312,9 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     return op?.sign?.ownerInbox === false;
   };
   const tell = (message: Message, key: string, text: string) => {
-    if (!ownerInboxOff(message)) notices.add({ from: sender, text, open: address.message(message.topicId, message.id), key: `host-api:${key}:${message.id}` });
+    if (!ownerInboxOff(message)) notices.add({
+      from: sender, group: APPROVAL_NOTICE_GROUP, text, open: address.message(message.topicId, message.id), key: `host-api:${key}:${message.id}`,
+    });
   };
   const approvalMeta = (message: Message) => {
     const card = cardOf(message);
@@ -369,7 +377,10 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
           outcome: { ok: false, unconfirmed: true, text: '执行期间宿主重启了，请核对后决定是否重新提请' },
           ...(by && a2a.worksIn(message.topicId, by) ? { tell: [by] } : {}),
         });
-        notices.add({ from: sender, text: `「${title}」批准后宿主重启了，执行结果待确认`, open: address.message(message.topicId, message.id), key: `host-api:unconfirmed:${message.id}` });
+        notices.add({
+          from: sender, group: APPROVAL_NOTICE_GROUP, text: `「${title}」批准后宿主重启了，执行结果待确认`,
+          open: address.message(message.topicId, message.id), key: `host-api:unconfirmed:${message.id}`,
+        });
       } catch (error) {
         log('host-api', `the outcome of ${message.id} could not be marked unconfirmed`, errorText(error));
       }

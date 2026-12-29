@@ -1400,3 +1400,57 @@ test('restart: not waiting, a request canceled and asked again while what runs i
   assert.equal(t.a2a.held(), false);
   await t.close();
 });
+
+test('restart: waiting, completion, and cancellation notices share host-restart group with fixed receipt keys', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const expectedGroup = { key: 'host-restart', title: '宿主重启', titleI18n: { key: 'host.notice.groups.hostRestart' } };
+
+  // First restart: waiting notice + completion receipt both carry host-restart group, receipt uses fixed key restart.done.
+  const first = await testHost();
+  const s1 = setup(first);
+  assert.equal((await s1.call('POST', { check: false, note: 'round 1' })).status, 200);
+  const waiting1 = first.host.runtime.get('notices').list().find((n) => n.key === 'restart.waiting')!;
+  assert.deepEqual(waiting1.group, expectedGroup);
+  assert.equal((await s1.choose('idle')).status, 200);
+  await first.close(true);
+
+  const second = await testHost(first.home);
+  const notices2 = () => second.host.runtime.get('notices').list();
+  await until(() => notices2().some((n) => n.key === 'restart.done' && n.text.includes('round 1')), 'first done receipt');
+  const done1 = notices2().find((n) => n.key === 'restart.done')!;
+  assert.deepEqual(done1.group, expectedGroup);
+
+  // Trigger a second restart: completion replaces restart.done in place instead of piling up duplicates.
+  const s2 = setup(second);
+  assert.equal((await s2.call('POST', { check: false, note: 'round 2' })).status, 200);
+  assert.equal((await s2.choose('idle')).status, 200);
+  await second.close(true);
+
+  const third = await testHost(first.home);
+  const notices3 = () => third.host.runtime.get('notices').list();
+  await until(() => notices3().some((n) => n.key === 'restart.done' && n.text.includes('round 2')), 'second done receipt');
+  assert.equal(notices3().filter((n) => n.key === 'restart.done').length, 1, 'fixed key prevents duplicate completion receipts');
+
+  // Canceling a restart adds restart.canceled in the same host-restart group without overwriting restart.done.
+  const s3 = setup(third);
+  assert.equal((await s3.call('POST', { check: false, note: 'to cancel' })).status, 200);
+  assert.equal((await s3.call('DELETE')).status, 200);
+  const canceled = notices3().find((n) => n.key === 'restart.canceled')!;
+  assert.deepEqual(canceled.group, expectedGroup);
+  assert.equal(notices3().filter((n) => n.key === 'restart.done').length, 1, 'cancel receipt keeps previous done receipt');
+
+  // Muting restart.done with scope=item suppresses future restart.done receipts.
+  const done2 = notices3().find((n) => n.key === 'restart.done')!;
+  const muteRes = await fetch(`${third.host.url}/api/notices/${done2.id}/mute`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'item' }),
+  });
+  assert.equal(muteRes.status, 200);
+  assert.equal((await s3.call('POST', { check: false, note: 'round 3 muted' })).status, 200);
+  assert.equal((await s3.choose('idle')).status, 200);
+  await third.close(true);
+
+  const fourth = await testHost(first.home);
+  await new Promise((r) => setTimeout(r, 2300));
+  assert.equal(fourth.host.runtime.get('notices').list().some((n) => n.key === 'restart.done'), false, 'item mute suppresses future restart.done receipts');
+  await fourth.close();
+});

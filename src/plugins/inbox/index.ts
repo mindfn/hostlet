@@ -153,6 +153,7 @@ const inboxPlugin: Plugin = {
       ], ltext('host.sep.sentence'));
       notices.add({
         key: `tree:${topicId}`,
+        group: { key: 'tree', title: '主题树整理', titleI18n: ltext('host.notice.groups.tree') },
         from: { kind: 'member', id: by },
         open: after.deletedAt != null ? address.page('trash') : address.topic(topicId),
         i18n, text: language.render(i18n, '', 'zh'),

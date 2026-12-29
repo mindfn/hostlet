@@ -5,7 +5,7 @@ import {
   address, errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, topicLink, writeJson,
 } from 'hostlet/sdk';
 import type {
-  ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, Ctx, RestartAsker as Asker,
+  ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, NoticeGroup, Ctx, RestartAsker as Asker,
   RestartBusyCheck, RestartPhase as Phase, RestartStatus, TempDirectory,
 } from 'hostlet/sdk';
 import { restartAlternatives } from './scope.ts';
@@ -282,7 +282,13 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     }
     for (const { topicId, targets, text } of groups.values()) say(topicId, targets, text);
   };
-  const receipt = (text: string, i18n?: LText) => void notices.add({ from, text, ...(i18n ? { i18n } : {}) });
+  const restartGroup: NoticeGroup = {
+    key: 'host-restart',
+    title: '宿主重启',
+    titleI18n: ltext('host.notice.groups.hostRestart'),
+  };
+  const receipt = (key: string, text: string, i18n?: LText) =>
+    void notices.add({ key, group: restartGroup, from, text, ...(i18n ? { i18n } : {}) });
   const queueNotice = () => notices.list().find((notice) => notice.key === waitingNotice);
   const ref = (topicId: string, memberId: string) => `${nameOf(memberId)} · ${topicLink(topicId, titleOf(topicId))}`;
   const queueDetail = (q: Queue, still: Busy[], phase: Phase, next: number | null) => {
@@ -347,7 +353,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
         confirm: { title: zh(title), titleI18n: title, text: zh(text), textI18n: text, ok: zh(ok), okI18n: ok },
       });
     }
-    return { from, key: waitingNotice, text: zh(i18n), i18n, actions };
+    return { from, key: waitingNotice, group: restartGroup, text: zh(i18n), i18n, actions };
   };
   const snapshot = (q: Queue | undefined, still: Busy[]): RestartStatus => {
     const checking = active && !!trying;
@@ -799,7 +805,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
           ...state,
           ...people.map((asker) => (asker.note ? ltext('host.notice.restart.noteLine', { note: asker.note }) : '')),
         ], '\n');
-        receipt([took(people[0]!), ...state, ...people.map((asker) => (asker.note ? `发起时的备注：${asker.note}` : ''))].filter(Boolean).join('\n'), doneI18n);
+        receipt('restart.done', [took(people[0]!), ...state, ...people.map((asker) => (asker.note ? `发起时的备注：${asker.note}` : ''))].filter(Boolean).join('\n'), doneI18n);
       }
       removePathSync(file, { force: true });
       finishPreviousRestart = undefined;
@@ -857,7 +863,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
         else notifyOwner = true;
       }
       sayGrouped(canceledMembers);
-      if (notifyOwner) receipt(canceledText, ltext('host.notice.restart.canceled'));
+      if (notifyOwner) receipt('restart.canceled', canceledText, ltext('host.notice.restart.canceled'));
     },
   }));
 }

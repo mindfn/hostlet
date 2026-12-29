@@ -3,7 +3,7 @@ import { ArgsError, array, errorText, fillRequestSchema, HttpError, memberInput,
 import type {
   Answered, ApprovalResult, Caller, Card, CardAnswer, CardItem, CardResult, ConsumerOutcome, Entry, FromSchema, Home, InputValues, Message, Op, Plugin, PreparedOp, Schema, Tool,
 } from 'hostlet/sdk';
-import { signing } from './signing.ts';
+import { APPROVAL_NOTICE_GROUP, signing } from './signing.ts';
 
 type Declared = ReturnType<Entry['ops']>['ops'][number];
 /** `grant`: the key the approver was shown, checked again before the step runs. `tellWhen`: what the requester was promised. */
@@ -92,7 +92,7 @@ export default function hostApiPlugin(home: Home): Plugin {
     const noticeKey = 'host-api.rules';
     const reportOverrides = () => {
       const ignored = entry.overrideProblems();
-      if (ignored.length) notices.add({ key: noticeKey, from: sender, text: `审批例外里有 ${ignored.length} 条不生效：\n${ignored.join('\n')}` });
+      if (ignored.length) notices.add({ key: noticeKey, group: APPROVAL_NOTICE_GROUP, from: sender, text: `审批例外里有 ${ignored.length} 条不生效：\n${ignored.join('\n')}` });
       else notices.removeKey(noticeKey);
     };
     reportOverrides();
@@ -169,7 +169,7 @@ export default function hostApiPlugin(home: Home): Plugin {
         const card = message.parts[0] as Card;
         const plan = answer.approved && answer.picked?.[0] ? `的方案「${card.options?.find((one) => one.id === answer.picked![0])?.label ?? answer.picked[0]}」` : '';
         notices.add({
-          key: `approval.consent:${message.id}`, from: sender, open: `chat-${message.topicId}/${message.id}`,
+          key: `approval.consent:${message.id}`, group: APPROVAL_NOTICE_GROUP, from: sender, open: `chat-${message.topicId}/${message.id}`,
           text: answer.approved ? `已按你的原话批准「${card.title}」${plan}（${relayer} 代办），执行结果见原卡。`
             : `已按你的原话拒绝「${card.title}」（${relayer} 代办），未执行。`,
         });

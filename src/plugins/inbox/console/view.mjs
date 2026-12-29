@@ -51,6 +51,15 @@ export default function (ui) {
       };
     });
   }
+  function isActionableNotice(n) {
+    return !!n.actions?.length;
+  }
+  function noticeSenderLabel(n) {
+    const m = memberOf(n.from);
+    if (m) return m.name;
+    if (n.from?.kind === 'system') return n.resolvedGroupTitle || sysLabel();
+    return n.from?.id || '';
+  }
   function mentionItems() { return mentions.map(mentionItem); }
   function draftItems() { return ui.drafts.entries().map(draftItem); }
   function noticeItems() {
@@ -59,37 +68,63 @@ export default function (ui) {
       const gk = notices[i].group?.key;
       if (!gk) continue;
       let bucket = grouped.get(gk);
-      if (!bucket) grouped.set(gk, bucket = { items: [], lastIndex: i });
-      bucket.items.push(noticeItem(notices[i]));
+      if (!bucket) grouped.set(gk, bucket = { entries: [], lastIndex: i });
+      bucket.entries.push({ item: noticeItem(notices[i]), index: i });
       bucket.lastIndex = i;
     }
-    const out = [];
+    const entries = [];
     for (let i = 0; i < notices.length; i++) {
       const n = notices[i];
       const gk = n.group?.key;
       if (!gk) {
-        out.push(noticeItem(n));
+        const item = noticeItem(n);
+        entries.push({ item: item, actionable: isActionableNotice(item), sortAt: item.at, lastIndex: i });
         continue;
       }
       const bucket = grouped.get(gk);
       if (!bucket || bucket.lastIndex !== i) continue;
-      if (bucket.items.length === 1) {
-        out.push(bucket.items[0]);
+      if (bucket.entries.length === 1) {
+        const single = bucket.entries[0];
+        entries.push({ item: single.item, actionable: isActionableNotice(single.item), sortAt: single.item.at, lastIndex: single.index });
         continue;
       }
-      // Newest first; notices added in the same millisecond keep the order they were added in, later first.
-      const children = bucket.items.map(function (item, index) { return { item: item, index: index }; })
+      // Time-ordered copy drives group header metadata (title, timestamp, muteId, latest group.actions owner).
+      const byTime = bucket.entries.slice()
         .sort(function (a, b) { return b.item.at - a.item.at || b.index - a.index; })
         .map(function (entry) { return entry.item; });
-      out.push({
-        key: 'ng:' + gk,
-        isGroup: true,
-        groupKey: gk,
-        items: children,
-        sig: [ui.lang(), children[0].resolvedGroupTitle, children.map(function (c) { return whoOf(c.from); })],
+      const newest = byTime[0];
+      const actionOwner = byTime.find(function (c) { return c.group?.actions?.length; }) || null;
+      // Display order inside the group: actionable children first, then newest first (later insertion breaks ties).
+      const children = bucket.entries.slice()
+        .sort(function (a, b) {
+          return (isActionableNotice(b.item) ? 1 : 0) - (isActionableNotice(a.item) ? 1 : 0)
+            || b.item.at - a.item.at
+            || b.index - a.index;
+        })
+        .map(function (entry) { return entry.item; });
+      const actionable = children.some(isActionableNotice);
+      entries.push({
+        item: {
+          key: 'ng:' + gk,
+          isGroup: true,
+          groupKey: gk,
+          newestId: newest.id,
+          actionOwnerId: actionOwner ? actionOwner.id : '',
+          items: children,
+          sig: [ui.lang(), newest.resolvedGroupTitle, actionOwner ? actionOwner.id : '', children.map(function (c) { return whoOf(c.from); })],
+        },
+        actionable: actionable,
+        sortAt: newest.at,
+        lastIndex: bucket.lastIndex,
       });
     }
-    return out;
+    // Top-level order inside notices: actionable items/groups ahead of pure info, then newest first.
+    entries.sort(function (a, b) {
+      return (b.actionable ? 1 : 0) - (a.actionable ? 1 : 0)
+        || b.sortAt - a.sortAt
+        || b.lastIndex - a.lastIndex;
+    });
+    return entries.map(function (entry) { return entry.item; });
   }
 
   const mentionsSource = ui.registerInboxSource({ id: 'mentions', title: () => ui.t('groupMentions'), order: 20, attention: true, items: mentionItems, project: mentionRow });
@@ -194,14 +229,15 @@ export default function (ui) {
   }
   function noticeRow(n) {
     if (n.isGroup) {
-      const children = n.items, latest = children[0];
+      const children = n.items;
+      const newest = children.find(function (c) { return c.id === n.newestId; }) || children[0];
       const senderKey = function (from) { return from?.kind === 'system' ? 'system' : (from?.kind || '') + ':' + (from?.id || ''); };
-      const sameSender = children.every(function (c) { return senderKey(c.from) === senderKey(latest.from); });
-      const m = sameSender ? memberOf(latest.from) : null;
-      const title = latest.resolvedGroupTitle;
-      const actionOwner = children.find(function (c) { return c.group?.actions?.length; });
+      const sameSender = children.every(function (c) { return senderKey(c.from) === senderKey(newest.from); });
+      const m = sameSender ? memberOf(newest.from) : null;
+      const title = newest.resolvedGroupTitle;
+      const actionOwner = n.actionOwnerId ? children.find(function (c) { return c.id === n.actionOwnerId; }) : null;
       const groupActions = actionOwner ? mapNoticeActions(actionOwner.group.actions, actionOwner.id, true) : [];
-      const sharedMuteCategory = latest.muteCategory && children.every(function (c) { return c.muteCategory === latest.muteCategory; }) ? latest.muteCategory : '';
+      const sharedMuteCategory = newest.muteCategory && children.every(function (c) { return c.muteCategory === newest.muteCategory; }) ? newest.muteCategory : '';
       const childRows = children.map(function (c) {
         const cActions = mapNoticeActions(c.actions, c.id);
         return {
@@ -219,11 +255,11 @@ export default function (ui) {
         key: n.key, isGroup: true, groupKey: n.groupKey, groupListId: 'hl-inbox-ng:' + n.groupKey,
         who: m ? m.id : '', icon: m ? '' : 'info',
         title: title,
-        sub: [ui.t('groupNoticeCount', children.length), ui.formatHm(latest.at)].join(' · '),
+        sub: [ui.t('groupNoticeCount', children.length), ui.formatHm(newest.at)].join(' · '),
         clear: true, clearId: '', clearGroup: n.groupKey, clearLabel: ui.t('deleteNoticeGroup'),
         actions: groupActions.length ? groupActions : undefined,
         items: childRows,
-        muteId: sharedMuteCategory ? latest.id : '',
+        muteId: sharedMuteCategory ? newest.id : '',
         canMute: !!sharedMuteCategory, canMuteCategory: !!sharedMuteCategory, canMuteItem: false,
       };
     }
@@ -231,7 +267,7 @@ export default function (ui) {
     const m = memberOf(n.from), text = n.resolvedText;
     const actions = mapNoticeActions(n.actions, n.id);
     return { key: key, id: n.id, clearId: n.id, clearGroup: '', clearLabel: ui.t('deleteNotice'), muteId: n.id,
-      who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : n.from.kind === 'system' ? sysLabel() : n.from.id) + ' · ' + plain(text, 48), sub: [ui.t('notice'), ui.formatHm(n.at)].join(' · '), html: ui.markdown(text), clear: true,
+      who: m ? m.id : '', icon: m ? '' : 'info', title: noticeSenderLabel(n) + ' · ' + plain(text, 48), sub: [ui.t('notice'), ui.formatHm(n.at)].join(' · '), html: ui.markdown(text), clear: true,
       canMute: n.canMute, canMuteCategory: !!n.muteCategory, canMuteItem: !!n.muteCategory,
       actions: actions.length ? actions : undefined,
       go: n.open || '', goLabel: ui.t('goNotice'), goNotice: !actions.length ? n.id : '', goAt: n.at };

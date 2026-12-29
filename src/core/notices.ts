@@ -1,7 +1,7 @@
-import type { Plugin } from '../runtime/runtime.ts';
+import type { Plugin, ServiceCaller } from '../runtime/runtime.ts';
 import { ArgsError, HttpError } from './entry.ts';
 import type { Home } from './home.ts';
-import type { LText } from './i18n.ts';
+import { CORE_I18N_PACKS, type LText } from './i18n.ts';
 import { object } from './ops.ts';
 import type { Sender } from './types.ts';
 import { errorText, log, newId, readJson, writeJson } from './util.ts';
@@ -78,6 +78,13 @@ export interface NoticeMute {
   at: number;
 }
 
+export const NOTICE_SOURCE_GROUP_PREFIX = 'source:';
+
+/** Namespaced group key for notices folded by their producing plugin/module. */
+export function noticeSourceGroupKey(source: string): string {
+  return `${NOTICE_SOURCE_GROUP_PREFIX}${source}`;
+}
+
 export function noticeMuteCategory(key: string): string | undefined {
   const cut = key.lastIndexOf(':');
   return cut > 0 && cut < key.length - 1 ? key.slice(0, cut + 1) : undefined;
@@ -134,6 +141,14 @@ export function noticesPlugin(home: Home): Plugin {
       const mutedFile = home.path('data', 'notices', 'muted.json');
       let all = readJson<Notice[]>(file, []);
       let muted = readJson<NoticeMute[]>(mutedFile, []);
+      const builtInSources = (CORE_I18N_PACKS.host.zh.notice as { sources?: Record<string, unknown> } | undefined)?.sources;
+      const defaultGroupFor = (caller: ServiceCaller): NoticeGroup => {
+        const zhTitle = builtInSources && Object.hasOwn(builtInSources, caller.name) ? builtInSources[caller.name] : undefined;
+        if (typeof zhTitle === 'string' && zhTitle) {
+          return { key: noticeSourceGroupKey(caller.name), title: zhTitle, titleI18n: { key: `host.notice.sources.${caller.name}` } };
+        }
+        return { key: noticeSourceGroupKey(caller.name), title: caller.title };
+      };
       const isMuted = (key?: string) => !!key && muted.some((rule) => noticeKeyMatchesMute(key, rule.key));
       /** One notice as the console reads it; the query and every push use this same shape. */
       const shown = (notice: Notice): Notice & { muteCategory?: string } => {
@@ -201,7 +216,13 @@ export function noticesPlugin(home: Home): Plugin {
           const ruleKey = resolvedScope === 'category' ? category! : notice.key;
           let rule = muted.find((item) => item.key === ruleKey);
           if (!rule) {
-            const useGroupLabel = resolvedScope === 'category' && !!notice.group?.title && ruleKey === `${notice.group.key}:`;
+            const groupKey = notice.group?.key;
+            const matchesGroup = !!groupKey && (
+              ruleKey === `${groupKey}:`
+              || (groupKey.startsWith(NOTICE_SOURCE_GROUP_PREFIX)
+                && ruleKey === `${groupKey.slice(NOTICE_SOURCE_GROUP_PREFIX.length)}:`)
+            );
+            const useGroupLabel = resolvedScope === 'category' && !!notice.group?.title && matchesGroup;
             const labelSource = useGroupLabel ? notice.group!.title : notice.text;
             const i18nSource = useGroupLabel ? notice.group!.titleI18n : notice.i18n;
             rule = {
@@ -228,7 +249,12 @@ export function noticesPlugin(home: Home): Plugin {
           writeMuted(next);
         },
       };
-      ctx.provide('notices', notices);
+      ctx.provide('notices', notices, (caller) => ({
+        ...notices,
+        add(input) {
+          return notices.add(input.group ? input : { ...input, group: defaultGroupFor(caller) });
+        },
+      }));
 
       const entry = ctx.get('entry');
       ctx.effect(entry.op({

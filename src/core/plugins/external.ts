@@ -483,8 +483,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         : plugin.icon;
       const defaultViewIcon = fragment?.topicViews?.find((v) => v.icon)?.icon;
       const icon = declaredIcon ?? (defaultViewIcon && (fragment?.icons?.[defaultViewIcon] ? `plugin:${id}/${defaultViewIcon}` : defaultViewIcon));
+      const title = manifest?.name ?? plugin.title;
       return {
         ...plugin,
+        ...(title !== undefined ? { title } : {}),
         implements: manifest?.implements ?? [],
         mcpServers: manifest?.mcpServers ?? [],
         topicSwitch: manifest?.topicSwitch ?? !bundled.has(id),

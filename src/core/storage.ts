@@ -10,6 +10,7 @@ import { validateMigrationTarget, type Home, type PathValidationError } from './
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
 import { memberWork, memberWorkOutput } from './member-work.ts';
+import { noticeSourceGroupKey, type NoticeGroup } from './notices.ts';
 import { object, type Schema } from './ops.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
@@ -358,6 +359,11 @@ export function homePlugin(home: Home): Plugin {
         pathOverlap: '目标目录不能与原目录重叠',
         pathConflict: '目标目录存在同名条目',
       };
+      const storageNoticeGroup: NoticeGroup = {
+        key: noticeSourceGroupKey('storage'),
+        title: '存储空间',
+        titleI18n: ltext('host.notice.sources.storage'),
+      };
       for (const outcome of home.migrations) {
         const label = outcome.target === 'topics' ? '主题目录' : '数据目录';
         const labelKey = outcome.target === 'topics' ? 'host.notice.storage.topicsDir' : 'host.notice.storage.homeDir';
@@ -365,6 +371,7 @@ export function homePlugin(home: Home): Plugin {
         if (outcome.ok) {
           notices.add({
             key,
+            group: storageNoticeGroup,
             from: { kind: 'system', id: 'storage' },
             text: `已将${label}迁移到 ${outcome.to} 并生效。`,
             i18n: ltext('host.notice.storage.migrated', { target: ltext(labelKey), to: outcome.to }),
@@ -373,6 +380,7 @@ export function homePlugin(home: Home): Plugin {
         } else if (outcome.timedOut) {
           notices.add({
             key,
+            group: storageNoticeGroup,
             from: { kind: 'system', id: 'storage' },
             text: `${label}迁移到 ${outcome.to} 超时，已继续使用原目录 ${outcome.from} 启动，原有数据未受影响。`,
             i18n: ltext('host.notice.storage.migrationTimeout', { target: ltext(labelKey), to: outcome.to, from: outcome.from }),
@@ -396,6 +404,7 @@ export function homePlugin(home: Home): Plugin {
             : isKnownCode ? ltext(`host.err.${code}`) : reasonText;
           notices.add({
             key,
+            group: storageNoticeGroup,
             from: { kind: 'system', id: 'storage' },
             text: `${label}迁移到 ${outcome.to} 失败（${reasonText}），已继续使用原目录 ${outcome.from} 启动，原有数据未受影响。`,
             i18n: ltext('host.notice.storage.migrationFailed', { target: ltext(labelKey), to: outcome.to, from: outcome.from, reason: reasonArg }),

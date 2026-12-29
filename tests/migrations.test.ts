@@ -665,3 +665,117 @@ test('v4 migration resolves filesystem-equivalent filenames (case-folded and NFD
     assert.ok(backupNames.includes(nfdFilename), `backup should keep exact on-disk NFD name, got: ${backupNames.join(', ')}`);
   }
 });
+
+test('v6 migration backfills exact known built-in notice groups from v5, keeps migrated personas and private topic options untouched, preserves multi-receipts/existing/unknown items, and leaves DB untouched', () => {
+  const home = copyOf('v6-from-v5');
+  migrate(roots(home), [...v1Steps, ...v2Steps]);
+  withDb(home, (db) => db.exec('PRAGMA user_version = 5'));
+  rmSync(join(home, 'backups'), { recursive: true, force: true });
+
+  // Simulate an already-v5 directory with migrated v4 member personas and private v5 topic options.
+  const rulesText = '# Shared Rules\nKeep intact during v6.\n';
+  const migratedPersona = 'Role: Reviewer\nStay untouched during v6.\n';
+  save(join(home, 'prompts', 'rules.md'), rulesText);
+  const membersBefore = [
+    { id: old.ann, kind: 'agent', name: 'Ann', handle: 'ann', adapter: 'echo', options: {}, enabled: true, prompt: migratedPersona },
+    { id: old.bob, kind: 'agent', name: 'Bob', handle: 'bob', adapter: 'echo', options: {}, enabled: true },
+  ];
+  save(join(home, 'members.json'), membersBefore);
+
+  const topicFile = join(home, 'topics', old.topic, 'topic.json');
+  const topicBefore = {
+    ...read(topicFile),
+    options: { sample: { mode: 'strict', retries: 2 } },
+    optionVersions: { sample: 3 },
+  };
+  save(topicFile, topicBefore);
+
+  const existingGroup = { key: 'client-update', title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' } };
+  save(join(home, 'data', 'notices', 'notices.json'), [
+    { id: 'n_wait', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting', at: 1 },
+    { id: 'n_done_1', from: { kind: 'member', id: 'ops' }, text: '宿主重启好了 1', i18n: { join: [{ key: 'host.notice.restart.doneTook', args: { wait: '0s', restart: '5s' } }, 'ok'], sep: '\n' }, at: 2 },
+    { id: 'n_done_2', from: { kind: 'member', id: 'ops' }, text: '宿主重启好了 2', i18n: { join: [{ key: 'host.notice.restart.doneTook', args: { wait: '0s', restart: '6s' } }], sep: '\n' }, at: 3 },
+    { id: 'n_cancel', from: { kind: 'member', id: 'ops' }, text: '重启被取消了', i18n: { key: 'host.notice.restart.canceled' }, at: 4 },
+    { id: 'n_relay_bound', key: 'recovery-relay-bound:msg_1', from: { kind: 'system', id: 'recovery' }, text: 'bound', at: 5 },
+    { id: 'n_relay_limit', key: 'recovery-relay-limit:msg_2', from: { kind: 'system', id: 'recovery' }, text: 'limit', at: 6 },
+    { id: 'n_relay', key: 'recovery-relay:msg_3', from: { kind: 'system', id: 'recovery' }, text: 'notify', at: 7 },
+    { id: 'n_outage', key: 'recovery.outage', from: { kind: 'system', id: 'recovery' }, text: 'outage', at: 8 },
+    { id: 'n_sig', key: 'signals:top_1', from: { kind: 'member', id: 'signals' }, text: 'sig', at: 9 },
+    { id: 'n_sched', key: 'schedule:task_1', from: { kind: 'member', id: 'schedule' }, text: 'sched', at: 10 },
+    { id: 'n_tree', key: 'tree:top_1', from: { kind: 'member', id: old.ann }, text: 'tree', at: 11 },
+    { id: 'n_rules', key: 'host-api.rules', from: { kind: 'member', id: 'approval' }, text: 'rules', at: 12 },
+    { id: 'n_blocked', key: 'host-api:blocked:msg_4', from: { kind: 'member', id: 'approval' }, text: 'blocked', at: 13 },
+    { id: 'n_consent', key: 'approval.consent:msg_5', from: { kind: 'member', id: 'approval' }, text: 'consent', at: 14 },
+    { id: 'n_storage', key: 'storage:migration:home', from: { kind: 'system', id: 'storage' }, text: 'storage', at: 15 },
+    { id: 'n_a2a', key: 'a2a:default-member', from: { kind: 'system', id: 'a2a' }, text: 'a2a', at: 16 },
+    { id: 'n_existing', key: 'client-update:kimi', group: existingGroup, from: { kind: 'system', id: 'adapter-kimi' }, text: 'kimi', at: 17 },
+    // Unknown/external notices must stay ungrouped even if sender id matches a known or installed plugin name.
+    { id: 'n_ext_by_sender', key: 'github:pr:1', from: { kind: 'system', id: 'sample' }, text: 'ext', at: 18 },
+    { id: 'n_unknown_ops', from: { kind: 'member', id: 'ops' }, text: 'custom ops note without restart i18n', at: 19 },
+  ]);
+
+  const before = tree(home);
+  const pending = pendingMigrations(roots(home));
+  assert.equal(pending.length, 1);
+  assert.match(pending[0]!, /16 条已有通知/);
+  assert.deepEqual(tree(home), before, 'pendingMigrations leaves disk untouched');
+
+  migrate(roots(home));
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.deepEqual(pendingMigrations(roots(home)), [], 'v6 is idempotent');
+  assert.deepEqual(read(home, 'members.json'), membersBefore, 'already-migrated member personas remain untouched');
+  assert.equal(readFileSync(join(home, 'prompts', 'rules.md'), 'utf8'), rulesText, 'shared rules.md stays untouched');
+  assert.deepEqual(read(topicFile), topicBefore, 'private v5 topic options and optionVersions remain untouched');
+
+  const [backup] = readdirSync(join(home, 'backups'));
+  assert.equal(existsSync(join(home, 'backups', backup!, 'home', 'hostlet.db')), false, 'v6 pure file step does not VACUUM DB');
+
+  const after = new Map((read(home, 'data', 'notices', 'notices.json') as Json[]).map((n) => [n.id, n]));
+  assert.equal(after.size, 19, 'all receipts including multiple unkeyed restart receipts are preserved');
+  for (const id of ['n_wait', 'n_done_1', 'n_done_2', 'n_cancel']) {
+    assert.deepEqual(after.get(id)!.group, { key: 'host-restart', title: '宿主重启', titleI18n: { key: 'host.notice.groups.hostRestart' } });
+  }
+  for (const id of ['n_relay_bound', 'n_relay_limit', 'n_relay', 'n_outage']) {
+    assert.deepEqual(after.get(id)!.group, { key: 'source:recovery', title: '异常恢复', titleI18n: { key: 'host.notice.sources.recovery' } });
+  }
+  assert.deepEqual(after.get('n_sig')!.group, { key: 'source:signals', title: '信号', titleI18n: { key: 'host.notice.sources.signals' } });
+  assert.deepEqual(after.get('n_sched')!.group, { key: 'source:schedule', title: '定时任务', titleI18n: { key: 'host.notice.sources.schedule' } });
+  assert.deepEqual(after.get('n_tree')!.group, { key: 'tree', title: '主题树整理', titleI18n: { key: 'host.notice.groups.tree' } });
+  for (const id of ['n_rules', 'n_blocked', 'n_consent']) {
+    assert.deepEqual(after.get(id)!.group, { key: 'approval', title: '审批', titleI18n: { key: 'host.notice.groups.approval' } });
+  }
+  assert.deepEqual(after.get('n_storage')!.group, { key: 'source:storage', title: '存储空间', titleI18n: { key: 'host.notice.sources.storage' } });
+  assert.deepEqual(after.get('n_a2a')!.group, { key: 'source:a2a', title: '对话投递', titleI18n: { key: 'host.notice.sources.a2a' } });
+  assert.deepEqual(after.get('n_existing')!.group, existingGroup, 'existing group stays untouched');
+  assert.equal(after.get('n_ext_by_sender')!.group, undefined, 'external/unknown key is never guessed from sender or installed plugin');
+  assert.equal(after.get('n_unknown_ops')!.group, undefined, 'unkeyed notice without exact restart i18n template stays untouched');
+});
+
+test('v0 legacy layout upgrades straight through v1..v5 to v6, normalizing string groups and backfilling ungrouped built-in notices', () => {
+  const home = copyOf('v0-to-v6');
+  const legacyFile = join(home, 'plugins', 'notices', 'notices.json');
+  const existing = read(legacyFile) as Json[];
+  save(legacyFile, [
+    ...existing,
+    { id: 'n_v0_relay', key: 'recovery-relay-bound:msg_legacy', from: { kind: 'system', id: 'recovery' }, text: 'legacy bound', at: 10 },
+    { id: 'n_v0_done', from: { kind: 'member', id: 'ops' }, text: '宿主重启好了', i18n: { join: [{ key: 'host.notice.restart.doneTook', args: { wait: '1s', restart: '2s' } }], sep: '\n' }, at: 11 },
+    { id: 'n_v0_unknown', key: 'custom:1', from: { kind: 'system', id: 'unknown' }, text: 'leave flat', at: 12 },
+  ]);
+
+  const pending = pendingMigrations(roots(home));
+  assert.ok(pending.some((step) => /更新 1 条通知的分组格式/.test(step)), 'dry-run includes v1 group normalization');
+  assert.ok(pending.some((step) => /为 2 条已有通知补齐默认分组/.test(step)), 'dry-run previews v6 backfill on legacy layout');
+
+  migrate(roots(home));
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.equal(existsSync(legacyFile), false, 'v1 moved notices.json to data/notices/');
+  const migrated = new Map((read(home, 'data', 'notices', 'notices.json') as Json[]).map((n) => [n.id, n]));
+  assert.deepEqual(migrated.get('ntc_group')!.group, {
+    key: 'client-update', title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' },
+    actions: [{ label: 'All', open: 'members' }],
+  });
+  assert.deepEqual(migrated.get('n_v0_relay')!.group, { key: 'source:recovery', title: '异常恢复', titleI18n: { key: 'host.notice.sources.recovery' } });
+  assert.deepEqual(migrated.get('n_v0_done')!.group, { key: 'host-restart', title: '宿主重启', titleI18n: { key: 'host.notice.groups.hostRestart' } });
+  assert.equal(migrated.get('n_v0_unknown')!.group, undefined);
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+});

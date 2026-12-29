@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import {
-  ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, readJson, writeJson,
+  address, ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, readJson, writeJson,
 } from 'hostlet/sdk';
 import type { Caller, Ctx, ExternalPluginContext, Home, Member, Message, QuotaWindow, TurnFailureTakeOver } from 'hostlet/sdk';
 import { candidates, credentialEligible, quotaFull } from './candidates.ts';
@@ -1288,6 +1288,7 @@ export function startRelay(
         saveAttempts();
         notices.add({
           key: `recovery-relay-limit:${item.replyId}`, from: { kind: 'system', id: 'recovery' },
+          open: address.message(item.topicId, item.replyId),
           text: `异常恢复策略 ${matchedPolicy.id}：${member.name} 的失败已达尝试上限，请机主处理。`,
         });
         record({ at: Date.now(), kind: 'limit', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, policyId: matchedPolicy.id, outcome: '已达尝试上限' });
@@ -1305,6 +1306,7 @@ export function startRelay(
       if ((action.kind === 'handoff' || action.kind === 'switch_credential') && resolved.bound) {
         notices.add({
           key: `recovery-relay-bound:${item.replyId}`, from: { kind: 'system', id: 'recovery' },
+          open: address.message(item.topicId, item.replyId),
           text: `异常恢复策略 ${matchedPolicy.id}：${member.name} 绑定了待决复核卡，不自动替换，请机主处理。`,
         });
         record({ at: Date.now(), kind: 'notify', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, policyId: matchedPolicy.id, action: 'notify', outcome: '绑定复核卡，仅通知' });
@@ -1313,6 +1315,7 @@ export function startRelay(
       if (action.kind === 'notify') {
         notices.add({
           key: `recovery-relay:${item.replyId}`, from: { kind: 'system', id: 'recovery' },
+          open: address.message(item.topicId, item.replyId),
           text: `异常恢复策略 ${matchedPolicy.name ?? matchedPolicy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
         });
         record({ at: Date.now(), kind: 'notify', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, policyId: matchedPolicy.id, action: 'notify', outcome: '已通知机主' });
@@ -1445,6 +1448,7 @@ export function startRelay(
             if (action.kind === 'notify') {
               notices.add({
                 key: `recovery-relay:${ref.replyId}`, from: { kind: 'system', id: 'recovery' },
+                open: address.message(ref.topicId, ref.replyId),
                 text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
               });
               record({ at: Date.now(), kind: 'notify', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });

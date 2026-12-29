@@ -18722,11 +18722,13 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
   await flushConsolePromises();
   const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const items = vm.groups.find((g: { key: string }) => g.key === 'notices').items;
-  assert.equal(items[0].canMute, true);
-  assert.equal(items[0].canMuteCategory, true);
+  // Pure-info notices are ordered newest first: ntc_plain (3000) -> ntc_single (2000) -> ntc_cat (1000).
+  assert.deepEqual(items.map((x: { id: string }) => x.id), ['ntc_plain', 'ntc_single', 'ntc_cat']);
+  assert.equal(items[0].canMute, false);
   assert.equal(items[1].canMute, true);
   assert.equal(items[1].canMuteCategory, false);
-  assert.equal(items[2].canMute, false);
+  assert.equal(items[2].canMute, true);
+  assert.equal(items[2].canMuteCategory, true);
   assert.equal(vm.hasMuted, true);
   assert.equal(vm.mutedCount, 1);
   assert.equal(vm.muted[0].id, 'nmt_9');
@@ -18771,19 +18773,13 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
 
   const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const items = vm.groups.find((g: { key: string }) => g.key === 'notices').items;
-  // 5 raw notices fold into 3 top-level rows: bob (1, flat), ann (2, folded), repo:r (2, folded, mixed senders & mixed muteCategory).
+  // 5 raw notices fold into 3 top-level rows, actionable ahead of pure info, newest first within each tier:
+  // ann (actionable, 3000) -> bob (actionable, 2000) -> repo:r (pure info, 4000).
   assert.equal(items.length, 3);
   assert.equal(nav.run("VM['plugin:inbox/badge']()"), 3);
 
-  // Single-item group stays flat.
-  const bobRow = items[0];
-  assert.equal(bobRow.isGroup, undefined);
-  assert.equal(bobRow.id, 'ntc_b1');
-  assert.equal(bobRow.goNotice, '');
-  assert.deepEqual(bobRow.actions.map((a: { label: string }) => a.label), ['重试 B']);
-
-  // Same-sender 2-item group folds with member avatar, structured group title, shared muteCategory, and child rows newest-first.
-  const annRow = items[1];
+  // Same-sender 2-item actionable group sorts first.
+  const annRow = items[0];
   assert.equal(annRow.isGroup, true);
   assert.equal(annRow.key, 'ng:member-health:ann');
   assert.equal(annRow.who, 'ann');
@@ -18808,7 +18804,14 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
     ['ntc_a1', '主题 A：额度不足'],
   ]);
 
-  // Mixed-sender group uses structured group title, omits shared muteCategory, and preserves sender on children.
+  // Single-item actionable group stays flat and still sorts ahead of newer pure info.
+  const bobRow = items[1];
+  assert.equal(bobRow.isGroup, undefined);
+  assert.equal(bobRow.id, 'ntc_b1');
+  assert.equal(bobRow.goNotice, '');
+  assert.deepEqual(bobRow.actions.map((a: { label: string }) => a.label), ['重试 B']);
+
+  // Mixed-sender pure-info group uses structured group title, omits shared muteCategory, and preserves sender on children.
   const mixedRow = items[2];
   assert.equal(mixedRow.isGroup, true);
   assert.equal(mixedRow.who, '');
@@ -18822,7 +18825,7 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
   // Switching language updates group count subtitle live.
   nav.run("hlApplyLang('en')");
   const enVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
-  const enAnn = enVm.groups.find((g: { key: string }) => g.key === 'notices').items[1];
+  const enAnn = enVm.groups.find((g: { key: string }) => g.key === 'notices').items[0];
   assert.match(enAnn.sub, /2 notices/);
 
   // Child actions, group clear, and child clear all hit their exact endpoints.
@@ -18902,28 +18905,128 @@ test('inbox folds system client/plugin update and plugin failure notices under l
   const zhVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const zhItems = zhVm.groups.find((g: { key: string }) => g.key === 'notices').items;
   assert.deepEqual(zhItems.map((item: { groupKey: string; title: string }) => [item.groupKey, item.title]), [
-    ['client-update', '客户端更新'],
     ['plugin-update', '插件更新'],
+    ['client-update', '客户端更新'],
   ]);
   // All system senders share one display sender, so child rows do not repeat "系统 · ".
-  assert.deepEqual(zhItems[0].items.map((c: { title: string }) => c.title), [
+  assert.deepEqual(zhItems[1].items.map((c: { title: string }) => c.title), [
     'Claude Code 有新版本：2.1.357 → 2.1.358',
     'Kimi 有新版本：2.10.2 → 2.11.0',
   ]);
-  assert.equal(zhItems[0].canMuteCategory, true);
+  assert.equal(zhItems[1].canMuteCategory, true);
 
   // Switching language updates both group titles and child texts live.
   nav.run("hlApplyLang('en')");
   const enVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const enItems = enVm.groups.find((g: { key: string }) => g.key === 'notices').items;
   assert.deepEqual(enItems.map((item: { groupKey: string; title: string }) => [item.groupKey, item.title]), [
-    ['client-update', 'Client updates'],
     ['plugin-update', 'Plugin updates'],
+    ['client-update', 'Client updates'],
   ]);
-  assert.deepEqual(enItems[0].items.map((c: { title: string }) => c.title), [
+  assert.deepEqual(enItems[1].items.map((c: { title: string }) => c.title), [
     'Claude Code has a new version: 2.1.357 → 2.1.358',
     'Kimi has a new version: 2.10.2 → 2.11.0',
   ]);
+});
+
+test('inbox shows localized group title for single system notices, prioritizes actionable items/groups, and binds group metadata by time while lifting actionable children', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    const hostPack = ${JSON.stringify(CORE_I18N_PACKS.host)};
+    Object.keys(hostPack).forEach((l) => defineI18n(l, { host: hostPack[l] }));
+  `);
+  mountConsolePlugin(nav, 'inbox');
+  const olderAt = Date.UTC(2026, 11, 28, 10, 0, 0);
+  const newerAt = Date.UTC(2026, 11, 28, 11, 30, 0);
+  const infoGroupAt = Date.UTC(2026, 11, 28, 12, 0, 0);
+  const singleSysAt = Date.UTC(2026, 11, 28, 12, 15, 0);
+  const bareSysAt = Date.UTC(2026, 11, 28, 9, 0, 0);
+  nav.run(`
+    globalThis.__notices = [
+      // Mixed group: older actionable child carries group.actions; newer child is pure info with updated title and no group.actions.
+      {
+        id: 'ntc_mix_old', key: 'mix:1', muteCategory: 'mix:',
+        from: { kind: 'system', id: 'ops' },
+        text: '等待机主决策',
+        actions: [{ label: '立即执行', method: 'POST', path: '/api/mix/run' }],
+        group: { key: 'mix', title: '旧组标题', actions: [{ label: '整组动作', method: 'POST', path: '/api/mix/all' }] },
+        at: ${olderAt},
+      },
+      {
+        id: 'ntc_mix_new', key: 'mix:2', muteCategory: 'mix:',
+        from: { kind: 'system', id: 'ops' },
+        text: '补充说明（纯告知）',
+        group: { key: 'mix', title: '新组标题' },
+        at: ${newerAt},
+      },
+      // Pure-info group with only group.actions (no child actions) must NOT jump ahead of actionable items.
+      {
+        id: 'ntc_ga_1', key: 'ga:1', muteCategory: 'ga:',
+        from: { kind: 'system', id: 'plugins' },
+        text: '纯告知 1',
+        group: { key: 'ga', title: '纯告知组', actions: [{ label: '查看全部', open: 'plugins' }] },
+        at: ${infoGroupAt - 1000},
+      },
+      {
+        id: 'ntc_ga_2', key: 'ga:2', muteCategory: 'ga:',
+        from: { kind: 'system', id: 'plugins' },
+        text: '纯告知 2',
+        group: { key: 'ga', title: '纯告知组', actions: [{ label: '查看全部', open: 'plugins' }] },
+        at: ${infoGroupAt},
+      },
+      // Single system notice with localized source group shows localized group title instead of generic "系统".
+      {
+        id: 'ntc_sys_one', key: 'recovery-relay:m1', muteCategory: 'recovery-relay:',
+        from: { kind: 'system', id: 'recovery' },
+        text: '异常恢复策略已通知机主',
+        group: { key: 'source:recovery', title: '异常恢复', titleI18n: { key: 'host.notice.sources.recovery' } },
+        at: ${singleSysAt},
+      },
+      // Bare ungrouped system notice falls back to generic "系统" / "System".
+      {
+        id: 'ntc_sys_bare',
+        from: { kind: 'system', id: 'misc' },
+        text: '兜底系统提示',
+        at: ${bareSysAt},
+      },
+    ];
+    hlFetch = function (method, path) {
+      if (path === '/api/events/subscription') return Promise.resolve({ subscribed: true });
+      if (path === '/api/notices') return Promise.resolve(globalThis.__notices);
+      if (path === '/api/notices/muted') return Promise.resolve([]);
+      return Promise.resolve({});
+    };
+  `);
+  noticesReread(nav);
+  await flushConsolePromises();
+
+  const zhVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
+  const zhItems = zhVm.groups.find((g: { key: string }) => g.key === 'notices').items;
+  // Top-level order: mix (actionable despite older timestamp) -> ntc_sys_one (12:15) -> ga (12:00) -> ntc_sys_bare (09:00).
+  assert.deepEqual(zhItems.map((x: { key: string }) => x.key), ['ng:mix', 'n:ntc_sys_one', 'ng:ga', 'n:ntc_sys_bare']);
+
+  // Mixed group header reads title, timestamp and muteId from newest-by-time child, binds group.actions from older child,
+  // while lifting the older actionable child to index 0 inside the group.
+  const mixRow = zhItems[0];
+  assert.equal(mixRow.title, '新组标题');
+  assert.deepEqual(mixRow.items.map((c: { id: string }) => c.id), ['ntc_mix_old', 'ntc_mix_new']);
+  const olderChildHm = mixRow.items[0].sub;
+  const newerChildHm = mixRow.items[1].sub;
+  assert.notEqual(newerChildHm, olderChildHm);
+  assert.ok(mixRow.sub.includes(newerChildHm), `expected group sub "${mixRow.sub}" to use newest time ${newerChildHm}`);
+  assert.equal(mixRow.muteId, 'ntc_mix_new');
+  assert.equal(mixRow.canMuteCategory, true);
+  assert.deepEqual(mixRow.actions, [{ label: '整组动作', noticeId: 'ntc_mix_old', i: 0, groupAction: true }]);
+
+  // Single system notice uses localized group title; ungrouped system notice falls back to 系统 / System.
+  assert.equal(zhItems[1].title, '异常恢复 · 异常恢复策略已通知机主');
+  assert.equal(zhItems[3].title, '系统 · 兜底系统提示');
+
+  nav.run("hlApplyLang('en')");
+  const enVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
+  const enItems = enVm.groups.find((g: { key: string }) => g.key === 'notices').items;
+  assert.equal(enItems[1].title, 'Recovery · 异常恢复策略已通知机主');
+  assert.equal(enItems[3].title, 'System · 兜底系统提示');
 });
 
 test('PDL control containers support plugin view inserts, keyed capsule stacks, message body anchors, and explicit plugin ui contract', async () => {
