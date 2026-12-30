@@ -25,6 +25,15 @@ async function callMemberTool(t: T, topicId: string, memberId: string, name: str
   return { text: result.content[0]!.text, isError: result.isError === true };
 }
 
+function answerCard(t: T, id: string, approved: boolean) {
+  const rev = (t.messages.get(id)?.parts[0] as { rev?: number } | undefined)?.rev ?? 0;
+  return fetch(`${t.host.url}/api/cards/${id}/answer`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ rev, approved }),
+  });
+}
+
 async function fixture(adapter = 'echo', plugins: Plugin[] = []) {
   const t = await testHost(undefined, plugins);
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter });
@@ -618,4 +627,424 @@ test('many child topics trim into the default budget, and a tight budget keeps t
   assert.ok(tightOpening.includes(`主题目录：${tight.dir}`), 'keeps topic locator under tight budget');
   assert.ok(tightOpening.includes(plan.id), 'keeps plan id under tight budget');
   assert.ok(tightOpening.includes('在等 Bob'), 'keeps waiting member under tight budget');
+});
+
+test('instances.seal supports owner approval and one-shot subtree sealing across active, idle, dormant and adopted sessions', async (tCtx) => {
+  const client = controlledPlugin('subtree-controlled');
+  const adoptable: Plugin = {
+    name: 'subtree-adoptable',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'subtree-adoptable',
+        adapter: {
+          title: 'subtree-adoptable',
+          protocols: ['openai'],
+          applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
+          async sessions() {
+            return [{ id: 'ext-adopted-1', title: '外部终端', cwd: '/tmp', updatedAt: Date.now() }];
+          },
+          open({ emit }) {
+            return {
+              async start(input) {
+                const session = input.sessionId ?? 'adopt-fresh-1';
+                emit({ type: 'session', id: session });
+                return session;
+              },
+              send(input) {
+                emit({ type: 'text', turn: input.turnId, delta: '收到' });
+                emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+              },
+              async interrupt() {},
+              answer() {},
+              async stop() {},
+            };
+          },
+        },
+      });
+    },
+  };
+  const t = await testHost(undefined, [client.plugin, adoptable]);
+  tCtx.after(() => t.close());
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'subtree-controlled' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const carl = t.members.save({ name: 'Carl', handle: 'carl', adapter: 'subtree-adoptable' });
+  const root = t.topics.create({ title: 'RSI 根主题' });
+  const dispatcher = t.topics.create({ parentId: root.id, title: '总控调度台' });
+  const dormantLeaf = t.topics.create({ parentId: dispatcher.id, title: '休眠叶子' });
+  const archivedLeaf = t.topics.create({ parentId: root.id, title: '已归档叶子' });
+  const outside = t.topics.create({ title: '树外主题' });
+
+  // Verify discovery & policy tier: visible in host_apis / host_api_info and locked to owner approval (loosen: 'owner').
+  const groupText = (await callMemberTool(t, dispatcher.id, bob.id, 'host_apis', { group: 'instances' })).text;
+  assert.match(groupText, /instances\.seal（要批准）/);
+  const infoText = (await callMemberTool(t, dispatcher.id, bob.id, 'host_api_info', { name: 'instances.seal' })).text;
+  assert.match(infoText, /"scope":\{"type":"string","enum":\["topic","subtree"\]/);
+  const opsRes = await fetch(`${t.host.url}/api/approvals/ops`);
+  const opsDoc = await opsRes.json() as { ops: { name: string; defaultTier: string; maxTier: string }[] };
+  const sealPolicy = opsDoc.ops.find((one) => one.name === 'instances.seal');
+  assert.deepEqual(sealPolicy && { defaultTier: sealPolicy.defaultTier, maxTier: sealPolicy.maxTier }, { defaultTier: 'owner', maxTier: 'owner' });
+
+  // 1. Dormant session on dormantLeaf (instance stopped, session_id persisted in DB).
+  t.say(dormantLeaf.id, `${mention('bob')} 休眠前工作`);
+  await until(() => !t.a2a.live(dormantLeaf.id).length && t.a2a.turns(dormantLeaf.id).length === 1, 'dormant turn');
+  const dormantSid = t.instances.session(dormantLeaf.id, bob.id)!;
+  await t.instances.stop({ topicId: dormantLeaf.id, memberId: bob.id }, { force: false });
+  assert.equal(t.instances.list().some((i) => i.topicId === dormantLeaf.id && i.memberId === bob.id), false, 'dormant instance is gone from memory');
+  assert.equal(t.instances.session(dormantLeaf.id, bob.id), dormantSid, 'dormant session remains persisted');
+
+  // 2. Idle session on root + external adopted session on root.
+  t.say(root.id, `${mention('bob')} 根主题空闲`);
+  await until(() => !t.a2a.live(root.id).length && t.a2a.turns(root.id).length === 1, 'root idle turn');
+  const rootBobSid = t.instances.session(root.id, bob.id)!;
+  await t.instances.adopt(root.id, carl.id, 'ext-adopted-1');
+  assert.equal(t.instances.session(root.id, carl.id), 'ext-adopted-1');
+
+  // 3. Session on archivedLeaf (archived afterwards) and on outside topic (must stay untouched).
+  t.say(archivedLeaf.id, `${mention('bob')} 归档前`);
+  await until(() => !t.a2a.live(archivedLeaf.id).length && t.a2a.turns(archivedLeaf.id).length === 1, 'archived leaf turn');
+  const archivedSid = t.instances.session(archivedLeaf.id, bob.id)!;
+  t.topics.archive(archivedLeaf.id);
+  t.say(outside.id, `${mention('bob')} 树外工作`);
+  await until(() => !t.a2a.live(outside.id).length && t.a2a.turns(outside.id).length === 1, 'outside turn');
+  const outsideSid = t.instances.session(outside.id, bob.id)!;
+
+  // 4. Busy running turn on dispatcher (must retire without interrupting).
+  client.holdNext();
+  t.say(dispatcher.id, `${mention('ann')} 在跑长任务`);
+  await until(() => !!client.waiting(), 'ann busy turn');
+  const busySid = t.instances.session(dispatcher.id, ann.id)!;
+
+  // Missing `why` is refused.
+  const noWhy = await callMemberTool(t, dispatcher.id, bob.id, 'host_invoke', {
+    name: 'instances.seal',
+    args: { id: root.id, scope: 'subtree' },
+  });
+  assert.equal(noWhy.isError, true);
+  assert.match(noWhy.text, /why/);
+
+  // Member asks from child topic (dispatcher) to seal parent subtree (root).
+  const asked = await callMemberTool(t, dispatcher.id, bob.id, 'host_invoke', {
+    name: 'instances.seal',
+    args: { id: root.id, scope: 'subtree' },
+    why: '全树升级规则底座，一次性封存旧会话',
+  });
+  assert.equal(asked.isError, false, asked.text);
+  const cardId = asked.text.match(/msg_[a-z0-9]+/)?.[0];
+  assert.ok(cardId, asked.text);
+  const cardMsg = t.messages.get(cardId)!;
+  const card = cardMsg.parts[0] as { kind: string; title: string; remember?: string; items: { fields?: { label: string; value: string }[] }[]; data?: { steps?: { targets?: string[] }[] } };
+  assert.equal(card.kind, 'approval');
+  assert.equal(card.title, '封存子树会话');
+  assert.equal(card.remember, undefined, 'loosen: owner must never offer standing allow-all');
+  const fields = Object.fromEntries((card.items[0]?.fields ?? []).map((f) => [f.label, f.value]));
+  assert.match(fields['目标'] ?? '', /共 3 个未归档主题/);
+  assert.match(fields['影响'] ?? '', /扫描 3 个未归档主题，命中 3 个主题共 4 段未封存会话（在跑 1、空闲 2、休眠 1、含外部接管 1）/);
+  assert.match(fields['风险'] ?? '', /包含 1 段外部接管会话/);
+  assert.deepEqual([...(card.data?.steps?.[0]?.targets ?? [])].sort(), [root.id, dispatcher.id, dormantLeaf.id].sort());
+
+  // Approve the card and verify execution results across all session kinds.
+  const turnsBefore = {
+    root: t.a2a.turns(root.id).length,
+    dormant: t.a2a.turns(dormantLeaf.id).length,
+    dispatcher: t.a2a.turns(dispatcher.id).length,
+  };
+  const approved = await answerCard(t, cardId, true);
+  assert.equal(approved.status, 200, await approved.text());
+  await until(() => {
+    const updated = t.messages.get(cardId)?.parts[0] as { outcome?: { ok: boolean } } | undefined;
+    return updated?.outcome?.ok === true;
+  }, 'subtree seal approval executed');
+
+  // Dormant & idle & adopted sessions are immediately sealed; busy turn stays running until finished; archived & outside stay untouched.
+  assert.equal(t.instances.session(dormantLeaf.id, bob.id), undefined, 'dormant session sealed');
+  assert.equal(t.instances.session(root.id, bob.id), undefined, 'idle session sealed');
+  assert.equal(t.instances.session(root.id, carl.id), undefined, 'adopted session sealed');
+  assert.equal(t.instances.session(dispatcher.id, ann.id), undefined, 'busy session cleared immediately');
+  assert.equal(t.a2a.live(dispatcher.id).some((turn) => turn.memberId === ann.id), true, 'busy turn is not interrupted');
+  assert.equal(t.instances.session(archivedLeaf.id, bob.id), archivedSid, 'archived descendant is skipped');
+  assert.equal(t.instances.session(outside.id, bob.id), outsideSid, 'outside topic is untouched');
+  assert.equal(t.a2a.turns(root.id).length, turnsBefore.root, 'no extra turn on root');
+  assert.equal(t.a2a.turns(dormantLeaf.id).length, turnsBefore.dormant, 'no extra turn on dormant leaf');
+
+  // While the sealed busy turn is still finishing, requesting another subtree seal sees 0 unsealed sessions and is blocked by stale.
+  const dupAsk = await callMemberTool(t, dispatcher.id, bob.id, 'host_invoke', {
+    name: 'instances.seal',
+    args: { id: root.id, scope: 'subtree' },
+    why: '重复提请',
+  });
+  assert.equal(dupAsk.isError, true);
+  assert.match(dupAsk.text, /范围内当前没有未封存的会话/);
+
+  // Let the busy turn settle: its retired instance exits without writing back the old session.
+  client.releaseHold('收尾完成');
+  await until(() => !t.a2a.live(dispatcher.id).some((turn) => turn.memberId === ann.id)
+    && !t.instances.list().some((i) => i.topicId === dispatcher.id && i.memberId === ann.id), 'retired busy instance exited');
+  assert.equal(t.instances.session(dispatcher.id, ann.id), undefined, 'old busy session not restored');
+  assert.deepEqual(t.instances.sessionEnds(dormantLeaf.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: dormantSid, reason: 'sealed' }]);
+  assert.deepEqual(t.instances.sessionEnds(root.id).map(({ memberId, sessionId, reason }) => ({ memberId, sessionId, reason }))
+    .sort((a, b) => a.memberId.localeCompare(b.memberId)), [
+    { memberId: bob.id, sessionId: rootBobSid, reason: 'sealed' },
+    { memberId: carl.id, sessionId: 'ext-adopted-1', reason: 'sealed' },
+  ].sort((a, b) => a.memberId.localeCompare(b.memberId)));
+  assert.deepEqual(t.instances.sessionEnds(dispatcher.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: busySid, reason: 'sealed' }]);
+
+  // Waking the dormant leaf opens a fresh session with ④ resume pointing to the sealed dormant session.
+  t.say(dormantLeaf.id, `${mention('bob')} 换新会话继续`);
+  await until(() => !t.a2a.live(dormantLeaf.id).length && t.a2a.turns(dormantLeaf.id).length === 2, 'dormant leaf reopened');
+  const reopened = t.a2a.turns(dormantLeaf.id)[0]!;
+  assert.notEqual(reopened.sessionId, dormantSid);
+  assert.match(t.turnInput(reopened), new RegExp(`原因：手动封存或成员交接（sealed），会话 ${dormantSid}`));
+});
+
+test('instances.seal checks topic/member boundaries, preserves single-member HTTP response, and guards subtree topology changes', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const root = t.topics.create({ title: '根' });
+  const child = t.topics.create({ parentId: root.id, title: '子' });
+  const archived = t.topics.create({ title: '已归档' });
+  t.topics.archive(archived.id);
+
+  // Boundary errors: missing topic (404), archived topic (409), unknown member (400).
+  const missingRes = await fetch(`${t.host.url}/api/topics/top_missing/seal`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+  });
+  assert.equal(missingRes.status, 404);
+  const archivedRes = await fetch(`${t.host.url}/api/topics/${archived.id}/seal`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+  });
+  assert.equal(archivedRes.status, 409);
+  const badMemberRes = await fetch(`${t.host.url}/api/topics/${root.id}/seal`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: 'mem_missing' }),
+  });
+  assert.equal(badMemberRes.status, 400);
+
+  // Owner single-member seal with no session stays idempotent and returns `{}`.
+  const emptySingle = await fetch(`${t.host.url}/api/topics/${root.id}/seal`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: ann.id }),
+  });
+  assert.equal(emptySingle.status, 200);
+  assert.deepEqual(await emptySingle.json(), {});
+
+  // Topic-wide HTTP seal (omitting memberId) seals all members in that topic and leaves child untouched.
+  t.say(root.id, `${mention('ann')} ${mention('bob')} 根主题对话`);
+  await until(() => !t.a2a.live(root.id).length && t.a2a.turns(root.id).length === 2, 'root two members');
+  t.say(child.id, `${mention('ann')} 子主题对话`);
+  await until(() => !t.a2a.live(child.id).length && t.a2a.turns(child.id).length === 1, 'child member');
+  const topicAllRes = await fetch(`${t.host.url}/api/topics/${root.id}/seal`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+  });
+  assert.equal(topicAllRes.status, 200);
+  assert.deepEqual(await topicAllRes.json(), { scope: 'topic', topics: 1, affectedTopics: 1, sealed: 2, retiring: 0 });
+  assert.equal(t.instances.session(root.id, ann.id), undefined);
+  assert.equal(t.instances.session(root.id, bob.id), undefined);
+  assert.ok(t.instances.session(child.id, ann.id), 'topic scope leaves child untouched');
+
+  // Subtree member filter via HTTP seals only that member across the subtree.
+  t.say(root.id, `${mention('bob')} 根主题再开`);
+  await until(() => !t.a2a.live(root.id).length && t.a2a.turns(root.id).length === 3, 'root bob again');
+  const filteredRes = await fetch(`${t.host.url}/api/topics/${root.id}/seal`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'subtree', memberId: ann.id }),
+  });
+  assert.equal(filteredRes.status, 200);
+  assert.deepEqual(await filteredRes.json(), { scope: 'subtree', topics: 2, affectedTopics: 1, sealed: 1, retiring: 0 });
+  assert.equal(t.instances.session(child.id, ann.id), undefined);
+  assert.ok(t.instances.session(root.id, bob.id), 'other member stays unsealed');
+
+  // Topology change between request and approval is rejected by approvedTargets (409) instead of silently expanding scope.
+  const ask = await callMemberTool(t, root.id, ann.id, 'host_invoke', {
+    name: 'instances.seal',
+    args: { scope: 'subtree' },
+    why: '省略 id 默认当前主题子树封存',
+  });
+  assert.equal(ask.isError, false, ask.text);
+  const cardId = ask.text.match(/msg_[a-z0-9]+/)?.[0]!;
+  t.topics.create({ parentId: root.id, title: '审批期间新增子主题' });
+  const approved = await answerCard(t, cardId, true);
+  assert.equal(approved.status, 200);
+  await until(() => {
+    const updated = t.messages.get(cardId)?.parts[0] as { outcome?: { ok: boolean; text?: string } } | undefined;
+    return updated?.outcome !== undefined;
+  }, 'approval rejected due to topology drift');
+  const outcome = (t.messages.get(cardId)?.parts[0] as { outcome?: { ok: boolean; text?: string } }).outcome!;
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text ?? '', /受影响的主题名单已变化/);
+  assert.ok(t.instances.session(root.id, bob.id), 'bob session remains untouched when topology drift blocks execution');
+});
+
+test('instances.seal and approval state share instances.sealable across fresh starts without session IDs', async (tCtx) => {
+  const client = controlledPlugin('seal-starting-interleave');
+  const t = await testHost(undefined, [client.plugin]);
+  tCtx.after(() => {
+    client.releaseStart();
+    return t.close();
+  });
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'seal-starting-interleave' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const root = t.topics.create({ title: '启动交错根' });
+  const leaf = t.topics.create({ parentId: root.id, title: '启动交错叶' });
+  const sealSubtree = async () => {
+    const res = await fetch(`${t.host.url}/api/topics/${root.id}/seal`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scope: 'subtree' }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    return await res.json() as { scope: string; topics: number; affectedTopics: number; sealed: number; retiring: number };
+  };
+  const settled = (count: number) => until(() => !t.a2a.live(leaf.id).length && t.a2a.turns(leaf.id).length === count, `turn ${count} settles`);
+
+  // Case A: First start has not yet returned a session ID.
+  // First seal marks it retiring; a second HTTP seal returns 0 and a member approval request is blocked by stale.
+  client.pauseStart();
+  t.say(leaf.id, `${mention('ann')} 首次启动无 ID`);
+  await until(() => client.startCount() === 1, 'first start in progress');
+  const liveBeforeFirst = t.instances.topicSessions(leaf.id)[0];
+  assert.ok(liveBeforeFirst?.instance && liveBeforeFirst.sessionId === null && liveBeforeFirst.sealed === false);
+  assert.deepEqual(t.instances.sealable(leaf.id).map(({ memberId, state }) => ({ memberId, state })), [{ memberId: ann.id, state: 'retiring' }]);
+
+  const first = await sealSubtree();
+  assert.deepEqual(first, { scope: 'subtree', topics: 2, affectedTopics: 1, sealed: 1, retiring: 1 });
+  assert.equal(t.instances.topicSessions(leaf.id)[0]?.sealed, true, 'sealed live handle reports sealed: true');
+  assert.deepEqual(t.instances.sealable(leaf.id), [], 'already sealed starting handle is no longer sealable');
+
+  const second = await sealSubtree();
+  assert.deepEqual(second, { scope: 'subtree', topics: 2, affectedTopics: 0, sealed: 0, retiring: 0 });
+  const staleAsk = await callMemberTool(t, root.id, bob.id, 'host_invoke', {
+    name: 'instances.seal',
+    args: { id: root.id, scope: 'subtree' },
+    why: '重复封存已标封存的首次启动实例',
+  });
+  assert.equal(staleAsk.isError, true);
+  assert.match(staleAsk.text, /范围内当前没有未封存的会话/);
+
+  client.releaseStart();
+  await settled(1);
+  assert.equal(t.instances.session(leaf.id, ann.id), undefined, 'first sealed start does not remain bound');
+  assert.equal(t.instances.sessionEnds(leaf.id).some((end) => end.sessionId === 'seal-starting-interleave-1' && end.reason === 'sealed'), true, 'late session ID records sealed end');
+
+  // Case B: After previous session was sealed, a fresh start without session ID is in progress.
+  // Approval summary, stale, and execution must all include it (retiring: 1) and keep it unbound after settling.
+  client.pauseStart();
+  t.say(leaf.id, `${mention('ann')} 旧段已封后新段启动无 ID`);
+  await until(() => client.startCount() === 2, 'second start in progress');
+  const liveBeforeSecond = t.instances.topicSessions(leaf.id)[0];
+  assert.ok(liveBeforeSecond?.instance, 'fresh live instance is present');
+  assert.equal(liveBeforeSecond.sessionId, null, 'new session ID has not arrived yet');
+  assert.equal(liveBeforeSecond.sealed, false, 'fresh live handle is not masked by previous sealed end');
+  assert.deepEqual(t.instances.sealable(leaf.id).map(({ memberId, state }) => ({ memberId, state })), [{ memberId: ann.id, state: 'retiring' }]);
+
+  const asked = await callMemberTool(t, root.id, bob.id, 'host_invoke', {
+    name: 'instances.seal',
+    args: { id: root.id, scope: 'subtree' },
+    why: '封存旧段后新启动中的会话',
+  });
+  assert.equal(asked.isError, false, asked.text);
+  const cardId = asked.text.match(/msg_[a-z0-9]+/)?.[0]!;
+  const card = t.messages.get(cardId)!.parts[0] as { items: { fields?: { label: string; value: string }[] }[] };
+  const fields = Object.fromEntries((card.items[0]?.fields ?? []).map((f) => [f.label, f.value]));
+  assert.match(fields['影响'] ?? '', /命中 1 个主题共 1 段未封存会话（在跑 1）/);
+
+  const approved = await answerCard(t, cardId, true);
+  assert.equal(approved.status, 200, await approved.text());
+  await until(() => (t.messages.get(cardId)?.parts[0] as { outcome?: { ok: boolean } } | undefined)?.outcome?.ok === true, 'second start seal approved');
+  assert.deepEqual(t.instances.sealable(leaf.id), []);
+
+  client.releaseStart();
+  await settled(2);
+  assert.equal(t.instances.session(leaf.id, ann.id), undefined, 'second sealed start does not remain bound');
+  assert.equal(t.instances.sessionEnds(leaf.id).some((end) => end.sessionId === 'seal-starting-interleave-2' && end.reason === 'sealed'), true, 'second late session ID records sealed end');
+});
+
+test('sealing a dormant session while resume awaits credentials opens a fresh session instead of reviving the sealed ID', async (tCtx) => {
+  const credentialGate = Promise.withResolvers<void>();
+  let lookupsUntilPause = 0;
+  let credentialPaused = false;
+  const requestedSessions: (string | undefined)[] = [];
+  const plugin: Plugin = {
+    name: 'seal-resume-before-handle',
+    start(ctx) {
+      ctx.implement('key-provider', {
+        prefix: 'seal-resume-test:',
+        async resolve() {
+          if (lookupsUntilPause > 0 && --lookupsUntilPause === 0) {
+            credentialPaused = true;
+            await credentialGate.promise;
+          }
+          return { apiKey: 'fixture-only', endpoint: 'https://fixture.example.test', protocol: 'openai' };
+        },
+      });
+      ctx.implement('adapter', {
+        name: 'seal-resume-before-handle',
+        adapter: {
+          title: 'Dormant resume credential gate',
+          protocols: ['openai'],
+          applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
+          open({ emit }) {
+            return {
+              async start(input) {
+                requestedSessions.push(input.sessionId);
+                const id = input.sessionId ?? `resume-session-${requestedSessions.length}`;
+                emit({ type: 'session', id });
+                return id;
+              },
+              send(input) {
+                emit({ type: 'text', turn: input.turnId, delta: 'done' });
+                emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+              },
+              async interrupt() {},
+              answer() {},
+              async stop() {},
+            };
+          },
+        },
+      });
+    },
+  };
+  const t = await testHost(undefined, [plugin]);
+  tCtx.after(() => {
+    credentialGate.resolve();
+    return t.close();
+  });
+
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'seal-resume-before-handle', key: 'seal-resume-test:fixture' });
+  const root = t.topics.create({ title: '凭据窗口根' });
+  const leaf = t.topics.create({ parentId: root.id, title: '凭据窗口叶' });
+  const settled = (count: number) => until(() => !t.a2a.live(leaf.id).length && t.a2a.turns(leaf.id).length === count, `turn ${count} settles`);
+
+  t.say(leaf.id, `${mention('ann')} 建立休眠会话`);
+  await settled(1);
+  const original = t.instances.session(leaf.id, member.id);
+  assert.equal(original, 'resume-session-1');
+  await t.instances.stop({ topicId: leaf.id, memberId: member.id }, { force: false });
+
+  // Pause at opened()'s credential lookup (after fingerprint check, before handle registration).
+  lookupsUntilPause = 2;
+  t.say(leaf.id, `${mention('ann')} 续接休眠会话`);
+  await until(() => credentialPaused, 'resume paused waiting for credentials');
+  assert.equal(t.instances.topicSessions(leaf.id)[0]?.instance, undefined);
+  assert.equal(t.instances.session(leaf.id, member.id), original);
+
+  const sealRes = await fetch(`${t.host.url}/api/topics/${root.id}/seal`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'subtree' }),
+  });
+  assert.equal(sealRes.status, 200, await sealRes.clone().text());
+  const receipt = await sealRes.json() as { sealed: number; retiring: number };
+  assert.deepEqual({ sealed: receipt.sealed, retiring: receipt.retiring }, { sealed: 1, retiring: 0 });
+  assert.equal(t.instances.session(leaf.id, member.id), undefined);
+  assert.ok(t.instances.sessionEnds(leaf.id).some((item) => item.sessionId === original && item.reason === 'sealed'));
+
+  // Releasing credentials must open a fresh session with opening context instead of reviving the sealed ID.
+  credentialGate.resolve();
+  await settled(2);
+  const secondTurn = t.a2a.turns(leaf.id)[0]!;
+  assert.equal(secondTurn.status, 'completed', 'pending turn completes without interruption');
+  assert.deepEqual(requestedSessions, [undefined, undefined], 'adapter is never asked to resume the sealed session ID');
+  assert.notEqual(secondTurn.sessionId, original);
+  assert.equal(t.instances.session(leaf.id, member.id), secondTurn.sessionId);
+  assert.ok(t.instances.sessionEnds(leaf.id).some((item) => item.sessionId === original && item.reason === 'sealed'), 'sealed end record stays intact');
+  assert.match(t.turnInput(secondTurn), new RegExp(`原因：手动封存或成员交接（sealed），会话 ${original}`), 'fresh opening references the sealed session');
 });

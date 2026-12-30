@@ -61,7 +61,7 @@ export type * from '../core/config-schema.ts';
 export type { ApprovalResult, Caller, DeclaredOp, Entry, Op, PolicyEntry, PolicySource, PreparedOp, RemoteFile, Resolver, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
 export type { Home } from '../core/home.ts';
 export type { Lang, LText } from '../core/i18n.ts';
-export type { AdapterDetection, AdapterImplementation, ApplyDimension, Instances, KeyProvider, MemberJob, MemberJobs, MemberOptionsProvider, SessionEndInfo, SessionEndReason, StartFingerprints } from '../core/instances.ts';
+export type { AdapterDetection, AdapterImplementation, ApplyDimension, Instances, KeyProvider, MemberJob, MemberJobs, MemberOptionsProvider, SealableSession, SessionEndInfo, SessionEndReason, StartFingerprints } from '../core/instances.ts';
 export type { ExternalChannel, ExternalChannelHandler, ExternalDeliveryOutcome, ExternalParticipant, Participant, MemberAsks, Members, PluginDelivery, PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberSend, PluginMemberReply } from '../core/members.ts';
 export type { Messages, SavedAttachment } from '../core/messages.ts';
 export { mentions } from '../../console/sdk-browser/mentions.mjs';

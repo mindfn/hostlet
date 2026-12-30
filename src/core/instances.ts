@@ -238,6 +238,15 @@ export interface TopicSessionInfo {
   instance?: InstanceInfo & { context?: { used: number; size: number } };
 }
 
+export interface SealableSession {
+  topicId: string;
+  memberId: string;
+  sessionId?: string;
+  /** `retiring`: active/starting/delivering instance (retires after current turn); `idle`: settled live instance; `dormant`: stored session without live instance. */
+  state: 'retiring' | 'idle' | 'dormant';
+  adopted: boolean;
+}
+
 export type SessionEndReason = 'sealed' | 'threshold' | 'session' | 'prompt' | 'gone' | 'adopted' | 'adapter' | 'account' | 'expired';
 export interface SessionEndInfo {
   memberId: string;
@@ -293,6 +302,8 @@ export interface Instances {
   sessionPromptParts(topicId: string, memberId: string): readonly PromptPart[];
   /** The topic's saved sessions and live instances, including sessions no longer usable by the member. */
   topicSessions(topicId: string): TopicSessionInfo[];
+  /** Sessions or live instances in `topicId` (optionally for one member) that are currently unsealed and would be sealed by `seal()`. */
+  sealable(topicId: string, memberId?: string): SealableSession[];
   sessionEnds(topicId: string): SessionEndInfo[];
   session(topicId: string, memberId: string): string | undefined;
   /** Adapter recorded for this exact saved session, independent of the member's current configuration. */
@@ -404,8 +415,8 @@ interface Handle {
   adoptedFirstTurn?: { turnId: string; sessionId: string };
   /** Why this instance is to be ended once it settles: its adapter was replaced or unloaded. */
   retire?: string;
-  /** True once this instance's session was sealed while active: reject appends and never persist the old session back. */
-  sealed?: boolean;
+  /** Set once this instance's session was sealed while active: reject appends, never persist the old session back, and record its end when an ID arrives. */
+  sealed?: 'sealed' | 'threshold' | 'session';
   /** True while a freshly opened session has not yet been dispatched its first opening turn. */
   awaitingOpening?: boolean;
   /** Whether it can take more input while it runs, as the registration it was opened with declared. */
@@ -669,7 +680,9 @@ export const instancesPlugin = (home: Home): Plugin => ({
       if (event.type === 'session') {
         if (sessionChanged && handle.sessionId) handle.context = undefined;
         handle.sessionId = event.id;
-        if (!handle.sealed && selectSessionEnd.get(handle.topicId, handle.memberId, event.id) === undefined) {
+        if (handle.sealed) {
+          recordSessionEnd(handle.topicId, handle.memberId, event.id, handle.sealed, handle.adapter, true);
+        } else if (selectSessionEnd.get(handle.topicId, handle.memberId, event.id) === undefined) {
           saveSession(handle.topicId, handle.memberId, event.id);
         }
       }
@@ -940,10 +953,12 @@ export const instancesPlugin = (home: Home): Plugin => ({
               idle = undefined;
             }
             if (!judged()) continue;
-            const expiredId = saved.session_id;
-            const expiredAdapter = saved.adapter ?? member.adapter;
-            clearSession(topicId, memberId);
-            recordSessionEnd(topicId, memberId, expiredId, 'expired', expiredAdapter);
+            if (sessionRow(topicId, memberId)?.session_id === saved.session_id) {
+              const expiredId = saved.session_id;
+              const expiredAdapter = saved.adapter ?? member.adapter;
+              clearSession(topicId, memberId);
+              recordSessionEnd(topicId, memberId, expiredId, 'expired', expiredAdapter);
+            }
             saved = undefined;
           }
         }
@@ -987,9 +1002,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
               if (idle) await stopHandle(idle, false, why);
               if (!judged()) continue;
               const endedId = saved?.session_id;
-              const endedAdapter = saved?.adapter ?? member.adapter;
-              clearSession(topicId, memberId);
-              recordSessionEnd(topicId, memberId, endedId, 'prompt', endedAdapter);
+              if (endedId && sessionRow(topicId, memberId)?.session_id === endedId) {
+                const endedAdapter = saved?.adapter ?? member.adapter;
+                clearSession(topicId, memberId);
+                recordSessionEnd(topicId, memberId, endedId, 'prompt', endedAdapter);
+              }
             } else if ((action === 'restart' || (action === 'new-session' && saved?.adopted === 1)) && idle) {
               const why = `启动输入变化（${(changedDims.length ? changedDims : [liveEnvChanged ? 'env' : 'tools']).join('、')}）`;
               log('instances', `${member.name} 的实例重新拉起：${why}`);
@@ -1025,17 +1042,48 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const promise = (async () => {
         const member = members.get(memberId);
         if (!member) throw new Error(`没有这个成员：${memberId}`);
-        const open = async (sessionId: string | undefined, opening: boolean): Promise<Handle> => {
+        let activeSessionId: string | undefined;
+        let activeAdopted = false;
+        let activeSaved: SessionRow | undefined;
+        const open = async (opts: { forceFresh?: boolean; adoptId?: string } = {}): Promise<Handle> => {
           const adapter = adapterOf(member.adapter);
           if (!adapter) {
             // A missing member adapter can hide the credential's own failure; resolve a named credential first.
             if (member.key) await resolveKey(member.key);
             throw new Error(`成员 ${member.name} 用的适配器 ${member.adapter} 没有加载`);
           }
-          // Resolve credentials & member env privately BEFORE `session.prepare` so invalid keys/env fail fast without touching disk.
+          // Resolve credentials & member env privately BEFORE reading the session slot and registering a handle,
+          // so the handoff from persisted `sessions` to live `handles` is synchronous with zero await gap:
+          // - a seal before this point clears `sessions` and writes `session_ends`, so we open a fresh session instead of reviving the sealed ID;
+          // - a seal after this point sees the registered handle, marks it sealed/retiring, and never writes it back.
           const credentials = await resolveCredentials(member);
           const currentTopic = topics.get(topicId);
           if (!currentTopic || currentTopic.deletedAt) throw new Error(`没有这个 topic：${topicId}`);
+          if (currentTopic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+          const currentSaved = sessionRow(topicId, memberId);
+          let sessionId: string | undefined;
+          let opening: boolean;
+          if (opts.adoptId !== undefined) {
+            if (currentSaved?.session_id !== opts.adoptId) throw new Error('接管会话已中止');
+            sessionId = opts.adoptId;
+            opening = true;
+            activeSessionId = sessionId;
+            activeAdopted = true;
+            activeSaved = currentSaved;
+          } else if (opts.forceFresh) {
+            sessionId = undefined;
+            opening = true;
+            activeSessionId = undefined;
+            activeAdopted = false;
+            activeSaved = undefined;
+          } else {
+            sessionId = currentSaved?.session_id ?? undefined;
+            const adopted = !!sessionId && currentSaved?.adopted === 1;
+            opening = !sessionId || adopted;
+            activeSessionId = sessionId;
+            activeAdopted = adopted;
+            activeSaved = currentSaved;
+          }
           const handle: Handle = {
             topicId, memberId, adapter: member.adapter, startedAt: Date.now(), lastUsedAt: Date.now(),
             canAppend: adapter.append === true,
@@ -1085,7 +1133,8 @@ export const instancesPlugin = (home: Home): Plugin => ({
             if (handles.get(k) !== handle) throw new Error('实例已停止');
             externalMcpStarts.set(k, currentMcp);
             handle.refreshed = { continued: sessionId !== undefined, mcpChanged };
-            if (!handle.sealed) saveSession(topicId, memberId, handle.sessionId);
+            if (handle.sealed) recordSessionEnd(topicId, memberId, handle.sessionId, handle.sealed, handle.adapter, true);
+            else if (selectSessionEnd.get(topicId, memberId, handle.sessionId) === undefined) saveSession(topicId, memberId, handle.sessionId);
             return handle;
           } catch (error) {
             if (handles.get(k) === handle) handles.delete(k);
@@ -1100,33 +1149,36 @@ export const instancesPlugin = (home: Home): Plugin => ({
           saveSession(topicId, memberId, id, true);
           try {
             if (existing) await stopHandle(existing, false, '接上另一个会话');
-            return await open(id, true);
+            return await open({ adoptId: id });
           } catch (error) {
-            changed(topicId);
-            if (previous) {
-              db.prepare('UPDATE sessions SET session_id = ?, adapter = ?, adopted = ?, updated_at = ? WHERE topic_id = ? AND member_id = ?')
-                .run(previous.session_id, previous.adapter, previous.adopted, previous.updated_at, topicId, memberId);
-            } else {
-              db.prepare('DELETE FROM sessions WHERE topic_id = ? AND member_id = ?').run(topicId, memberId);
-            }
-            if (previousKey) upsertSessionKey.run(topicId, memberId, previousKey.session_id, previousKey.key_id);
-            else deleteSessionKey.run(topicId, memberId);
-            if (previousStart) upsertSessionStart.run(topicId, memberId, id, previousStart.started_at);
-            else deleteSessionStart.run(topicId, memberId, id);
-            if (previousFp) {
-              upsertFingerprints.run(topicId, memberId, previousFp.session_id, previousFp.adapter, previousFp.prompt, previousFp.tools, previousFp.model, previousFp.options);
-            } else {
-              deleteFingerprints.run(topicId, memberId);
+            const currentRow = selectSession.get(topicId, memberId) as SessionRow | undefined;
+            if (currentRow?.session_id === id) {
+              changed(topicId);
+              if (previous) {
+                db.prepare('UPDATE sessions SET session_id = ?, adapter = ?, adopted = ?, updated_at = ? WHERE topic_id = ? AND member_id = ?')
+                  .run(previous.session_id, previous.adapter, previous.adopted, previous.updated_at, topicId, memberId);
+              } else {
+                db.prepare('DELETE FROM sessions WHERE topic_id = ? AND member_id = ?').run(topicId, memberId);
+              }
+              if (previousKey) upsertSessionKey.run(topicId, memberId, previousKey.session_id, previousKey.key_id);
+              else deleteSessionKey.run(topicId, memberId);
+              if (previousStart) upsertSessionStart.run(topicId, memberId, id, previousStart.started_at);
+              else deleteSessionStart.run(topicId, memberId, id);
+              if (previousFp) {
+                upsertFingerprints.run(topicId, memberId, previousFp.session_id, previousFp.adapter, previousFp.prompt, previousFp.tools, previousFp.model, previousFp.options);
+              } else {
+                deleteFingerprints.run(topicId, memberId);
+              }
             }
             throw error;
           }
         }
-        const saved = sessionRow(topicId, memberId);
-        const sessionId = saved?.session_id ?? undefined;
-        const adopted = !!sessionId && saved?.adopted === 1;
         try {
-          return await open(sessionId, !sessionId || adopted);
+          return await open();
         } catch (error) {
+          const sessionId = activeSessionId;
+          const adopted = activeAdopted;
+          const saved = activeSaved;
           if (error instanceof TurnFailureError && error.failure === 'session' && sessionId
             && !topic.deletedAt && topic.archivedAt === null && !stopping.has(k) && adapterOf(member.adapter)) {
             const currentSaved = sessionRow(topicId, memberId);
@@ -1141,11 +1193,13 @@ export const instancesPlugin = (home: Home): Plugin => ({
           // A session taken in from outside that cannot be continued is said so, not quietly replaced by a new one.
           if (!(error instanceof SessionGoneError) || !sessionId || adopted || topic.deletedAt || topic.archivedAt !== null
             || stopping.has(k) || !adapterOf(member.adapter)) throw error;
-          clearSession(topicId, memberId);
-          recordSessionEnd(topicId, memberId, sessionId, 'gone', saved?.adapter ?? member.adapter);
+          if (sessionRow(topicId, memberId)?.session_id === sessionId) {
+            clearSession(topicId, memberId);
+            recordSessionEnd(topicId, memberId, sessionId, 'gone', saved?.adapter ?? member.adapter);
+          }
           if (current && !current() && (!ownerTurnId || delivering.get(k) === ownerTurnId)) return undefined;
           log('instances', `${member.name} 续接 session ${sessionId} 失败，改开新 session`, errorText(error));
-          return open(undefined, true);
+          return open({ forceFresh: true });
         }
       })();
       starting.set(k, promise);
@@ -1353,13 +1407,50 @@ export const instancesPlugin = (home: Home): Plugin => ({
           if (handle.topicId !== topicId) continue;
           const instance = { ...info(handle), ...(handle.context ? { context: handle.context } : {}) };
           const session = sessions.get(handle.memberId);
-          if (session) session.instance = instance;
-          else sessions.set(handle.memberId, {
+          if (session) {
+            session.instance = instance;
+            session.sealed = Boolean(handle.sealed);
+          } else sessions.set(handle.memberId, {
             topicId, memberId: handle.memberId, updatedAt: handle.lastUsedAt,
-            sessionId: null, adopted: false, sealed: false, instance,
+            sessionId: null, adopted: false, sealed: Boolean(handle.sealed), instance,
           });
         }
         return [...sessions.values()];
+      },
+      sealable(topicId, memberId) {
+        const items = new Map<string, SealableSession>();
+        const rows = memberId !== undefined
+          ? [selectSession.get(topicId, memberId) as SessionRow | undefined].filter((row): row is SessionRow => Boolean(row))
+          : (selectTopicSessions.all(topicId) as SessionRow[]);
+        for (const row of rows) {
+          const member = members.get(row.member_id);
+          if (!row.session_id || !sessionMatches(row, member)) continue;
+          items.set(row.member_id, {
+            topicId,
+            memberId: row.member_id,
+            sessionId: row.session_id,
+            state: 'dormant',
+            adopted: row.adopted === 1,
+          });
+        }
+        for (const handle of handles.values()) {
+          if (handle.topicId !== topicId) continue;
+          if (memberId !== undefined && handle.memberId !== memberId) continue;
+          const existing = items.get(handle.memberId);
+          const state: SealableSession['state'] = settled(handle) ? 'idle' : 'retiring';
+          if (existing) {
+            if (!handle.sealed) existing.state = state;
+          } else if (!handle.sealed) {
+            items.set(handle.memberId, {
+              topicId,
+              memberId: handle.memberId,
+              ...(handle.sessionId ? { sessionId: handle.sessionId } : {}),
+              state,
+              adopted: false,
+            });
+          }
+        }
+        return [...items.values()];
       },
       sessionEnds(topicId) {
         return (selectTopicSessionEnds.all(topicId) as Row[]).map((row) => ({
@@ -1426,7 +1517,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const live = handles.get(key(topicId, memberId));
         const endedId = prev?.session_id ?? live?.sessionId;
         const endedAdapter = prev?.adapter ?? live?.adapter ?? members.get(memberId)?.adapter;
-        if (live) live.sealed = true;
+        if (live) live.sealed = reason;
         // stop removes idle handles synchronously and marks any busy handle to retire once settled.
         const stopReason = reason === 'session' ? '会话不可继续，已自动封存' : '会话已封存';
         const stopped = instances.stop({ topicId, memberId }, { force: false, retire: true, reason: stopReason });

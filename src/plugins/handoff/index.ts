@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { object, Phase, removePathSync } from 'hostlet/sdk';
-import type { Member, Plugin, SessionEndReason } from 'hostlet/sdk';
+import { ArgsError, HttpError, object, Phase, removePathSync, requireTopic } from 'hostlet/sdk';
+import type { Member, Plugin, SealableSession, SessionEndReason } from 'hostlet/sdk';
 
 /**
  * Sealing ends a member's client session here and nothing more: `session_ends` says when and why, and the next
@@ -83,7 +83,33 @@ export default function handoffPlugin(): Plugin {
         const [first = '', ...rest] = readFileSync(file, 'utf8').split('\n');
         return { file, sessionId: first.startsWith(SESSION_LINE) ? first.slice(SESSION_LINE.length).trim() : '', text: rest.join('\n').trim() };
       };
-      const open = (topicId: string) => !topics.get(topicId)?.deletedAt && !topics.isArchived(topicId);
+      const open = (topicId: string) => {
+        const topic = topics.get(topicId);
+        return !!topic && topic.deletedAt === null && !topics.isArchived(topicId);
+      };
+      type SealScope = 'topic' | 'subtree';
+      const openTopicIds = (id: string, scope: SealScope = 'topic'): string[] => {
+        if (!open(id)) return [];
+        const root = topics.get(id)!;
+        return scope === 'subtree'
+          ? topics.scopeIds(root.id, 'subtree').filter((topicId) => open(topicId))
+          : [root.id];
+      };
+      const collectUnsealed = (topicIds: readonly string[], memberId?: string): SealableSession[] =>
+        topicIds.flatMap((topicId) => instances.sealable(topicId, memberId));
+      const sealBreakdown = (candidates: readonly SealableSession[]) => {
+        const retiring = candidates.filter((item) => item.state === 'retiring').length;
+        const idle = candidates.filter((item) => item.state === 'idle').length;
+        const dormant = candidates.filter((item) => item.state === 'dormant').length;
+        const adopted = candidates.filter((item) => item.adopted).length;
+        const parts = [
+          retiring ? `在跑 ${retiring}` : '',
+          idle ? `空闲 ${idle}` : '',
+          dormant ? `休眠 ${dormant}` : '',
+        ].filter(Boolean);
+        if (adopted) parts.push(`含外部接管 ${adopted}`);
+        return parts.join('、');
+      };
 
       ctx.use({
         phase: Phase.TOPIC_CONTEXT,
@@ -167,17 +193,110 @@ export default function handoffPlugin(): Plugin {
 
       ctx.effect(ctx.get('entry').op({
         name: 'instances.seal',
-        about: '封存成员在本主题的当前客户端会话：正在进行的回合照常做完，下一轮开新会话。',
+        about: '封存本主题或整棵未归档子树下的当前客户端会话（活跃/空闲/休眠）：省略 memberId 封存范围内全部未封存会话，正在进行的回合照常做完后淘汰，下一轮开新会话。',
         input: object({
           id: { type: 'string', description: '主题编号' },
-          memberId: { type: 'string', member: true, description: '要封存会话的成员' },
-        }, ['id', 'memberId']),
+          memberId: { type: 'string', member: true, description: '只封存这位成员的会话；省略则封存范围内全部未封存会话的成员' },
+          scope: { type: 'string', enum: ['topic', 'subtree'], description: '范围：topic（默认，仅该主题）或 subtree（该主题及全部未归档子主题）' },
+        }, ['id']),
         http: ['POST', '/api/topics/:id/seal'],
-        async run({ id, memberId }) {
-          if (!members.get(memberId)) throw new Error('没有这个成员');
-          const sessionId = instances.session(id, memberId);
-          await instances.seal(id, memberId);
-          return sessionId ? { sessionId } : {};
+        agent: 'approve',
+        loosen: 'owner',
+        topic: 'id',
+        reach: 'any',
+        targets: ({ id, scope }) => openTopicIds(id, scope),
+        validate({ id, memberId }) {
+          const topic = requireTopic(topics, id);
+          if (topics.isArchived(topic.id)) throw new HttpError(409, '主题已归档');
+          if (memberId !== undefined && !members.get(memberId)) throw new ArgsError('没有这个成员');
+        },
+        stale({ id, memberId, scope }) {
+          const topicIds = openTopicIds(id, scope);
+          if (!topicIds.length) return undefined;
+          return collectUnsealed(topicIds, memberId).length ? undefined : '范围内当前没有未封存的会话';
+        },
+        approval({ id, memberId, scope }) {
+          const mode: SealScope = scope ?? 'topic';
+          const root = topics.get(id);
+          const topicLabel = `「${root?.title ?? id}」（${id}）`;
+          const member = memberId ? members.get(memberId) : undefined;
+          const memberLabel = member ? `@${member.handle}` : memberId;
+          const topicIds = openTopicIds(id, mode);
+          const candidates = collectUnsealed(topicIds, memberId);
+          const adopted = candidates.filter((item) => item.adopted).length;
+          const risk = adopted
+            ? `包含 ${adopted} 段外部接管会话，封存后将解除绑定并在下一轮开新会话（原外部会话仍保留在客户端中）`
+            : undefined;
+          if (mode === 'subtree') {
+            const affectedTopics = new Set(candidates.map((item) => item.topicId)).size;
+            return {
+              title: '封存子树会话',
+              target: `${topicLabel}及子树（共 ${topicIds.length} 个未归档主题${memberLabel ? `，仅 ${memberLabel}` : ''}）`,
+              impact: candidates.length
+                ? `扫描 ${topicIds.length} 个未归档主题，命中 ${affectedTopics} 个主题共 ${candidates.length} 段未封存会话（${sealBreakdown(candidates)}）。正在进行的回合照常做完后淘汰，其余立即封存，下一轮开新会话，不触发额外唤醒`
+                : `扫描 ${topicIds.length} 个未归档主题，当前没有未封存会话`,
+              ...(risk ? { risk } : {}),
+            };
+          }
+          if (memberId !== undefined) {
+            const one = candidates[0];
+            return {
+              title: '封存会话',
+              target: `${memberLabel} 在${topicLabel}的会话`,
+              impact: !one
+                ? '当前没有未封存会话'
+                : one.state === 'retiring'
+                  ? `当前 1 段在跑会话（${one.adopted ? '外部接管，' : ''}正在进行的回合照常做完，结束后不复用旧会话，下一轮开新会话）`
+                  : `当前 1 段${one.state === 'idle' ? '空闲' : '休眠'}会话（${one.adopted ? '外部接管，' : ''}立即封存，下一轮开新会话，不触发额外唤醒）`,
+              ...(risk ? { risk } : {}),
+            };
+          }
+          return {
+            title: '封存主题会话',
+            target: `${topicLabel}的全部未封存会话`,
+            impact: candidates.length
+              ? `当前命中 ${candidates.length} 段未封存会话（${sealBreakdown(candidates)}）。正在进行的回合照常做完后淘汰，其余立即封存，下一轮开新会话，不触发额外唤醒`
+              : '当前没有未封存会话',
+            ...(risk ? { risk } : {}),
+          };
+        },
+        async run({ id, memberId, scope }) {
+          const mode: SealScope = scope ?? 'topic';
+          if (mode !== 'subtree' && memberId !== undefined) {
+            const sessionId = instances.session(id, memberId);
+            await instances.seal(id, memberId);
+            return sessionId ? { sessionId } : {};
+          }
+          const topicIds = openTopicIds(id, mode);
+          const candidates = collectUnsealed(topicIds, memberId);
+          await Promise.all(candidates.map((item) => instances.seal(item.topicId, item.memberId)));
+          const affectedTopics = new Set(candidates.map((item) => item.topicId)).size;
+          const retiring = candidates.filter((item) => item.state === 'retiring').length;
+          return {
+            scope: mode,
+            topics: topicIds.length,
+            affectedTopics,
+            sealed: candidates.length,
+            retiring,
+          };
+        },
+        text(result: { sessionId?: string; scope?: SealScope; topics?: number; affectedTopics?: number; sealed?: number; retiring?: number }, { id, memberId, scope }) {
+          const title = topics.get(id)?.title ?? id;
+          if ((scope ?? 'topic') !== 'subtree' && memberId !== undefined) {
+            const who = members.get(memberId);
+            const label = who ? `@${who.handle}` : memberId;
+            return result.sessionId
+              ? `已封存 ${label} 在「${title}」的会话 ${result.sessionId}。`
+              : `${label} 在「${title}」当前没有需要封存的会话。`;
+          }
+          const head = scope === 'subtree'
+            ? `已扫描「${title}」及子树共 ${result.topics ?? 0} 个未归档主题`
+            : `已检查「${title}」`;
+          if (!result.sealed) return `${head}，当前没有需要封存的会话。`;
+          const tail = result.retiring ? `（其中 ${result.retiring} 段在跑回合将完成后淘汰）` : '';
+          return scope === 'subtree'
+            ? `${head}，已封存 ${result.affectedTopics ?? 0} 个主题共 ${result.sealed} 段会话${tail}。`
+            : `${head}，已封存 ${result.sealed} 段会话${tail}。`;
         },
       }));
     },
