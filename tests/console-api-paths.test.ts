@@ -706,7 +706,7 @@ test('regression: restart stalled-turn stop button encodes remote topicId and st
   const farId = 'share:alice/topic/top_stall';
   const worker = t.members.save({ name: 'Worker', handle: 'worker', adapter: 'plain' });
   pluginCtx!.get('topics').attach({ id: farId, title: 'Remote Stall', members: [worker.id] });
-  const { turnId } = t.a2a.runRemote({ topicId: farId, memberId: worker.id, text: async () => '!slow 10000\n!say NO_REPLY' });
+  const { turnId } = t.a2a.runTurn({ topicId: farId, memberId: worker.id, text: async () => '!slow 10000\n!say NO_REPLY' });
   await until(() => t.a2a.live(farId).length === 1, 'remote turn starts');
 
   writePluginSettings(t.home, 'ops', { waitMinutes: 0.005 });
