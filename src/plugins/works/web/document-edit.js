@@ -12,13 +12,10 @@ async function json(url, options) {
 export function documentEdit({ topic, resource, view, words, windowWithDrafts, onMode, refreshReading, office }) {
   const drafts = documentDraftStore(windowWithDrafts);
   let store = drafts.forDocument(topic, resource);
-  const base = '/api/topics/' + encodeURIComponent(topic);
-  const endpoint = base + '/files/edit';
-  const get = (extra) => {
-    const params = new URLSearchParams({ resource });
-    if (extra?.sheet !== undefined) params.set('sheet', String(extra.sheet));
-    return json(endpoint + '?' + params, { cache: 'no-store' });
-  };
+  const editUrl = (extra) => webApiPath('/api/topics/:id/files/edit', { id: topic }, {
+    resource, ...(extra?.sheet !== undefined ? { sheet: extra.sheet } : {}),
+  });
+  const get = (extra) => json(editUrl(extra), { cache: 'no-store' });
   const stage = $('stage'), status = $('file-status'), statusText = $('file-status-text'), statusSave = $('file-status-save');
   const menu = $('file-actions'), editor = $('file-editor');
   const commands = { reload: $('file-reload'), reveal: $('file-reveal'), save: $('file-save'), discard: $('file-discard') };
@@ -316,7 +313,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
     if (activeFormat !== 'text') stage.inert = true;
     sync();
     try {
-      await json(endpoint, {
+      await json(webApiPath('/api/topics/:id/files/edit', { id: topic }), {
         method: 'PUT', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ resource, revision: draft.revision, ...payload }),
       });
@@ -360,7 +357,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
   commands.reload.onclick = reload;
   commands.reveal.onclick = () => {
     menu.open = false;
-    return json(base + '/reveal', {
+    return json(webApiPath('/api/topics/:id/reveal', { id: topic }), {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ resource }),
     }).catch((error) => report('revealError', error.message));
   };
@@ -368,7 +365,7 @@ export function documentEdit({ topic, resource, view, words, windowWithDrafts, o
   statusSave.onclick = () => save();
   launch.onclick = () => {
     launch.disabled = true;
-    return json(base + '/open', {
+    return json(webApiPath('/api/topics/:id/open', { id: topic }), {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ resource }),
     }).then(() => reportDraft()).catch((error) => {
       if (error.cause === 415) report('launchUnsupported');

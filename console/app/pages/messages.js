@@ -132,7 +132,7 @@ MD_REF.resolve = function (value, target) {
 A.hlGo = function (d) { return hlOpen(d.a, function () { ioSend('address.opened'); }); };
 function hlReadMessage(topicId, mid) {
   if (!topicId || !mid) return Promise.resolve(false);
-  return hlFetch('POST', '/api/topics/' + encodeURIComponent(topicId) + '/read', { messageId: mid }).catch(hlFail);
+  return hlFetch('POST', webApiPath('/api/topics/:id/read', { id: topicId }), { messageId: mid }).catch(hlFail);
 }
 /* Keep owner-unread floor replies visible for the rest of this visit once marked read so reading never collapses a floor under the viewport. */
 function hlKeepReadFloorReplies(t, prevUnread, nextUnread) {
@@ -152,6 +152,27 @@ function hlKeepReadFloorReplies(t, prevUnread, nextUnread) {
     let set = revealed.get(floorHead);
     if (!set) { set = new Set(); revealed.set(floorHead, set); }
     set.add(m.id);
+  }
+}
+/* Keep pre-open floor replies surfaced by an active turn visible for the rest of this visit once that turn ends. */
+function hlKeepTurnFloorTriggers(t, turn, message) {
+  if (!t || !turn) return;
+  const rawHead = (message && message.thread && message.thread !== message.id ? message.thread : null)
+    || (turn.thread && turn.thread !== turn.messageId ? turn.thread : null);
+  if (!rawHead || t.openFloors?.has(rawHead) || t.closedFloors?.has(rawHead)) return;
+  const ids = [];
+  const replyTo = turn.replyTo || message?.replyTo;
+  if (replyTo && replyTo !== rawHead) ids.push(replyTo);
+  for (const id of (turn.read || [])) if (id && id !== rawHead) ids.push(id);
+  if (!ids.length) return;
+  const byId = new Map((t.messages || []).map(function (m) { return [m.id, m]; }));
+  for (const id of ids) {
+    const m = byId.get(id);
+    if (!m || m.thread !== rawHead || m.id === rawHead) continue;
+    const revealed = t.revealedFloors ??= new Map();
+    let set = revealed.get(rawHead);
+    if (!set) { set = new Set(); revealed.set(rawHead, set); }
+    set.add(id);
   }
 }
 /* Viewport dwell-to-read: when the owner views ordinary addressed messages in the active stream, mark them read via
@@ -201,7 +222,7 @@ function hlViewportReadFlush() {
       sendIds.forEach(function (id) { inflight.delete(id); });
       if (!inflight.size) HL_VIEWPORT_INFLIGHT.delete(topicId);
     };
-    hlFetch('POST', '/api/topics/' + encodeURIComponent(topicId) + '/read', { messageId: sendIds }).then(function () {
+    hlFetch('POST', webApiPath('/api/topics/:id/read', { id: topicId }), { messageId: sendIds }).then(function () {
       release();
       hlViewportReadSync();
     }, function () {
@@ -418,7 +439,7 @@ function hlMdKept(part, from) {
 const HL_PIC = /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i;
 const HL_COMPOSE_INPUT = 'hl-input';
 function hlFileName(path) { return path.split('/').pop(); }
-function hlFileUrl(path, topicId = HL.topic.id) { return '/api/topics/' + encodeURIComponent(topicId) + '/attachments/' + encodeURIComponent(hlFileName(path)); }
+function hlFileUrl(path, topicId = HL.topic.id) { return webApiPath('/api/topics/:id/attachments/:name', { id: topicId, name: hlFileName(path) }); }
 function hlFileMark(name) { return '[' + name + ']'; }
 function hlFileMarks(files) {
   if (!files.length) return null;
@@ -634,5 +655,5 @@ function hlDeliveryOf(t, m, working) {
   return { items: items, needsOwner: needsOwner };
 }
 A.hlRetryDelivery = function (d) {
-  return hlFetch('POST', '/api/topics/' + d.id + '/messages/' + d.mid + '/retry', {}).catch(hlFail);
+  return hlFetch('POST', webApiPath('/api/topics/:id/messages/:mid/retry', { id: d.id, mid: d.mid }), {}).catch(hlFail);
 };

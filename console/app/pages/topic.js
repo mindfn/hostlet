@@ -391,7 +391,7 @@ async function hlChatFindRead(job) {
   job.failed = false;
   HL_CHAT.touch('find');
   try {
-    const page = await hlFetch('GET', '/api/messages/search?' + query, undefined, job.controller.signal);
+    const page = await hlFetch('GET', webApiPath('/api/messages/search', null, query), undefined, job.controller.signal);
     if (!hlChatFindCurrent(job)) return;
     job.hits = job.hits.concat(page.hits);
     job.more = page.more;
@@ -709,7 +709,7 @@ function hlEarlier(t = HL.topic) {
   if (t.earlierPromise) return t.earlierPromise;
   const before = t.before, view = t.chatView || 'floors';
   t.earlierLoading = true;
-  const req = hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages?view=' + view + '&before=' + before + '&summary=true').then(function (page) {
+  const req = hlFetch('GET', webApiPath('/api/topics/:id/messages', { id: t.id }, { view, before, summary: true })).then(function (page) {
     if (t.earlierPromise !== req || t.before !== before || (t.chatView || 'floors') !== view) return t.more;
     hlSyncChanged(t);
     const byId = new Map(hlVisibleMessages(page).map(function (m) { return [m.id, m]; }));
@@ -745,7 +745,7 @@ A.hlChatViewToggle = function () {
   t.earlierLoading = false;
   t.viewSwitch?.controller.abort();
   const req = t.viewSwitch = { mode: next, controller: new AbortController() };
-  return hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages?view=' + next + '&summary=true', undefined, req.controller.signal).then(function (page) {
+  return hlFetch('GET', webApiPath('/api/topics/:id/messages', { id: t.id }, { view: next, summary: true }), undefined, req.controller.signal).then(function (page) {
     if (HL.topic !== t || t.viewSwitch !== req) return;
     t.messages = hlVisibleMessages(page);
     t.before = hlPageCursor(page, next);

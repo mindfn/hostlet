@@ -4,6 +4,7 @@ import { cp } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalPath, removePath, renamePath, runCommandSync } from '#platform';
+import { apiPath } from '../address.ts';
 import { extractPluginArchive, PLUGIN_ARCHIVE_LIMIT } from '../archive.ts';
 import { writeDocuments } from '../documents.ts';
 import { ArgsError, HttpError, sendUserFile, type Caller } from '../entry.ts';
@@ -394,7 +395,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       if (!tag) {
         try { tag = String(Math.floor(statSync(file).mtimeMs)); } catch { tag = '1'; }
       }
-      return `/api/plugins/${encodeURIComponent(name)}/icon?v=${encodeURIComponent(tag)}`;
+      return apiPath('/api/plugins/:name/icon', { name }, { v: tag });
     }
     if (rawIcon.startsWith('/clients/') || rawIcon.startsWith('plugin:') || PLUGIN_ICON_NAME.test(rawIcon)) return rawIcon;
     return undefined;

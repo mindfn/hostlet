@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  address, errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, topicLink, writeJson,
+  address, apiPath, errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, topicLink, writeJson,
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, NoticeGroup, Ctx, RestartAsker as Asker,
@@ -348,7 +348,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       const text = ltext('host.notice.restart.stopText', { name });
       const ok = ltext('host.notice.restart.stopOk');
       actions.push({
-        label: zh(label), labelI18n: label, method: 'POST', path: `/api/topics/${turn.topicId}/stop`, danger: true,
+        label: zh(label), labelI18n: label, method: 'POST', path: apiPath('/api/topics/:id/stop', { id: turn.topicId }), danger: true,
         body: { memberId: turn.memberId, turnId: turn.turnId, force: true },
         confirm: { title: zh(title), titleI18n: title, text: zh(text), textI18n: text, ok: zh(ok), okI18n: ok },
       });

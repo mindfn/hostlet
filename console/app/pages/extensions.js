@@ -221,7 +221,6 @@ A.hlExtCatalogRefresh = function () {
   return hlReload('pluginCatalog').catch(hlFail);
 };
 
-function hlPluginPath(name) { return '/api/plugins/' + encodeURIComponent(name); }
 function hlPluginInstall(send) {
   const finish = function (detail) {
     if (S.route === 'plugins') {
@@ -251,7 +250,7 @@ A.hlPluginArchive = function () {
       if (source.path) return hlFetch('POST', '/api/plugins/install', { source: { kind: 'local-archive', path: source.path }, replace: replace });
       const query = new URLSearchParams({ filename: source.file.name });
       if (replace) query.set('replace', '1');
-      return hlRequest('POST', '/api/plugins/install/archive?' + query, { headers: { 'content-type': 'application/octet-stream' }, body: source.file });
+      return hlRequest('POST', webApiPath('/api/plugins/install/archive', null, query), { headers: { 'content-type': 'application/octet-stream' }, body: source.file });
     });
   }).catch(hlFail);
 };
@@ -340,7 +339,7 @@ A.hlPluginSwitchToNpm = function (d) {
   return hlInstallNpm(d.package).catch(hlFail);
 };
 A.hlPluginCheckUpdate = function (d) {
-  const path = hlPluginPath(d.name) + '/update';
+  const path = webApiPath('/api/plugins/:name/update', { name: d.name });
   return hlFetch('GET', path).then(function (check) {
     if (S.route !== 'plugins' || HU.extSel.plugins !== 'p:' + d.name) return;
     const next = check.available;
@@ -354,9 +353,9 @@ A.hlPluginCheckUpdate = function (d) {
   }).catch(hlFail);
 };
 A.hlPluginUpdate = function (d) {
-  return hlFetch('POST', hlPluginPath(d.name) + '/update').then(function () { return hlReload('settings'); }).catch(hlFail);
+  return hlFetch('POST', webApiPath('/api/plugins/:name/update', { name: d.name })).then(function () { return hlReload('settings'); }).catch(hlFail);
 };
-A.hlPluginReload = function (d) { return hlFetch('POST', hlPluginPath(d.name) + '/reload').catch(hlFail); };
+A.hlPluginReload = function (d) { return hlFetch('POST', webApiPath('/api/plugins/:name/reload', { name: d.name })).catch(hlFail); };
 A.hlPluginUninstall = function (d) {
   const plugin = HLP.plugins.find(function (p) { return p.name === d.name; });
   if (!plugin) return;
@@ -367,7 +366,7 @@ A.hlPluginUninstall = function (d) {
       fields: restore ? [] : [{ id: 'hl-plugin-purge', check: tc('hl.ext.uninstallPurge', saved) }],
       ok: tc(restore ? 'hl.ext.restoreBuiltin' : 'hl.common.uninstall'), danger: !restore, on: function () {
         const purge = !restore && document.getElementById('hl-plugin-purge').checked;
-        return hlFetch('DELETE', hlPluginPath(d.name) + (purge ? '?purgeData=true' : '')).then(function () {
+        return hlFetch('DELETE', webApiPath('/api/plugins/:name', { name: d.name }, purge ? { purgeData: true } : undefined)).then(function () {
           cfReset('plugin:' + d.name);
           if (restore) return hlReload('settings');
           if (HU.extSel.plugins === 'p:' + d.name) {
@@ -379,6 +378,6 @@ A.hlPluginUninstall = function (d) {
       } });
   };
   if (restore) return ask();
-  return hlFetch('GET', hlPluginPath(d.name) + '/data').then(function (saved) { ask(FORMATS.bytes(saved.bytes)); }).catch(hlFail);
+  return hlFetch('GET', webApiPath('/api/plugins/:name/data', { name: d.name })).then(function (saved) { ask(FORMATS.bytes(saved.bytes)); }).catch(hlFail);
 };
 A.hlExtToggle = function (d, el) { return A.hlPluginToggle({ name: d.k.slice(2) }, el); };

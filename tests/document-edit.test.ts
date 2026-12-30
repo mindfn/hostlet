@@ -10,6 +10,7 @@ import { runInNewContext } from 'node:vm';
 import JSZip from 'jszip';
 import readXlsxFile from 'read-excel-file/node';
 import { revealCommand } from '#platform';
+import { apiPath } from '../src/core/address.ts';
 import type { Entry } from '../src/core/entry.ts';
 import { refResource, topicPathResource, topicResource } from '../src/core/resource.ts';
 import type { ResourceChange, ResourceRef } from '../src/core/resource.ts';
@@ -736,12 +737,14 @@ test('XLSX sheet-switch race (First -> delayed Second -> cached First) keeps Fir
     window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
     location: Object.getOwnPropertyDescriptor(globalThis, 'location'),
     documentDraftStore: Object.getOwnPropertyDescriptor(globalThis, 'documentDraftStore'),
+    webApiPath: Object.getOwnPropertyDescriptor(globalThis, 'webApiPath'),
   };
 
   Object.defineProperty(globalThis, 'document', { value: mockDocument, configurable: true });
   Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true });
   Object.defineProperty(globalThis, 'location', { value: { reload: () => { reloaded = true; } }, configurable: true });
   Object.defineProperty(globalThis, 'documentDraftStore', { value: draftFactory, configurable: true });
+  Object.defineProperty(globalThis, 'webApiPath', { value: apiPath, configurable: true });
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const fullUrl = rawUrl.startsWith('/') ? t.host.url + rawUrl : rawUrl;

@@ -18,7 +18,7 @@ A.hlMemberToggle = function (d) {
   const m = hlMember(d.id);
   if (m) hlFetch('POST', '/api/members', { id: m.id, enabled: !m.enabled }).catch(hlFail);
 };
-A.hlMemberRemove = function (d) { const m = hlMember(d.id); dialog({ title: tc('hl.members.removeTitle', m.name), text: tc('hl.members.removeText'), ok: tc('hl.common.remove'), on: function () { return hlFetch('DELETE', '/api/members/' + d.id); } }); };
+A.hlMemberRemove = function (d) { const m = hlMember(d.id); dialog({ title: tc('hl.members.removeTitle', m.name), text: tc('hl.members.removeText'), ok: tc('hl.common.remove'), on: function () { return hlFetch('DELETE', webApiPath('/api/members/:id', { id: d.id })); } }); };
 /* A member edit stays in the same dialog while the adapter refreshes its declarations. */
 function hlMemberFieldValue(f) { return f.value; }
 function hlMemberAdapter(edit, adapterName) {
@@ -337,7 +337,7 @@ function hlMemberOpenForm(m, opts) {
 async function hlMemberReadDetail(popup) {
   const edit = popup.memberEdit;
   try {
-    const detail = await hlFetch('GET', '/api/members/' + encodeURIComponent(edit.member.id));
+    const detail = await hlFetch('GET', webApiPath('/api/members/:id', { id: edit.member.id }));
     if (!hlMemberPopupAlive(popup)) return;
     if (detail && typeof detail === 'object' && detail.id) {
       if (detail.adapter && detail.adapter !== edit.member.adapter) {
@@ -471,7 +471,7 @@ async function hlMemberReadOptions(popup, using, keyId, fresh) {
   const query = new URLSearchParams();
   if (keyId) query.set('key', keyId);
   if (fresh) query.set('fresh', '1');
-  const path = '/api/adapters/' + encodeURIComponent(using) + '/options' + (query.size ? '?' + query : '');
+  const path = webApiPath('/api/adapters/:adapter/options', { adapter: using }, query);
   const result = await hlFetch('GET', path).then(
     function (options) { return { options: options }; },
     function (error) { return { error: error.message }; }

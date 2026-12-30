@@ -14,7 +14,7 @@ export default function (ui) {
     if (cmd) return cmd.data.path;
     const tid = ui.topic()?.id;
     if (tid && ui.shown('terminal') && ui.viewVisible('terminal', ui.effectiveMain() === 'terminal' ? 'main' : 'panel', tid)) {
-      return '/api/topics/' + encodeURIComponent(tid) + '/terminal';
+      return ui.apiPath('/api/topics/:id/terminal', { id: tid });
     }
   }
 
@@ -31,7 +31,9 @@ export default function (ui) {
     };
   };
 
+  const TERMINAL_OPS = new Set(['open', 'stream', 'input', 'resize', 'close']);
   async function hlTerminalRequest(t, op, body = {}) {
+    if (!TERMINAL_OPS.has(op)) throw new TypeError('Unsupported terminal op: ' + String(op));
     const response = await fetch(t.path + '/' + op, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: t.controller.signal,
     });

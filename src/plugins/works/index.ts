@@ -4,7 +4,7 @@ import { appendFile, lstat, readFile, realpath, stat, writeFile } from 'node:fs/
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  elsewhere, array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
+  apiPath, elsewhere, array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
   object, packageRoot, parseResource, Phase, refResource, removePath, removePathSync, replaceFile, resourceField, resourceWithin,
   runCommand, sandboxUserContent, sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
@@ -665,10 +665,11 @@ export default function worksPlugin(home: Home): Plugin {
           return { ...authoredWrite(topic, book, topicResource(topic.id, rel), join(base, rel), file, existed, by), revision: revisionOf(bytes) };
         });
       };
-      const contentUrl = (id: string, resource: ResourceRef) => `/api/topics/${id}/works/content?` + new URLSearchParams({ resource });
+      const contentUrl = (id: string, resource: ResourceRef, render = false) =>
+        apiPath('/api/topics/:id/works/content', { id }, render ? { resource, render: true } : { resource });
       const fileView = (id: string, resource: ResourceRef, path: string, url?: string, title = basename(path)): ResolvedResource => {
         const content = contentUrl(id, resource);
-        return { resource, kind: 'file', path, title, url: url ?? content + '&render=true', content };
+        return { resource, kind: 'file', path, title, url: url ?? contentUrl(id, resource, true), content };
       };
       type Openable = ResolvedResource & { repo?: string; hash?: string; from?: WorkSource };
       const cachedRootsOf = (source: Topic, rootsCache?: Map<string, FileRoot[]>) => {

@@ -269,8 +269,8 @@ export default function (ui) {
     const queued = [];
     const inflight = { read: read, stale: false, queued: queued, promise: null };
     HL_PLANS_INFLIGHT = inflight;
-    const promise = Promise.all([ui.request('GET', '/api/plans?summary=true')].concat(away.map(function (id) {
-      return ui.request('GET', '/api/plans?summary=true&topic=' + encodeURIComponent(id)).catch(function () { return []; });
+    const promise = Promise.all([ui.request('GET', ui.apiPath('/api/plans', null, { summary: true }))].concat(away.map(function (id) {
+      return ui.request('GET', ui.apiPath('/api/plans', null, { summary: true, topic: id })).catch(function () { return []; });
     }))).then(function (lists) {
       if (HL_PLANS_INFLIGHT === inflight) HL_PLANS_INFLIGHT = null;
       if (read !== HL_PLANS_READ) return HL_PLANS.items;
@@ -305,7 +305,10 @@ export default function (ui) {
     if (!more) HL_CLOSED.stale = false;
     const read = function (items, before) {
       const limit = Math.min(100, Math.max(HL_CLOSED_PAGE, again - items.length));
-      return ui.request('GET', '/api/plans/history?limit=' + limit + (query ? '&' + query : '') + (before ? '&before=' + encodeURIComponent(before) : '')).then(function (page) {
+      const params = new URLSearchParams({ limit: String(limit) });
+      for (const [k, v] of new URLSearchParams(query)) params.append(k, v);
+      if (before) params.set('before', before);
+      return ui.request('GET', ui.apiPath('/api/plans/history', null, params)).then(function (page) {
         if (HL_CLOSED.reading !== reading) return;
         const have = new Set(items.map(function (p) { return p.id; }));
         const all = items.concat(page.items.filter(function (p) { return !have.has(p.id); }));
@@ -335,7 +338,7 @@ export default function (ui) {
     };
     const held = HL_CLOSED.items.find(function (p) { return p.id === opened.id; });
     if (held) { HL_CLOSED.opened = held; return; }
-    ui.request('GET', '/api/plans/' + encodeURIComponent(opened.id)).then(put, function (error) {
+    ui.request('GET', ui.apiPath('/api/plans/:id', { id: opened.id })).then(put, function (error) {
       if (error?.status === 404) put(null);
       else ui.fail(error);
     });
@@ -365,7 +368,7 @@ export default function (ui) {
   }
   /* A change to a plan by its reader. One that ends closed is pushed only if it was open, so the closed ones are read again. */
   function hlPlanPatch(id, body) {
-    return ui.request('PATCH', '/api/plans/' + encodeURIComponent(id), body).then(function (updated) {
+    return ui.request('PATCH', ui.apiPath('/api/plans/:id', { id }), body).then(function (updated) {
       invalidatePlanDetail({ op: 'upsert', items: [{ id: id }] });
       if (!openState(updated.state)) hlClosedChanged();
       return updated;
@@ -379,7 +382,7 @@ export default function (ui) {
     const rev = planRev(id);
     const inflight = HL_PLAN_FULL_INFLIGHT.get(id);
     if (inflight && inflight.rev === rev) return inflight.promise;
-    const promise = ui.request('GET', '/api/plans/' + encodeURIComponent(id)).then(function (full) {
+    const promise = ui.request('GET', ui.apiPath('/api/plans/:id', { id })).then(function (full) {
       if (HL_PLAN_FULL_INFLIGHT.get(id)?.promise === promise) HL_PLAN_FULL_INFLIGHT.delete(id);
       if (planRev(id) === rev) {
         HL_PLAN_FULL.set(id, full);
@@ -450,7 +453,7 @@ export default function (ui) {
       const seq = ++HL_OVERVIEW.seq;
       const inflight = { seq: seq, topicId: topicId, queued: [] };
       HL_OVERVIEW.inflight = inflight;
-      ui.request('GET', '/api/plans?topic=' + encodeURIComponent(topicId) + '&state=doing').then(function (items) {
+      ui.request('GET', ui.apiPath('/api/plans', null, { topic: topicId, state: 'doing' })).then(function (items) {
         if (HL_OVERVIEW.inflight === inflight) HL_OVERVIEW.inflight = null;
         if (seq !== HL_OVERVIEW.seq || ui.topic()?.id !== topicId) return;
         HL_OVERVIEW.items = Array.isArray(items) ? items.slice() : [];
@@ -469,7 +472,7 @@ export default function (ui) {
     if (!HL_PLANS_READ && !(HL_OVERVIEW.seq && HL_OVERVIEW.topicId === topicId)) return;
     const mine = (HL_PLANS_AGAIN.get(topicId) || 0) + 1;
     HL_PLANS_AGAIN.set(topicId, mine);
-    ui.request('GET', '/api/plans?closed=true&summary=true&topic=' + encodeURIComponent(topicId)).then(function (items) {
+    ui.request('GET', ui.apiPath('/api/plans', null, { closed: true, summary: true, topic: topicId })).then(function (items) {
       if (HL_PLANS_AGAIN.get(topicId) === mine) hlPlansPush({ op: 'replace', scope: topicId, items: items });
     }, function () {});   /* no longer open, which the page is told of, or away for now: it is read again with the rest */
   }
@@ -557,7 +560,7 @@ export default function (ui) {
       HL_FINDING = null;
       return ui.route().navSeq === seen && !HL_PLANS.jump;
     };
-    ui.request('GET', '/api/plans/' + encodeURIComponent(jump.id)).then(function (plan) {
+    ui.request('GET', ui.apiPath('/api/plans/:id', { id: jump.id })).then(function (plan) {
       if (!current()) return;
       if (openState(plan.state)) applyBoardChange({ op: 'upsert', items: [plan] });
       else { HL_CLOSED.opened = plan; HL_CLOSED.detail = plan.id; syncBoardRows(); }

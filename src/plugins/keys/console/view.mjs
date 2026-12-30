@@ -5,11 +5,10 @@ export default function (ui) {
   const tierList = ui.resource('keys.tiers', { key: (row) => row.key, read: () => ui.request('GET', '/api/keys/tiers') });
   const localList = ui.resource('keys.local_accounts', { key: (group) => group.key, read: () => ui.request('GET', '/api/keys/accounts/local') });
   [keyList, tierList, localList].forEach(function (list) { list.hold(function () { return showingAccounts(); }); });
-  const localLoginPath = (name) => '/api/adapters/' + encodeURIComponent(name) + '/login';
   ui.registerMemberCredentials({
     list: () => keyList.load().then(() => keyList.list()),
-    checkLocalLogin: (name) => ui.request('POST', localLoginPath(name) + '/status', {}, AbortSignal.timeout(15000)),
-    openLocalLogin: (name) => ui.request('POST', localLoginPath(name), {}),
+    checkLocalLogin: (name) => ui.request('POST', ui.apiPath('/api/adapters/:name/login/status', { name }), {}, AbortSignal.timeout(15000)),
+    openLocalLogin: (name) => ui.request('POST', ui.apiPath('/api/adapters/:name/login', { name }), {}),
   });
   const t = ui.t;
   const models = {}, actions = {}, inputs = {}, changes = {};
@@ -103,7 +102,7 @@ export default function (ui) {
       void readCredentialStatus(job);
     }
   }
-  function readCredentialStatusAt(id, signal) { return ui.request('GET', '/api/keys/' + encodeURIComponent(id) + '/status', undefined, signal); }
+  function readCredentialStatusAt(id, signal) { return ui.request('GET', ui.apiPath('/api/keys/:id/status', { id }), undefined, signal); }
   async function readCredentialStatus(job) {
     const id = job.id, controller = job.controller, timeout = AbortSignal.timeout(15_000);
     try {
@@ -239,17 +238,17 @@ export default function (ui) {
   async function readQuotaJob(job) {
     const rep = job.rep;
     try {
-      const resource = '/api/adapters/' + encodeURIComponent(rep.adapter) + '/quota';
-      const query = rep.localDefault ? '' : '?' + ('loggedIn' in rep ? 'key=' : 'member=') + encodeURIComponent(rep.id);
-      const statePath = resource + '/state' + query + (job.force ? (query ? '&' : '?') + 'fresh=true' : '');
+      const params = { adapter: rep.adapter };
+      const query = rep.localDefault ? undefined : ('loggedIn' in rep ? { key: rep.id } : { member: rep.id });
+      const stateQuery = job.force ? { ...(query || {}), fresh: true } : query;
       const request = (path) => ui.request('GET', path, undefined, job.controller.signal);
-      let snapshot = await request(statePath);
+      let snapshot = await request(ui.apiPath('/api/adapters/:adapter/quota/state', params, stateQuery));
       // Hold the queue slot while the cold probe runs. Ordinary quota reads share the existing
       // flight and backoff. A successful empty snapshot is still an answer.
       const cold = !snapshot.windows.length && snapshot.updatedAt == null && !snapshot.failure && !snapshot.refreshing;
       if (cold && job.warm && wanted.get(rep.id)?.warm && !job.done && !job.changed) {
-        await request(resource + query).catch(() => {});
-        snapshot = await request(statePath);
+        await request(ui.apiPath('/api/adapters/:adapter/quota', params, query)).catch(() => {});
+        snapshot = await request(ui.apiPath('/api/adapters/:adapter/quota/state', params, stateQuery));
       }
       const target = wanted.get(rep.id);
       const held = quotaStore.peek(rep.id);
@@ -622,7 +621,7 @@ actions.hlKeyQuotaRefresh = function (d) {
   return req;
 };
 async function hlAccountTerminal(account) {
-  const terminal = await ui.request('POST', '/api/keys/' + account.id + '/login', {});
+  const terminal = await ui.request('POST', ui.apiPath('/api/keys/:id/login', { id: account.id }), {});
   const title = t('loginTitle', account.name);
   const command = ui.openResult('terminal', { path: terminal.path, note: account.dir ? t('loginDir', account.dir) : '' }, title, async function (frame) {
     if (frame.code !== 0 || frame.signal || ui.dialogState()?.result !== command) return;
@@ -733,7 +732,7 @@ actions.hlAccountToken = function (d) {
     const token = ui.val('hl-account-token');
     if (!token) return false;
     return (async function () {
-      await ui.request('POST', '/api/keys/' + account.id + '/token', { token: token });
+      await ui.request('POST', ui.apiPath('/api/keys/:id/token', { id: account.id }), { token: token });
       setRowError(account.id, '');
       ui.toast(t('tokenSaved', account.name));
     })();
@@ -762,7 +761,7 @@ actions.hlAccountLogout = function (d) {
     text: t(isToken ? 'tokenClearText' : 'logoutText'),
     ok: t(isToken ? 'tokenClear' : 'logout'), danger: true,
     on: async function () {
-      const result = await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
+      const result = await ui.request('POST', ui.apiPath('/api/keys/:id/logout', { id: account.id }), {});
       setRowError(account.id, '');
       if (result?.warning) ui.toast(result.warning);
     } });
@@ -781,7 +780,7 @@ actions.hlKeyProxy = function (d) {
     if (mode === 'custom' && !url) { ui.toast(t('proxyUrlMissing')); return false; }
     const proxy = mode === 'follow' ? null : mode === 'direct' ? 'direct' : url;
     return (async function () {
-      await ui.request('POST', '/api/keys/' + item.id + '/proxy', { proxy: proxy });
+      await ui.request('POST', ui.apiPath('/api/keys/:id/proxy', { id: item.id }), { proxy: proxy });
       ui.toast(t('proxySaved'));
     })();
   } });
@@ -817,7 +816,7 @@ actions.hlKeyEdit = function (d) {
 actions.hlKeyTry = function (d) {
   const k = keys.find(function (x) { return x.id === d.id; }), size = function (n) { const u = n % 1024 === 0 ? 1024 : 1000; return n >= u * u ? +(n / (u * u)).toFixed(1) + 'M' : Math.round(n / u) + 'K'; };
   return rowAction(d?.id, async function () {
-    const r = await ui.request('GET', '/api/keys/' + d.id + '/models');
+    const r = await ui.request('GET', ui.apiPath('/api/keys/:id/models', { id: d.id }));
     const lines = r.models.map(function (m) { return m.id + (m.name ? ' (' + m.name + ')' : '') + (m.contextWindow ? t('modelCtx', size(m.contextWindow)) : '') + (m.maxOutput ? t('modelOut', size(m.maxOutput)) : ''); });
     ui.dialog({ kind: 'hlText', title: t('tryTitle', k.name, r.models.length), wide: true, args: { text: lines.join('\n') || t('tryEmpty') } });
   });
@@ -833,7 +832,7 @@ actions.hlKeyRemove = function (d) {
     : baseText;
   ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'), danger: true,
     on: async function () {
-      const result = await ui.request('DELETE', '/api/keys/' + d.id);
+      const result = await ui.request('DELETE', ui.apiPath('/api/keys/:id', { id: d.id }));
       setRowError(d.id, '');
       clearQuota(d.id);
       if (result?.warning) ui.toast(result.warning);

@@ -136,12 +136,17 @@ export function registerProjectFiles(
   ctx.effect(entry.files('/p/', (suffix) => {
     const match = /^([^/]+)\/([^/]+)\/(.*)$/s.exec(suffix);
     if (!match) return;
-    const [, id, key, path] = match;
-    const topic = topics.get(id!);
+    let id: string, key: string;
+    try {
+      id = decodeURIComponent(match[1]!);
+      key = decodeURIComponent(match[2]!);
+    } catch { return; }
+    const path = match[3]!;
+    const topic = topics.get(id);
     if (!topic || topic.deletedAt !== null) return;
     const roots = topicFileRoots(topic, topics.refsOf(topic.id));
     const root = roots.find((one) => one.root === key);
-    if (root) return { dir: root.dir, path: path!, append(file, mime) {
+    if (root) return { dir: root.dir, path, append(file, mime) {
       if (!mime.startsWith('text/html')) return;
       const at = locateFile(roots, realpathSync.native(file))!;
       return appendPreview({ topicId: topic.id, path: '/p/' + suffix,

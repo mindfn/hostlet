@@ -192,7 +192,6 @@ export default function (ui) {
       queued: [],
     };
     if (more || history) ui.render('run');
-    const path = '/api/jobs?topic=' + encodeURIComponent(topicId) + (history ? '&history=true&limit=' + (PAGE_SIZE + 1) : '');
     const isCurrent = () => !ui.signal.aborted && currentTopicId() === topicId && ui.shown('run') === history && navGen === myNavGen && (!history || runGen === myRunGen);
     const wantTarget = () => !!(reading.target && (!reading.targetActive || reading.targetActive()));
     reading.done = (async () => {
@@ -201,7 +200,11 @@ export default function (ui) {
       let count = more ? st.pages : 0;
       try {
         do {
-          const rows = await ui.request('GET', path + (before ? '&before=' + encodeURIComponent(before) : ''));
+          const rows = await ui.request('GET', ui.apiPath('/api/jobs', null, {
+            topic: topicId,
+            ...(history ? { history: true, limit: PAGE_SIZE + 1 } : {}),
+            ...(before ? { before } : {}),
+          }));
           if (!isCurrent()) return false;
           if (st.reading !== reading) return st.reading?.done ?? false;
           let finished = 0;
@@ -357,7 +360,7 @@ export default function (ui) {
       },
       stopJob(d) {
         if (!d?.id) return;
-        return ui.request('POST', '/api/jobs/' + encodeURIComponent(d.id) + '/stop').catch(ui.fail);
+        return ui.request('POST', ui.apiPath('/api/jobs/:id/stop', { id: d.id })).catch(ui.fail);
       },
     },
     events: {

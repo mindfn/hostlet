@@ -59,7 +59,7 @@ THEME_PACKS = {
       }
       return { ...HL_DEFAULT_PACK_META, uses: [], components: {}, assets: {}, i18n: theme.i18n, pdl: { ...tokens, ...theme.pdl } };
     }
-    const pack = await hlFetch('GET', '/api/console/theme-packs/' + encodeURIComponent(id));
+    const pack = await hlFetch('GET', webApiPath('/api/console/theme-packs/:id', { id }));
     if (!pack?.pdl || !pack.components || !pack.i18n) throw new Error('Incomplete theme pack ' + id);
     return pack;
   },
@@ -81,10 +81,10 @@ THEME_PACKS = {
       });
     });
   },
-  remove: function (id) { return hlFetch('DELETE', '/api/console/theme-packs/' + encodeURIComponent(id)); },
+  remove: function (id) { return hlFetch('DELETE', webApiPath('/api/console/theme-packs/:id', { id })); },
   export: function (id) {
     const a = document.createElement('a');
-    a.href = '/api/console/theme-packs/' + encodeURIComponent(id) + '/export';
+    a.href = webApiPath('/api/console/theme-packs/:id/export', { id });
     a.download = id + '.zip';
     document.body.appendChild(a);
     a.click();
@@ -253,7 +253,7 @@ function hlOpen(address, after) {
 async function hlOpenTurnAddress(topic, encoded, after, step) {
   try {
     const turnId = decodeURIComponent(encoded);
-    const [turn] = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/turns?detail=true&turnId=' + encodeURIComponent(turnId));
+    const [turn] = await hlFetch('GET', webApiPath('/api/topics/:id/turns', { id: topic.id }, { detail: true, turnId }));
     if (HL.topic !== topic) return;
     if (!turn) { toast(tc('hl.run.sessNoneShown')); return; }
     (topic.runTurns ??= {})[turn.id] = turn;

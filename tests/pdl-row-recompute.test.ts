@@ -734,6 +734,235 @@ test('OWN.stream arrive hook marks new messages, skips progressive fills, and ke
     [true, false, false, true, true, true, true]);
 });
 
+test('anchorUnits clipped fallback picks the largest visible row and OWN.stream reorder stabilizes both stick-end and scrolled-up anchors', () => {
+  const { run, value } = consoleRows();
+  run(`
+    function makeStreamEnv(opts) {
+      const sc = {
+        id: 'stream',
+        isConnected: true,
+        scrollTop: opts.scrollTop,
+        clientHeight: opts.viewportH,
+        get scrollHeight() { return list._children.reduce((s, c) => s + c._h, 0); },
+        get firstElementChild() { return list; },
+        classList: { contains: (c) => c === 'scroll' || c === 'stick-end' },
+        closest: () => null,
+        contains: (n) => n === list || list._children.includes(n),
+        getBoundingClientRect: () => ({ top: 0, bottom: opts.viewportH, height: opts.viewportH }),
+        querySelectorAll: (sel) => {
+          const m = /data-mid="([^"]+)"/.exec(sel);
+          if (!m) return [];
+          return list._children.filter((c) => c.dataset.mid === m[1]);
+        },
+      };
+      const list = {
+        nodeType: 1,
+        isConnected: true,
+        parentElement: sc,
+        nextElementSibling: null,
+        dataset: { stream: 'main' },
+        _children: [],
+        matches: () => false,
+        hasAttribute: (a) => a === 'data-stream',
+        closest: (sel) => sel === '#stream' ? sc : null,
+        getBoundingClientRect: () => ({ top: -sc.scrollTop, bottom: sc.scrollHeight - sc.scrollTop, height: sc.scrollHeight }),
+        get firstElementChild() { return this._children[0] || null; },
+        get childNodes() { return this._children; },
+        get children() { return this._children; },
+      };
+      function link() {
+        list._children.forEach((c, i) => {
+          c.parentElement = list;
+          c.nextElementSibling = list._children[i + 1] || null;
+        });
+      }
+      function makeRow(mid, height, extra = {}) {
+        const cls = new Set(['stream-message']);
+        const attrs = { 'data-mid': mid };
+        if (extra.run) attrs['data-run'] = extra.run;
+        if (extra.nested) attrs['data-nested'] = '';
+        const el = {
+          nodeType: 1,
+          tagName: 'DIV',
+          isConnected: true,
+          parentElement: list,
+          nextElementSibling: null,
+          _h: height,
+          _mine: !!extra.mine,
+          _nested: !!extra.nested,
+          dataset: { mid, ...(extra.run ? { run: extra.run } : {}) },
+          outerHTML: '<div data-mid="' + mid + '"></div>',
+          classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c) },
+          hasAttribute: (a) => a in attrs,
+          getAttribute: (a) => attrs[a] ?? null,
+          matches: (sel) => sel.includes('[data-mid]'),
+          querySelector: (sel) => sel === '.user-msg' && el._mine ? {} : null,
+          getBoundingClientRect() {
+            let y = -sc.scrollTop;
+            for (const c of list._children) {
+              if (c === el) return { top: y, bottom: y + el._h, height: el._h };
+              y += c._h;
+            }
+            return { top: 0, bottom: 0, height: 0 };
+          },
+        };
+        return el;
+      }
+      const setRows = (rows) => { list._children = rows; link(); };
+      return { sc, list, makeRow, setRows, link };
+    }
+
+    const origPlaceKids = placeKids, origPatchEl = patchEl, origMine = ENGINE_PARTS.streamIsMine, origFloorOf = ENGINE_PARTS.streamFloorOf;
+    const mineIds = new Set();
+    ENGINE_PARTS.streamIsMine = (mid) => mineIds.has(mid);
+    ENGINE_PARTS.streamFloorOf = undefined;
+
+    // 1. anchorUnits clipped fallback picks the largest visible clipped row (not a thin top sliver)
+    const envClip = makeStreamEnv({ scrollTop: 570, viewportH: 600 });
+    const rTop = envClip.makeRow('msg_top', 600);
+    const rMain = envClip.makeRow('msg_main', 1200);
+    envClip.setRows([rTop, rMain]);
+    const clippedUnits = anchorUnits(envClip.sc, { top: 0, bottom: 600 }, 3, streamRowId);
+    const clippedPicked = clippedUnits.map((n) => n.dataset.mid);
+
+    // 2. At-bottom peer older-floor jump releases stick-end onto stationary bottom floor BEFORE in-place patchEl height growth
+    const envBot = makeStreamEnv({ scrollTop: 900, viewportH: 600 });
+    const b1 = envBot.makeRow('msg_b1', 300), b1_1 = envBot.makeRow('msg_b1_1', 300, { nested: true }), b1_2 = envBot.makeRow('msg_b1_2', 300, { nested: true });
+    const b2 = envBot.makeRow('msg_b2', 200), b2_1 = envBot.makeRow('msg_b2_1', 200, { nested: true }), b2_2 = envBot.makeRow('msg_b2_2', 200, { nested: true });
+    envBot.setRows([b1, b1_1, b1_2, b2, b2_1, b2_2]);
+    ANCHOR.set(envBot.sc, { bottom: true, st: 900 });
+    ANCHOR_OVERRIDDEN.clear();
+    patchEl = (o) => { if (o === b1) o._h += 36; return true; }; // simulate floor toggle bar expanding b1 during patchEl
+    placeKids = (live, plan) => { live._children = plan; envBot.link(); };
+    const b1_3 = envBot.makeRow('msg_b1_3', 200, { nested: true });
+    const nextPeer = [b2, b2_1, b2_2, b1, b1_1, b1_2, b1_3].map((x) => envBot.makeRow(x.dataset.mid, x._h, { nested: x._nested }));
+    OWN.stream(envBot.list, { childNodes: nextPeer, children: nextPeer });
+    const botPeerAnchor = ANCHOR.get(envBot.sc);
+    const botPeerOverridden = ANCHOR_OVERRIDDEN.has(envBot.sc);
+    const botPeerPick = botPeerAnchor?.refs?.[0]?.el?.dataset?.mid;
+    const botPeerY = botPeerAnchor?.y; // must be 0 (pre-patch), NOT 36!
+
+    // 3. At-bottom owner reply keeps stick-end
+    const envOwn = makeStreamEnv({ scrollTop: 900, viewportH: 600 });
+    const o1 = envOwn.makeRow('msg_o1', 300), o1_1 = envOwn.makeRow('msg_o1_1', 300, { nested: true }), o1_2 = envOwn.makeRow('msg_o1_2', 300, { nested: true });
+    const o2 = envOwn.makeRow('msg_o2', 200), o2_1 = envOwn.makeRow('msg_o2_1', 200, { nested: true }), o2_2 = envOwn.makeRow('msg_o2_2', 200, { nested: true });
+    envOwn.setRows([o1, o1_1, o1_2, o2, o2_1, o2_2]);
+    ANCHOR.set(envOwn.sc, { bottom: true, st: 900 });
+    ANCHOR_OVERRIDDEN.clear();
+    mineIds.add('msg_o1_3');
+    patchEl = () => true;
+    placeKids = (live, plan) => { live._children = plan; envOwn.link(); };
+    const nextOwn = [o2, o2_1, o2_2, o1, o1_1, o1_2, envOwn.makeRow('msg_o1_3', 200, { nested: true })].map((x) => envOwn.makeRow(x.dataset.mid, x._h, { nested: x._nested }));
+    OWN.stream(envOwn.list, { childNodes: nextOwn, children: nextOwn });
+    const ownKeptBottom = !!ANCHOR.get(envOwn.sc)?.bottom;
+
+    // 4. Short non-overflowing topic (scrollMax <= 1.5) restores stick-end in afterPlace
+    const envShort = makeStreamEnv({ scrollTop: 0, viewportH: 600 });
+    const s1 = envShort.makeRow('msg_s1', 80), s2 = envShort.makeRow('msg_s2', 80);
+    envShort.setRows([s1, s2]);
+    ANCHOR.set(envShort.sc, { bottom: true, st: 0 });
+    ANCHOR_OVERRIDDEN.clear();
+    placeKids = (live, plan) => { live._children = plan; envShort.link(); };
+    const nextShort = [s2, s1, envShort.makeRow('msg_s1_1', 80, { nested: true })].map((x) => envShort.makeRow(x.dataset.mid, x._h, { nested: x._nested }));
+    OWN.stream(envShort.list, { childNodes: nextShort, children: nextShort });
+    const shortKeptBottom = !!ANCHOR.get(envShort.sc)?.bottom;
+
+    // 5. Scrolled-up: top-peeking old floor (150px) vs dominant stationary floor (450px) -> anchors stationary floor
+    const envUp = makeStreamEnv({ scrollTop: 450, viewportH: 600 });
+    const u1 = envUp.makeRow('msg_u1', 300), u1_1 = envUp.makeRow('msg_u1_1', 300, { nested: true });
+    const u2 = envUp.makeRow('msg_u2', 200), u2_1 = envUp.makeRow('msg_u2_1', 250, { nested: true }), u3 = envUp.makeRow('msg_u3', 400);
+    envUp.setRows([u1, u1_1, u2, u2_1, u3]);
+    ANCHOR.set(envUp.sc, { st: 450, y: 0, refs: [anchorRef(envUp.sc, u1_1)] });
+    ANCHOR_OVERRIDDEN.clear();
+    placeKids = (live, plan) => { live._children = plan; envUp.link(); };
+    const nextUp = [u2, u2_1, u3, u1, u1_1, envUp.makeRow('msg_u1_2', 180, { nested: true })].map((x) => envUp.makeRow(x.dataset.mid, x._h, { nested: x._nested }));
+    OWN.stream(envUp.list, { childNodes: nextUp, children: nextUp });
+    const upPick = ANCHOR.get(envUp.sc)?.refs?.[0]?.el?.dataset?.mid;
+    const upY = ANCHOR.get(envUp.sc)?.y;
+
+    // 6. Scrolled-up self-floor move: dominant moving floor (450px) vs bottom-peeking next floor (150px) -> anchors current floor
+    const envSelf = makeStreamEnv({ scrollTop: 300, viewportH: 600 });
+    const f0 = envSelf.makeRow('msg_f0', 300);
+    const f2 = envSelf.makeRow('msg_f2', 200), f2_1 = envSelf.makeRow('msg_f2_1', 250, { nested: true });
+    const f3 = envSelf.makeRow('msg_f3', 400);
+    envSelf.setRows([f0, f2, f2_1, f3]);
+    ANCHOR.set(envSelf.sc, { st: 300, y: 0, refs: [anchorRef(envSelf.sc, f2)] });
+    ANCHOR_OVERRIDDEN.clear();
+    placeKids = (live, plan) => { live._children = plan; envSelf.link(); };
+    const nextSelf = [f0, f3, f2, f2_1, envSelf.makeRow('msg_f2_2', 180, { nested: true })].map((x) => envSelf.makeRow(x.dataset.mid, x._h, { nested: x._nested }));
+    OWN.stream(envSelf.list, { childNodes: nextSelf, children: nextSelf });
+    const selfPick = ANCHOR.get(envSelf.sc)?.refs?.[0]?.el?.dataset?.mid;
+
+    // 7. LIS trap (8-row older floor vs 2-row bottom floor): stationary bottom floor still wins at bottom
+    const envLis = makeStreamEnv({ scrollTop: 1000, viewportH: 600 });
+    const lis1 = Array.from({ length: 8 }, (_, i) => envLis.makeRow('msg_l1_' + i, 150, { nested: i > 0 }));
+    const lis2 = [envLis.makeRow('msg_l2_0', 200), envLis.makeRow('msg_l2_1', 200, { nested: true })];
+    envLis.setRows([...lis1, ...lis2]);
+    ANCHOR.set(envLis.sc, { bottom: true, st: 1000 });
+    ANCHOR_OVERRIDDEN.clear();
+    placeKids = (live, plan) => { live._children = plan; envLis.link(); };
+    const nextLis = [...lis2, ...lis1, envLis.makeRow('msg_l1_8', 150, { nested: true })].map((x) => envLis.makeRow(x.dataset.mid, x._h, { nested: x._nested }));
+    OWN.stream(envLis.list, { childNodes: nextLis, children: nextLis });
+    const lisPick = ANCHOR.get(envLis.sc)?.refs?.[0]?.el?.dataset?.mid;
+
+    // 8. Same bottom floor: two concurrent replies A, B swap to B, A when A settles -> must KEEP stick-end (both via streamFloorOf and via DOM data-nested)
+    const envSame = makeStreamEnv({ scrollTop: 1500, viewportH: 600 });
+    const sf1 = envSame.makeRow('msg_sf1', 400);
+    const sf2 = envSame.makeRow('msg_sf2', 300);
+    const sf2A = envSame.makeRow('typing', 700, { run: 'msg_sf2_a', nested: true });
+    const sf2B = envSame.makeRow('typing', 700, { run: 'msg_sf2_b', nested: true });
+    envSame.setRows([sf1, sf2, sf2A, sf2B]);
+    ANCHOR.set(envSame.sc, { bottom: true, st: 1500 });
+    ANCHOR_OVERRIDDEN.clear();
+    ENGINE_PARTS.streamFloorOf = (k) => k.startsWith('msg_sf2') ? 'msg_sf2' : 'msg_sf1';
+    placeKids = (live, plan) => { live._children = plan; envSame.link(); };
+    const nextSame = [
+      envSame.makeRow('msg_sf1', 400),
+      envSame.makeRow('msg_sf2', 300),
+      envSame.makeRow('typing', 700, { run: 'msg_sf2_b', nested: true }),
+      envSame.makeRow('msg_sf2_a', 700, { nested: true }),
+    ];
+    OWN.stream(envSame.list, { childNodes: nextSame, children: nextSame });
+    const sameFloorKeptBottom = !!ANCHOR.get(envSame.sc)?.bottom && !ANCHOR_OVERRIDDEN.has(envSame.sc);
+
+    // 9. Timeline view (streamFloorOf returns null): intra-stream live reorder keeps stick-end
+    const envTimeline = makeStreamEnv({ scrollTop: 1500, viewportH: 600 });
+    const tl1 = envTimeline.makeRow('msg_tl1', 400);
+    const tlA = envTimeline.makeRow('typing', 850, { run: 'msg_tl_a' });
+    const tlB = envTimeline.makeRow('typing', 850, { run: 'msg_tl_b' });
+    envTimeline.setRows([tl1, tlA, tlB]);
+    ANCHOR.set(envTimeline.sc, { bottom: true, st: 1500 });
+    ANCHOR_OVERRIDDEN.clear();
+    ENGINE_PARTS.streamFloorOf = () => null;
+    placeKids = (live, plan) => { live._children = plan; envTimeline.link(); };
+    const nextTl = [
+      envTimeline.makeRow('msg_tl1', 400),
+      envTimeline.makeRow('typing', 850, { run: 'msg_tl_b' }),
+      envTimeline.makeRow('msg_tl_a', 850),
+    ];
+    OWN.stream(envTimeline.list, { childNodes: nextTl, children: nextTl });
+    const timelineKeptBottom = !!ANCHOR.get(envTimeline.sc)?.bottom && !ANCHOR_OVERRIDDEN.has(envTimeline.sc);
+
+    placeKids = origPlaceKids;
+    patchEl = origPatchEl;
+    ENGINE_PARTS.streamIsMine = origMine;
+    ENGINE_PARTS.streamFloorOf = origFloorOf;
+    ANCHOR_OVERRIDDEN.clear();
+  `);
+  assert.deepEqual(value('clippedPicked'), ['msg_main']);
+  assert.equal(value('botPeerOverridden'), true);
+  assert.equal(value('botPeerPick'), 'msg_b2');
+  assert.equal(value('botPeerY'), 0);
+  assert.equal(value('ownKeptBottom'), true);
+  assert.equal(value('shortKeptBottom'), true);
+  assert.equal(value('upPick'), 'msg_u2');
+  assert.equal(value('upY'), 150);
+  assert.equal(value('selfPick'), 'msg_f2');
+  assert.equal(value('lisPick'), 'msg_l2_0');
+  assert.equal(value('sameFloorKeptBottom'), true);
+  assert.equal(value('timelineKeptBottom'), true);
+});
+
 test('engine/units.js stays free of stream and message-specific identifiers', () => {
   const source = readFileSync(new URL('../console/pdl/engine/units.js', import.meta.url), 'utf8');
   assert.equal(/\b(stream|mid|ticks)\b/i.test(source), false, 'engine/units.js must not reference stream, mid, or ticks');

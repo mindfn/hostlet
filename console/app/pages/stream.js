@@ -19,11 +19,12 @@ function hlFloorLiveTriggers(replies) {
   }
   return ids;
 }
-function hlFloorTailIndices(replies) {
+function hlFloorTailIndices(replies, t, manual) {
   const keep = new Set();
   let left = hlFloorTail();
   for (let i = replies.length - 1; i >= 0 && left > 0; i--) {
     if (replies[i].turn) continue;
+    if (!manual && t && hlFloorFresh(t, replies[i])) continue;
     keep.add(i);
     left--;
   }
@@ -42,7 +43,7 @@ function hlFloorMustShow(t, x, liveTriggers) {
   return !!x.turn || hlFloorNeedsOwner(t, x) || hlFloorIsIncomingReceipt(t, x) || !!(liveTriggers && liveTriggers.has(x.m.id));
 }
 function hlFloorCanFold(t, replies) {
-  const tail = hlFloorTailIndices(replies), triggers = hlFloorLiveTriggers(replies);
+  const tail = hlFloorTailIndices(replies, t, true), triggers = hlFloorLiveTriggers(replies);
   for (let i = 0; i < replies.length; i++) {
     if (!tail.has(i) && !hlFloorMustShow(t, replies[i], triggers)) return true;
   }
@@ -52,12 +53,14 @@ function hlFloorCanFold(t, replies) {
 function hlFloorFolded(t, mid, replies) {
   if (t.openFloors.has(mid)) return false;
   if (t.closedFloors?.has(mid)) return hlFloorCanFold(t, replies);
-  return hlFloorCanFold(t, replies) && replies.filter(function (x) { return !hlFloorFresh(t, x); }).length >= hlFloorFoldAt();
+  return hlFloorCanFold(t, replies)
+    && replies.filter(function (x) { return !hlFloorFresh(t, x); }).length >= hlFloorFoldAt()
+    && hlFloorBaseKeepSet(t, mid, replies).size < replies.length;
 }
 function hlFloorBaseKeepSet(t, mid, replies) {
-  const keep = hlFloorTailIndices(replies);
+  const manual = !!t.closedFloors?.has(mid);
+  const keep = hlFloorTailIndices(replies, t, manual);
   const triggers = hlFloorLiveTriggers(replies);
-  const manual = t.closedFloors?.has(mid);
   replies.forEach(function (x, i) {
     if (hlFloorMustShow(t, x, triggers) || (!manual && hlFloorFresh(t, x))) keep.add(i);
   });
@@ -204,7 +207,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       mainLast = x.m.id;
       pushEntry({ kind: 'msg', mid: x.m.id, x: x, viaReader: viaReader(x.m), head: heads.has(x.m.id) });
     }
-    return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
+    return { view: mode, topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
   }
   for (const x of ordered) {
     const m = x.m;
@@ -264,7 +267,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       pushEntry(replyEntry);
     }
   }
-  return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
+  return { view: mode, topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
 }
 function hlStreamBuildEntry(plan, entry) {
   if (entry.kind === 'earlier') return { kind: 'floor', mid: entry.mid, floorSummary: { toggle: {
@@ -519,6 +522,21 @@ beforeRender(function () {
   hlChatMetaSync(t);
 });
 onRender(function () { HL_STREAM_USE_PLAN = null; });
+if (typeof ENGINE_PARTS !== 'undefined') {
+  ENGINE_PARTS.streamIsMine = function (mid) {
+    const t = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
+    if (!t || !mid) return false;
+    const m = t.messages?.find(function (x) { return x.id === mid; });
+    return !!(m && m.from?.kind === 'member' && m.from.id === HL.owner?.id);
+  };
+  ENGINE_PARTS.streamFloorOf = function (key) {
+    const plan = HL_STREAM_USE_PLAN || HL_STREAM_PLAN;
+    if (!plan || plan.view === 'timeline' || !key) return null;
+    const entry = plan.byMid?.get(key);
+    if (!entry) return null;
+    return entry.floorMid || (entry.x?.inFloor ? entry.x.m.thread : entry.mid);
+  };
+}
 function hlFloorReplies(t, mid) {
   const { all } = hlChatAllEntries(t);
   const byId = new Map(all.map(function (x) { return [x.m.id, x]; }));
@@ -565,8 +583,7 @@ A.hlFloorEarlier = async function (d) {
   if (pending.has(d.anchor)) return;
   pending.add(d.anchor);
   try {
-    const page = await hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages?thread=' + encodeURIComponent(d.anchor) +
-      '&before=' + d.before + '&limit=20&summary=true');
+    const page = await hlFetch('GET', webApiPath('/api/topics/:id/messages', { id: t.id }, { thread: d.anchor, before: d.before, limit: 20, summary: true }));
     if (HL.topic !== t || t.floorPaging !== pending || (t.chatView || 'floors') !== 'floors') return;
     hlMergeMessageRange(t, page, t.before ?? 1);
     hlSetFloorOpen(t, d.mid, true);
@@ -617,7 +634,7 @@ A.hlRetry = function (d) {
   const retrying = t.retrying ??= new Set();
   if (retrying.has(d.mid)) return;
   retrying.add(d.mid);
-  return hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/turns/' + d.mid + '/retry', { turnId: d.turnId })
+  return hlFetch('POST', webApiPath('/api/topics/:id/turns/:mid/retry', { id: t.id, mid: d.mid }), { turnId: d.turnId })
     .then(function ({ queued }) {
       if (!queued || HL.topic !== t || t.live[d.mid]) return;
       const m = t.messages.find(function (message) { return message.id === d.mid; });

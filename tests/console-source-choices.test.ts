@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, Script } from 'node:vm';
 import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
+import { apiPath } from '../console/sdk-browser/api-path.mjs';
 
 const read = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url), 'utf8');
 const readPlugin = (path: string) => readFileSync(new URL('../src/plugins/' + path, import.meta.url), 'utf8');
@@ -47,6 +48,7 @@ function consoleNav() {
   const location = { hash: '', origin: 'http://localhost:4170' };
   const context = createContext({
     mentionSyntax,
+    sharedApiPath: apiPath,
     pdl, themeI18n, location, navigator: { platform: 'MacIntel' }, AbortController, URL, URLSearchParams, Headers, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
     fetch() { return new Promise(function () {}); },
     localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
@@ -68,6 +70,7 @@ function consoleNav() {
   const load = (...paths: string[]) => paths.forEach((path) => { if (loaded.has(path)) return; loaded.add(path); new Script(read(path), { filename: path }).runInContext(context); });
   for (const script of appScripts) script.runInContext(context);
   run('hlMentionSyntax = mentionSyntax;');
+  run('webSetApiPath(sharedApiPath);');
   run('Object.keys(themeI18n).forEach((l) => defineI18n(l, themeI18n[l]));');
   load('pdl/library/registry.js', 'pdl/library/fold.js');
   load('pdl/library/icons.js', 'pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', ...pageScripts);
@@ -131,6 +134,7 @@ async function sourceConsole() {
     function makeUi(pk, ns) {
       const api = {
         key: function (name) { return 'plugin:' + pk + '/' + name; },
+        apiPath: webApiPath,
         request: function (method, path, body) {
           const rec = { method: method, path: path, body: body };
           sent.push(rec);

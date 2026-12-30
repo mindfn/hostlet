@@ -316,7 +316,7 @@ export default function (ui) {
     if (!content || SENDING.peek(key)) return;
     SENDING.set(key, true); ui.render('drawer');
     const body = { content: content }; if (replyTo) body.replyTo = replyTo;
-    return ui.request('POST', '/api/topics/' + encodeURIComponent(topicId) + '/messages', body).then(function () {
+    return ui.request('POST', ui.apiPath('/api/topics/:id/messages', { id: topicId }), body).then(function () {
       EDIT.delete(key);
     }).catch(function (error) { ui.fail(error); }).then(function () {
       SENDING.delete(key); ui.render('drawer');
@@ -354,7 +354,7 @@ export default function (ui) {
           if (ui.signal.aborted) return;
           close();
           if (d.mid) ui.readMessage(d.topic, d.mid);
-          if (d.notice) ui.request('DELETE', '/api/notices/' + d.notice + '?at=' + d.at).catch(function (error) { ui.fail(error); });
+          if (d.notice) ui.request('DELETE', ui.apiPath('/api/notices/:id', { id: d.notice }, { at: d.at })).catch(function (error) { ui.fail(error); });
         };
         if (d.reply) {
           const at = ui.readAddress(d.a);
@@ -419,18 +419,18 @@ export default function (ui) {
         });
       },
       noticeClear(d) {
-        const path = d.id ? '/api/notices/' + encodeURIComponent(d.id)
-          : d.group ? '/api/notices?group=' + encodeURIComponent(d.group)
+        const path = d.id ? ui.apiPath('/api/notices/:id', { id: d.id })
+          : d.group ? ui.apiPath('/api/notices', null, { group: d.group })
           : '/api/notices';
         return ui.request('DELETE', path).catch(function (error) { ui.fail(error); });
       },
       noticeMute(d) {
-        return ui.request('POST', '/api/notices/' + d.id + '/mute', d.scope ? { scope: d.scope } : {}).then(function (rule) {
+        return ui.request('POST', ui.apiPath('/api/notices/:id/mute', { id: d.id }), d.scope ? { scope: d.scope } : {}).then(function (rule) {
           ui.toast(rule?.scope === 'category' ? ui.t('mutedCategoryDone') : ui.t('mutedItemDone'));
         }).catch(function (error) { ui.fail(error); });
       },
       noticeUnmute(d) {
-        return ui.request('DELETE', '/api/notices/muted/' + d.id).then(function () {
+        return ui.request('DELETE', ui.apiPath('/api/notices/muted/:id', { id: d.id })).then(function () {
           ui.toast(ui.t('unmutedDone'));
         }).catch(function (error) { ui.fail(error); });
       },

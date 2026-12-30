@@ -186,7 +186,7 @@ function hlPluginIndexApply(plugins, index) {
 }
 ENGINE_PARTS.pluginLoad = function (pk) {
   const registration = PLUG_INDEX.get(pk);
-  return hlFetch('GET', '/api/console/pdl/' + encodeURIComponent(pk)).catch(function (error) {
+  return hlFetch('GET', webApiPath('/api/console/pdl/:plugin', { plugin: pk })).catch(function (error) {
     if (PLUG_INDEX.get(pk) === registration) {
       hlPluginRemove(pk);
       hlFail(error);
@@ -666,9 +666,10 @@ function hlPluginBind(pk, registration, module) {
     cant: hlCant,
     hostsWork: hlHostsWork,
     away: webAway,
-    /* The address of a topic or of a message in it, and what any address leads to. */
+    /* The address of a topic or of a message in it, what any address leads to, and how same-origin API paths are built. */
     topicAddress: webAddress,
     readAddress: webReadAddress,
+    apiPath: webApiPath,
     recipients: function (id) { return hlRecipients(id); },
     topicWorksHere: function (topicId, member) { return typeof hlWorksHere === 'function' ? hlWorksHere(topicId)(member) : true; },
     member: function (id) { return id ? (hlMember(id) || null) : null; },
@@ -1151,8 +1152,7 @@ function plugCall(pk, request, query, body, signal) {
       || ['switch', 'reload'].includes(request.path)) {
     return Promise.reject(new Error(tc('hl.plugins.relativePath')));
   }
-  const params = new URLSearchParams(query).toString();
-  const path = '/api/plugins/' + encodeURIComponent(pk) + '/' + request.path + (params ? '?' + params : '');
+  const path = webApiPath(['/api/plugins/:plugin', request.path].join('/'), { plugin: pk }, query);
   return hlFetch(request.method || 'GET', path, body, signal);
 }
 

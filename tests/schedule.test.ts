@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { address } from '../src/core/address.ts';
+import { address, apiPath } from '../src/core/address.ts';
 import { object } from '../src/core/ops.ts';
 import type { CalendarEvent, Run, Task } from '../src/plugins/schedule/index.ts';
 import { combineDaySpan, describeEventSpan, eventCoversDay, readEventReminder, readEventSpan } from '../src/plugins/schedule/events.ts';
@@ -736,8 +736,9 @@ test('the selected day shows finished runs while the task list shows the next ex
     topicRef: () => null,
     route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
     resource: scopedResources(), signal: new AbortController().signal,
+    apiPath,
     async request(_method: string, path: string) {
-      if (path.startsWith('/api/schedule/tasks?')) {
+      if (path === '/api/schedule/tasks' || path.startsWith('/api/schedule/tasks?')) {
         return [{ ...operation, id: 'task_1', enabled: true, next: now + 3_600_000, when: { kind: 'once' } }];
       }
       if (path.startsWith('/api/schedule/day?')) {
@@ -777,11 +778,12 @@ test('beside the schedule of this host stands that of each topic on another one 
     store: { get: (_key: string, value: string) => value, set() {} }, search: { value: () => ({ conds: scope ? [{ type: 'scope', id: scope }] : [] }) }, formatHm: () => '09:00', shown: (id: string) => id === 'schedule',
     topicRef: (id: string) => ({ title: id }), route: () => ({ route: 'chat', topicId: FAR, navSeq: 0 }), resource: scopedResources(), signal: new AbortController().signal,
     topicCatalog: () => [{ id: 'top_here' }, { id: FAR }], away: (id: string) => id === FAR ? FAR : '', cant: (id: string, op: string) => id === FAR && !open.includes(op) ? 'no' : '',
+    apiPath,
     async request(method: string, path: string) {
       asked.push(`${method} ${path}`);
       const far = path.includes('topic=');
       if (far && !answers) throw new Error('gone');
-      if (path.startsWith('/api/schedule/tasks?')) return far ? [{ ...row, id: 'theirs', topicId: FAR, next: now + 1000 }, { ...row, id: 'mine', title, topicId: FAR, next: now + 3000 }] : [{ ...row, id: 'here', next: now + 2000 }];
+      if (path === '/api/schedule/tasks' || path.startsWith('/api/schedule/tasks?')) return far ? [{ ...row, id: 'theirs', topicId: FAR, next: now + 1000 }, { ...row, id: 'mine', title, topicId: FAR, next: now + 3000 }] : [{ ...row, id: 'here', next: now + 2000 }];
       if (path.startsWith('/api/schedule/day?')) return { date, events: far ? [{ id: 'evt', title: 'E', topicId: FAR }] : [], ran: [{ ...row, id: far ? 'ran_there' : 'ran_here', at: now, due: now, ...(far ? { topicId: FAR } : {}) }], due: [], more: 0 };
       return [{ date, tasks: far ? 2 : 1, ...(far ? { events: 1, span: 'single' } : {}) }];
     },
@@ -2085,6 +2087,7 @@ function taskForm() {
     line: (text: string) => text, val: (id: string) => String(field(id)?.value ?? '').trim(),
     dialog: (spec: typeof dialog) => { dialog = spec; }, dialogState: () => dialog, syncDialog() {}, focusField() {},
     /* Saving never finishes here, so the form stays open for the next step. */
+    apiPath,
     request(method: string, path: string, body: Record<string, unknown>) { sent.push([method, path, body]); return new Promise(() => {}); },
     save: (promise: Promise<unknown>) => promise,
   });
@@ -2242,8 +2245,9 @@ test('schedule console view displays conditional notify summaries and silent/mat
     topicRef: () => ({ title: '研发巡检' }), topicAddress: (id: string) => `chat-${id}`,
     route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
     resource: scopedResources(), signal: new AbortController().signal,
+    apiPath,
     async request(_method: string, path: string) {
-      if (path.startsWith('/api/schedule/tasks?')) {
+      if (path === '/api/schedule/tasks' || path.startsWith('/api/schedule/tasks?')) {
         return [{
           id: 'task_poll', op: 'mcp.call', args: {}, topicId: 'top_1', enabled: true, next: now + 60_000,
           when: { kind: 'every', minutes: 30 }, rule: '每隔 30 分钟',
@@ -3246,9 +3250,10 @@ test('schedule console view stabilizes calendar.today per day, lazily reads keye
         hold: () => () => {},
       };
     },
+    apiPath,
     async request(_method: string, path: string) {
       requestCount++;
-      if (path.startsWith('/api/schedule/tasks?')) {
+      if (path === '/api/schedule/tasks' || path.startsWith('/api/schedule/tasks?')) {
         return [{ id: 'task_1', op: 'mcp.call', args: {}, topicId: 'top_a', enabled: true, next: fakeNow + 60_000, when: { kind: 'every', minutes: 5 }, rule: '每隔 5 分钟' }];
       }
       if (path.startsWith('/api/schedule/day?')) return dayPayload;

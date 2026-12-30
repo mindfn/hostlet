@@ -70,7 +70,7 @@ export default function (ui) {
      topic's folders and what was last looked for): read once for a topic, then kept in step. */
   const views = ui.resource('topic.sessions', {
     scoped: true, key: function () { return 'view'; },
-    read: function (topicId) { return ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/sessions').then(function (data) { return [data]; }); },
+    read: function (topicId) { return ui.request('GET', ui.apiPath('/api/topics/:id/sessions', { id: topicId })).then(function (data) { return [data]; }); },
   });
   views.hold(function (topicId) { return topicId === ui.topic()?.id && (ui.shown('run') || ui.popIsOpen(POPUP)); });
   views.on(function (items, _change, topicId) {
@@ -136,7 +136,7 @@ export default function (ui) {
     state.error = '';
     state.op = scope;
     ui.render('hlSessionsAdopt');
-    return ui.request('POST', '/api/topics/' + encodeURIComponent(id) + '/sessions/find', { memberId: member.id, cwd: dir })
+    return ui.request('POST', ui.apiPath('/api/topics/:id/sessions/find', { id }), { memberId: member.id, cwd: dir })
       .then(function () {
         finishOp(scope);   /* what was found comes back pushed */
         if (sameSelection(scope)) ui.render('hlSessionsAdopt');
@@ -161,7 +161,7 @@ export default function (ui) {
     state.error = '';
     state.op = scope;
     ui.render('hlSessionsAdopt');
-    return ui.request('POST', '/api/topics/' + encodeURIComponent(id) + '/sessions/adopt', { memberId, sessionId: sid })
+    return ui.request('POST', ui.apiPath('/api/topics/:id/sessions/adopt', { id }), { memberId, sessionId: sid })
       .then(function () {
         finishOp(scope);
         if (sameSelection(scope)) {
@@ -320,7 +320,7 @@ export default function (ui) {
     if (!id || !ui.popIsOpen(POPUP)) return;
     const scope = captureScope('clear');
     state.error = '';
-    return ui.request('DELETE', '/api/topics/' + encodeURIComponent(id) + '/sessions/found')
+    return ui.request('DELETE', ui.apiPath('/api/topics/:id/sessions/found', { id }))
       .then(function () {
         if (sameSelection(scope)) ui.render('hlSessionsAdopt');
       }, function (err) {

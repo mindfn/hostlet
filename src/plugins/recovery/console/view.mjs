@@ -3,7 +3,6 @@
 // and reuses shared `keys` and `adapters` resources for human-readable labels without exposing secrets.
 export default function (ui) {
   const t = ui.t;
-  const api = (path) => '/api/recovery' + (path ? '/' + path : '');
 
   let tab = 'policies';
   let opsShown = false;
@@ -28,7 +27,7 @@ export default function (ui) {
     key: () => 'status',
     read() {
       const reading = ++outageReq;
-      return ui.request('GET', api('')).then(
+      return ui.request('GET', '/api/recovery').then(
         (result) => [result],
         (failure) => {
           if (reading === outageReq && !ui.signal.aborted) {
@@ -52,7 +51,7 @@ export default function (ui) {
   const policiesRes = ui.resource('recovery.policies', {
     key: () => 'bundle',
     read() {
-      return ui.request('GET', api('policies')).then(
+      return ui.request('GET', '/api/recovery/policies').then(
         (result) => [result],
         (failure) => {
           if (!ui.signal.aborted) {
@@ -74,7 +73,7 @@ export default function (ui) {
   const runsRes = ui.resource('recovery.runs', {
     key: (row) => row.id,
     read() {
-      return ui.request('GET', api('runs')).then((result) => Array.isArray(result?.runs) ? result.runs : []);
+      return ui.request('GET', '/api/recovery/runs').then((result) => Array.isArray(result?.runs) ? result.runs : []);
     },
   });
   runsRes.hold(() => isPageShown());
@@ -218,7 +217,7 @@ export default function (ui) {
 
   const post = async (path, body, okText) => {
     try {
-      const result = await ui.request('POST', api(path), body);
+      const result = await ui.request('POST', path, body);
       ui.toast(okText || result?.outcome || t('done'));
       return result;
     } catch (error) {
@@ -229,7 +228,7 @@ export default function (ui) {
 
   const currentBundle = async () => {
     if (policiesDoc) return policiesDoc;
-    const fresh = await ui.request('GET', api('policies'));
+    const fresh = await ui.request('GET', '/api/recovery/policies');
     policiesDoc = fresh;
     return fresh;
   };
@@ -237,7 +236,7 @@ export default function (ui) {
   const saveBundle = async (policies) => {
     const cur = await currentBundle();
     const base = typeof cur?.digest === 'string' ? cur.digest : '-';
-    const res = await post('policies', { policies, base }, t('saved'));
+    const res = await post('/api/recovery/policies', { policies, base }, t('saved'));
     if (res && typeof res.digest === 'string') {
       policiesDoc = { policies, approved: true, digest: res.digest };
       if (isPageShown()) ui.render('page');
@@ -660,7 +659,7 @@ export default function (ui) {
       },
       async probeNow() {
         try {
-          const res = await ui.request('POST', api('probe'), {});
+          const res = await ui.request('POST', '/api/recovery/probe', {});
           ui.toast(res?.reachable ? t('probeReachable') : t('probeUnreachable'));
           void recovery.refresh().catch(() => {});
         } catch (error) {
@@ -669,7 +668,7 @@ export default function (ui) {
       },
       async retryAllNow() {
         try {
-          await ui.request('POST', api('retry-all'), {});
+          await ui.request('POST', '/api/recovery/retry-all', {});
           ui.toast(t('retryDispatched'));
           void recovery.refresh().catch(() => {});
         } catch (error) {
@@ -678,7 +677,7 @@ export default function (ui) {
       },
       async cancelWait() {
         try {
-          await ui.request('POST', api('cancel'), {});
+          await ui.request('POST', '/api/recovery/cancel', {});
           ui.toast(t('waitCanceled'));
           void recovery.refresh().catch(() => {});
         } catch (error) {
@@ -691,7 +690,7 @@ export default function (ui) {
       async deleteRun({ id }) {
         if (!id) return;
         try {
-          await ui.request('DELETE', api('runs/' + encodeURIComponent(id)));
+          await ui.request('DELETE', ui.apiPath('/api/recovery/runs/:id', { id }));
           runsList = runsList.filter((r) => r.id !== id);
           ui.toast(t('runDeleted'));
           if (isPageShown()) ui.render('page');
@@ -707,7 +706,7 @@ export default function (ui) {
           danger: true,
           on: async () => {
             try {
-              await ui.request('DELETE', api('runs'));
+              await ui.request('DELETE', '/api/recovery/runs');
               runsList = [];
               ui.toast(t('runsCleared'));
               if (isPageShown()) ui.render('page');
