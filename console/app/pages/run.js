@@ -163,7 +163,7 @@ VM.hlRun = function () {
 };
 A.hlSeal = function (d) {
   const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
-  return hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/seal', { memberId: m.id }).then(function () {
+  return hlFetch('POST', webApiPath('/api/topics/:id/seal', { id: t.id }), { memberId: m.id }).then(function () {
     toast(tc('hl.chat.sealed', m.name));
     render(true);
   }, hlFail);

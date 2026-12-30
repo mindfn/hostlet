@@ -112,6 +112,7 @@ test('the source export uses the same classes as the source host', () => {
     assert.deepEqual(sdk.parseResource(sdk.topicResource('top_demo', 'a b.md')), {
       kind: 'topic', topicId: 'top_demo', path: 'artifacts/a b.md',
     });
+    assert.equal(sdk.apiPath('/api/topics/:id/stop', { id: 'share:alice/topic/top_1' }), '/api/topics/share%3Aalice%2Ftopic%2Ftop_1/stop');
     assert.equal(sdk.CAPABILITY_GROUPS.memory.cardinality, 'unique');
   `], { cwd: project });
 });
@@ -121,10 +122,10 @@ test('the built SDK serves its public contract over HTTP and in process, with us
   writeFileSync(join(project, 'sdk.mjs'), "export * from 'hostlet/sdk';\n");
   writeFileSync(join(project, 'consumer.ts'), `
     import {
-      createClient, address, addressRules, object, array, HttpError, ArgsError, HANDLED, packageRoot, mentions, SessionGoneError, startChild,
+      createClient, address, addressRules, apiPath, object, array, HttpError, ArgsError, HANDLED, packageRoot, mentions, SessionGoneError, startChild,
       conditionSchema, readCondition, evaluateCondition, describeCondition, readConditionPath,
       createMemoryCorpus, mountMemoryPlugin, tokenize,
-      type Child, type Condition, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
+      type ApiPathParams, type ApiPathQuery, type Child, type Condition, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
       type InstanceEvent, type TurnAttachment, type TurnInput, type Op, type Caller, type Schema,
       type ConsoleFragment, type Sender, type Topic, type Message, type Member, type MentionParse, type Card, type Part,
       type ChannelMessagesOutput, type TopicsCreateOutput, type TopicsAboutOutput, type PlansNoteInput,
@@ -135,8 +136,10 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     void tokenize;
     const defaultRules: string = addressRules();
     const enRules: string = addressRules('en');
+    const encodedStop: string = apiPath('/api/topics/:id/stop', { id: 'share:a/topic/top_1' } satisfies ApiPathParams, { force: true } satisfies ApiPathQuery);
     void defaultRules;
     void enRules;
+    void encodedStop;
     type _CorpusCheck = MemoryCorpus;
     type _ServiceCheck = MemoryService;
     import { acpClientPlugin, quotaEnvironment, contextWindowOption } from 'hostlet/adapter-kit';

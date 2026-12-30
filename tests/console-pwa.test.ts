@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext, Script } from 'node:vm';
+import { apiPath } from '../console/sdk-browser/api-path.mjs';
 import { plainFetch, testHost } from './helpers.ts';
 
 const asset = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url));
@@ -201,6 +202,7 @@ function startConsole(storage = new Map<string, string>(), options: {
     applyThemeVals() {}, applyAssets() {}, hlTakeViewerQuote() {}, hlFail(error: unknown) { throw error; },
     hlLoadShared() { actions.push('data'); return options.shared?.(); },
     hlListen() { actions.push('listen'); },
+    webApiPath: apiPath,
     console: { error(error: unknown) { errors.push(error); } },
     async hlFetch(method: string, path: string) {
       if (method === 'PUT') { actions.push('write'); return {}; }

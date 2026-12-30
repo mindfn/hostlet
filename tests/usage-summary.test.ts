@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { apiPath } from '../console/sdk-browser/api-path.mjs';
 import { test } from 'node:test';
 import type { Usage } from '../src/core/types.ts';
 import { runSessionMcp, testHost, until } from './helpers.ts';
@@ -309,6 +310,7 @@ test('the usage panel reads again when its question changes, not when another to
     key: (name: string) => name, vm: () => shown, shown: () => Boolean(shown), signal: stop.signal, render() {}, lang: () => 'en', t: (name: string) => name,
     identity: () => undefined, topicById: () => undefined,
     search: { value: (key: string) => filters[key] ??= { conds: [], q: '' }, clear: (key: string) => { filters[key] = { conds: [], q: '' }; }, pick() {} },
+    apiPath,
     request: (_method: string, path: string) => {
       reads.push(new URL(path, 'http://host').search);
       return new Promise((resolve, reject) => answers.push({ resolve, reject }));

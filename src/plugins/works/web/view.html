@@ -172,6 +172,7 @@
 <script src="/app/reference-labels.js"></script>
 <script src="/app/text-anchor.js"></script>
 <script type="module">
+import { apiPath } from '/sdk-browser/api-path.mjs';
 import { renderRichMarkdown } from '/pdl/platform/rich-markdown.mjs';
 import { captureRange, locatorFromParam, rangeFor } from './anchors.js';
 import { documentEdit } from './document-edit.js';
@@ -184,7 +185,7 @@ const askedLocator = locatorFromParam(q.get('locator'));
 const annotationOf = (locator) => typeof locator?.annotation === 'string' ? locator.annotation : null;
 const annotationId = q.get('annotation') || annotationOf(askedLocator), linkedLocator = annotationOf(askedLocator) ? null : askedLocator;
 let resource = q.get('resource'), linkedReference, capabilities = {};
-const api = '/api/topics/' + encodeURIComponent(topic) + '/works';
+webSetApiPath(apiPath);
 const stage = document.getElementById('stage'), $ = (id) => document.getElementById(id);
 let documentTools, viewerEvents, fileEditor, documentReadOnly = true, toolsRevision = 0;
 const fromAfar = !!webAway(topic ?? '');   /* the topic, and with it this file, lives on another host: edited there as far as that host allows */
@@ -195,7 +196,7 @@ if (dispatchedOpen) {
   history.replaceState(history.state, '', location.pathname + '?' + q);
 }
 async function observe(event, locator, payload) {
-  const response = await fetch(api + '/events', {
+  const response = await fetch(apiPath('/api/topics/:id/works/events', { id: topic }), {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ resource, event, locator, payload }),
   });
@@ -205,7 +206,7 @@ async function observe(event, locator, payload) {
 }
 const say = (event, locator) => resource && !fromAfar && observe(event, locator).catch((error) => console.debug('Work observation rejected:', error.message));
 async function workLog(filter) {
-  const response = await fetch(api + '/ops?' + new URLSearchParams(filter));
+  const response = await fetch(apiPath('/api/topics/:id/works/ops', { id: topic }, filter));
   const data = await response.json();
   if (!response.ok) throw new Error(data.error);
   return data;
@@ -236,8 +237,9 @@ async function documentLanguage() {
   return packs[lang].works.document;
 }
 async function readResource(address, locator) {
-  const params = new URLSearchParams({ resource: address, ...(locator ? { locator: JSON.stringify(locator) } : {}) });
-  const response = await fetch(api + '/resource?' + params);
+  const response = await fetch(apiPath('/api/topics/:id/works/resource', { id: topic }, {
+    resource: address, ...(locator ? { locator: JSON.stringify(locator) } : {}),
+  }));
   const view = await response.json();
   if (!response.ok) throw new Error(view.error);
   return view;
@@ -1666,7 +1668,7 @@ function viewerStream() {
     },
     open() {
       opened = names();
-      source = new EventSource('/api/events?' + new URLSearchParams({ events: opened, topics: topic }));
+      source = new EventSource(apiPath('/api/events', null, { events: opened, topics: topic }));
       /* A connection, the browser's reconnects too, takes what the address said until it is told otherwise. */
       source.addEventListener('push.connected', (event) => {
         client = JSON.parse(event.data).id;
@@ -1694,14 +1696,14 @@ function connectViewer() {
     fetch('/api/owner').then(async (response) => {
       if (response.ok && viewerEvents === stream) applyOwner({ op: 'replace', items: [await response.json()] });
     }).catch((error) => { $('notice').textContent = error.message; });
-    fetch('/api/topics/' + encodeURIComponent(topic)).then(async (response) => {
+    fetch(apiPath('/api/topics/:id', { id: topic })).then(async (response) => {
       if (!response.ok) return;
       const state = await response.json();
       if (viewerEvents === stream) updateTopicState(state);
     }).catch((error) => { $('notice').textContent = error.message; });
   });
   if (fromAfar) {
-    const readOps = () => fetch('/api/topics/' + encodeURIComponent(topic) + '/ops').then(async (response) => {
+    const readOps = () => fetch(apiPath('/api/topics/:id/ops', { id: topic })).then(async (response) => {
       if (response.ok && viewerEvents === stream) applyOps(await response.json(), stream);
     }).catch((error) => { $('notice').textContent = error.message; });
     stream.addEventListener('open', readOps);

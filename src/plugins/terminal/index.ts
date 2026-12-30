@@ -3,7 +3,7 @@ import type { ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { ArgsError, errorText, HANDLED, HttpError, interactiveShell, object, packageRoot, resolveCommand, spawnEnv } from 'hostlet/sdk';
+import { apiPath, ArgsError, errorText, HANDLED, HttpError, interactiveShell, object, packageRoot, resolveCommand, spawnEnv } from 'hostlet/sdk';
 import type { CommandExit, CommandOutput, CommandTerminal, Plugin } from 'hostlet/sdk';
 
 const REPLAY_LIMIT = 256 * 1024;
@@ -225,7 +225,7 @@ const terminal: Plugin = {
         },
       };
       commands.set(id, one);
-      return { one, terminal: { path: `/api/terminals/${id}`, exited: done.promise, close: one.close } };
+      return { one, terminal: { path: apiPath('/api/terminals/:id', { id }), exited: done.promise, close: one.close } };
     };
     ctx.provide('terminal', {
       command: (command, cwd, env, onOutput) => newCommand(argv(command), cwd, env, onOutput).terminal,

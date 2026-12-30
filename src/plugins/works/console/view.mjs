@@ -11,7 +11,7 @@ export default function (ui) {
   const overview = ui.resource('works', {
     scoped: true,
     key: function (w) { return w.id; },
-    read: function (id) { return ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/works'); },
+    read: function (id) { return ui.request('GET', ui.apiPath('/api/topics/:id/works', { id })); },
   });
   overview.hold(function (id) { return id === ui.topic()?.id && ui.shown('overview'); });
   overview.on(function (_items, _change, id) { if (id === ui.topic()?.id) ui.render('hlWorksOverview'); });
@@ -83,7 +83,7 @@ export default function (ui) {
   actions.hlWorkRemove = function (d) {
     const topicId = ui.topic()?.id;
     if (!topicId || !d.id) return;
-    return ui.request('DELETE', '/api/topics/' + encodeURIComponent(topicId) + '/works/' + encodeURIComponent(d.id))
+    return ui.request('DELETE', ui.apiPath('/api/topics/:id/works/:workId', { id: topicId, workId: d.id }))
       .catch(ui.fail);   /* the overview comes pushed without it */
   };
 
@@ -91,7 +91,7 @@ export default function (ui) {
     const topicId = ui.topic()?.id;
     const item = overviewItems(topicId)?.find((work) => work.id === d.id);
     if (!item?.retention) return;
-    return ui.request('PUT', '/api/topics/' + encodeURIComponent(topicId) + '/files/retention',
+    return ui.request('PUT', ui.apiPath('/api/topics/:id/files/retention', { id: topicId }),
       { resource: item.resource, on: !item.retention.retained }).catch(ui.fail);
   };
 
@@ -176,7 +176,7 @@ export default function (ui) {
       const mounted = ui.parseFileMount(data.href);
       if (!mounted) return;
       try {
-        const source = await ui.request('GET', '/api/topics/' + encodeURIComponent(mounted.topicId) + '/preview-source?ticket=' + encodeURIComponent(data.ticket));
+        const source = await ui.request('GET', ui.apiPath('/api/topics/:id/preview-source', { id: mounted.topicId }, { ticket: data.ticket }));
         if (previewPages.get(page.frame) !== page || page.source || source.path !== mounted.url.pathname) return;
         page.source = { ...source, url: mounted.url.href };
         ui.syncDocuments();
@@ -308,7 +308,7 @@ export default function (ui) {
   const roots = ui.resource('works.roots', {
     scoped: true,
     key: function (r) { return r.root; },
-    read: function (id) { return ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/roots'); },
+    read: function (id) { return ui.request('GET', ui.apiPath('/api/topics/:id/roots', { id })); },
   });
   roots.hold(function (id) { return id === filesState.topic; });
   roots.on(function (list, _change, id) {
@@ -340,7 +340,7 @@ export default function (ui) {
     read: function (scope) {
       const query = new URLSearchParams(scope), id = query.get('id') || '';
       const params = new URLSearchParams({ root: query.get('root') || '0', dir: query.get('dir') || '' });
-      return ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/files?' + params);
+      return ui.request('GET', ui.apiPath('/api/topics/:id/files', { id }, params));
     },
   });
   folders.hold(function (scope) {
@@ -470,7 +470,7 @@ export default function (ui) {
     if (cached && !force) return cached.reading || Promise.resolve(cached);
     if (force) filesState.fileVer[p] = (filesState.fileVer[p] || 0) + 1;
     const files = filesState.files, ver = filesState.fileVer[p];
-    const reading = ui.request('GET', '/api/topics/' + encodeURIComponent(current.id) + '/file?' + new URLSearchParams(fileParams(p)))
+    const reading = ui.request('GET', ui.apiPath('/api/topics/:id/file', { id: current.id }, fileParams(p)))
       .catch(function (e) { return { problem: String(e.message || e) }; })
       .then(function (f) {
         if (filesState.files !== files || filesState.fileVer[p] !== ver) return;
@@ -840,7 +840,7 @@ export default function (ui) {
   actions.hlFileReload = function (d) { fileRead(d.p, true); };
   actions.hlFileReveal = function (d) {
     const current = ui.topic();
-    if (current) return ui.request('POST', '/api/topics/' + encodeURIComponent(current.id) + '/reveal', fileParams(d.p)).catch(ui.fail);
+    if (current) return ui.request('POST', ui.apiPath('/api/topics/:id/reveal', { id: current.id }), fileParams(d.p)).catch(ui.fail);
   };
   actions.hlFileTreeAction = function (d, el) {
     const current = ensureTopic(), list = filesState.dirs[treeParent(d.k)];
@@ -849,16 +849,16 @@ export default function (ui) {
     if (d.op === 'copy') return ui.copyText(row.fullPath, el);
     if (d.op === 'reveal') return actions.hlFileReveal({ p: row.path });
     if (d.op === 'compare') return openCompare(row.path);
-    const base = '/api/topics/' + encodeURIComponent(current.id) + '/files', target = { root: parseKey(row.path).root, path: row.fullPath };
+    const target = { root: parseKey(row.path).root, path: row.fullPath };
     if (d.op === 'retain') {
-      return ui.request('PUT', base + '/retention', { resource: row.resource, on: !row.retention.retained }).catch(ui.fail);
+      return ui.request('PUT', ui.apiPath('/api/topics/:id/files/retention', { id: current.id }), { resource: row.resource, on: !row.retention.retained }).catch(ui.fail);
     }
     if (d.op === 'remove') {
       ui.dialog({
         title: ui.tc(row.dir ? 'hl.files.deleteFolder' : 'hl.files.deleteFile'),
         text: ui.escapeHtml(ui.tc(row.dir ? 'hl.files.deleteFolderText' : 'hl.files.deleteFileText', row.fullPath)),
         ok: ui.tc('common.delete'), danger: true, alert: true, focus: 'cancel',
-        on: function () { return ui.save(ui.request('DELETE', base + '?' + new URLSearchParams(target))); },
+        on: function () { return ui.save(ui.request('DELETE', ui.apiPath('/api/topics/:id/files', { id: current.id }, target))); },
       });
       return;
     }
@@ -874,7 +874,7 @@ export default function (ui) {
       on: function () {
         const name = ui.val(field, true);
         if (!name.trim()) { ui.dialogError(ui.tc('hl.files.nameRequired')); return false; }
-        return ui.save(ui.request('POST', base + '/mkdir', { ...target, name }).then(function () {
+        return ui.save(ui.request('POST', ui.apiPath('/api/topics/:id/files/mkdir', { id: current.id }), { ...target, name }).then(function () {
           const folds = ui.tree.folds('hl-files');
           if (filesState.topic === current.id && folds) folds[row.path] = true;
         }));
@@ -886,8 +886,8 @@ export default function (ui) {
     const row = Array.isArray(list) && list.find(function (one) { return one.path === d.k; });
     const name = String(d && d.v || '').trim();
     if (!current || !row || !name) return;
-    const base = '/api/topics/' + encodeURIComponent(current.id) + '/files', target = { root: parseKey(row.path).root, path: row.fullPath };
-    return ui.request('POST', base + '/rename', { ...target, name });
+    const target = { root: parseKey(row.path).root, path: row.fullPath };
+    return ui.request('POST', ui.apiPath('/api/topics/:id/files/rename', { id: current.id }), { ...target, name });
   };
 
   function treeKey(root, path) {
@@ -1535,7 +1535,7 @@ export default function (ui) {
     label: ui.tc('hl.select.saveWork'),
     available: function (topic) { return !!topic && !ui.cant(topic.id, 'works.write'); },
     write: function ({ topicId, name, content }) {
-      return ui.request('POST', '/api/topics/' + encodeURIComponent(topicId) + '/works/write', { path: name, content })
+      return ui.request('POST', ui.apiPath('/api/topics/:id/works/write', { id: topicId }), { path: name, content })
         .then(function () { ui.toast(ui.tc('hl.select.saved', name)); });
     },
   });
@@ -1545,7 +1545,7 @@ export default function (ui) {
     resolveResource: function (topicId, { resource, path, locator }, sourceTopicId = topicId) {
       const params = new URLSearchParams(path !== undefined ? { path } : { resource, sourceTopicId });
       if (locator) params.set('locator', JSON.stringify(locator));
-      return ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/works/resource?' + params);
+      return ui.request('GET', ui.apiPath('/api/topics/:id/works/resource', { id: topicId }, params));
     },
     parseViewerUrl: function (href) {
       const url = href && URL.parse(href, location.origin);
@@ -1555,7 +1555,7 @@ export default function (ui) {
     },
     observe: function (topicId, payload) {
       if (ui.cant(topicId, 'works.observe')) return Promise.resolve();
-      return ui.request('POST', '/api/topics/' + encodeURIComponent(topicId) + '/works/events', payload);
+      return ui.request('POST', ui.apiPath('/api/topics/:id/works/events', { id: topicId }), payload);
     },
     openBrowser: function () {
       if (ui.viewVisible(FILES_VIEW_ID, 'panel')) ui.panel.openTab(FILES_VIEW_ID);
@@ -1593,7 +1593,7 @@ export default function (ui) {
     },
     canOpenPath,
     resolveDirectory: function (path) {
-      return ui.request('GET', '/api/fs/dirs?path=' + encodeURIComponent(path)).then(function (dir) { return dir.path; });
+      return ui.request('GET', ui.apiPath('/api/fs/dirs', null, { path })).then(function (dir) { return dir.path; });
     },
   });
 

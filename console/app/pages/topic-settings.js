@@ -65,7 +65,7 @@ function hlTopicSetCaps(id) {
 }
 function hlTopicSetCapsRead(id) {
   if (!id) return Promise.resolve([]);
-  return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/caps').then(function (caps) {
+  return hlFetch('GET', webApiPath('/api/topics/:id/caps', { id })).then(function (caps) {
     const list = Array.isArray(caps) ? caps : [];
     if (HU.topicSet && HU.topicSet.id === id) HU.topicSet.caps = list;
     render(true);
@@ -127,7 +127,7 @@ function hlTsOptionsRead(s) {
   const current = function () { return s === HU.topicSet && s.request === request && S.dialog?.kind === 'hlTopicSet'; };
   const draft = hlTsDraft(s);
   return Promise.resolve(hlSubscribe()).then(function () {
-    if (current()) return hlFetch('POST', '/api/topics/' + s.id + '/options', draft);
+    if (current()) return hlFetch('POST', webApiPath('/api/topics/:id/options', { id: s.id }), draft);
   }).then(function (groups) {
     if (!current()) return;
     const next = groups.map(function (group) {
@@ -788,7 +788,7 @@ function hlOverviewCommitSummary(expectedVersion) {
   edit.saving = true;
   render(true);
   const body = expectedVersion !== undefined ? { text: text, expectedVersion: expectedVersion } : { text: text };
-  return hlFetch('PUT', '/api/topics/' + encodeURIComponent(id) + '/summary', body).then(function (r) {
+  return hlFetch('PUT', webApiPath('/api/topics/:id/summary', { id }), body).then(function (r) {
     if (HU.overviewSummaryEdit === edit) HU.overviewSummaryEdit = null;
     return hlAboutRead(id).then(function () { if (r && r.warning) toast(r.warning, null, 'warn'); });
   }, function (err) {
@@ -838,12 +838,12 @@ A.hlOverviewAddDir = function () {
   const id = HL.topic?.id; if (!id) return;
   return hlDirPick(tc('hl.overview.addDir'), function (path) {
     if (HL.topic?.id !== id) return;
-    return hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs', { path: path }).then(function () { return hlAboutRead(id); }, hlFail);
+    return hlFetch('POST', webApiPath('/api/topics/:id/refs', { id }), { path: path }).then(function () { return hlAboutRead(id); }, hlFail);
   });
 };
 A.hlOverviewRemoveDir = function (d) {
   const id = HL.topic?.id; if (!id || !d.path) return;
-  hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs/remove', { path: d.path }).then(function () { return hlAboutRead(id); }, hlFail);
+  hlFetch('POST', webApiPath('/api/topics/:id/refs/remove', { id }), { path: d.path }).then(function () { return hlAboutRead(id); }, hlFail);
 };
 A.hlOverviewAddRef = async function () {
   const id = HL.topic?.id; if (!id) return;
@@ -865,13 +865,13 @@ A.hlOverviewAddRef = async function () {
     on: function () {
       const topicId = val('hl-ov-ref-topic'); if (!topicId) return false;
       const note = val('hl-ov-ref-note');
-      return hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs', { topicId: topicId, ...(note ? { note: note } : {}) }).then(function () { return hlAboutRead(id); });
+      return hlFetch('POST', webApiPath('/api/topics/:id/refs', { id }), { topicId: topicId, ...(note ? { note: note } : {}) }).then(function () { return hlAboutRead(id); });
     },
   });
 };
 A.hlOverviewRemoveRef = function (d) {
   const id = HL.topic?.id; if (!id || !d.id) return;
-  hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/refs/remove', { topicId: d.id }).then(function () { return hlAboutRead(id); }, hlFail);
+  hlFetch('POST', webApiPath('/api/topics/:id/refs/remove', { id }), { topicId: d.id }).then(function () { return hlAboutRead(id); }, hlFail);
 };
 /* What a topic uses: its own word, or (taken back) whatever the topic above or the default says. */
 function hlCapTargetId() { return S.dialog?.kind === 'hlTopicSet' && HU.topicSet?.id ? HU.topicSet.id : HL.topic?.id; }
@@ -882,7 +882,7 @@ function hlCapToggle(cap) {
   const id = hlCapTargetId(); if (!id) return;
   const c = hlTopicSetCaps(id).find(function (x) { return x.id === cap; });
   if (c && !c.blockedByPlugin) {
-    return hlFetch('PUT', '/api/topics/' + encodeURIComponent(id) + '/caps', { id: c.id, on: !c.on }).then(function () { return hlCapRefresh(id); }, hlFail);
+    return hlFetch('PUT', webApiPath('/api/topics/:id/caps', { id }), { id: c.id, on: !c.on }).then(function () { return hlCapRefresh(id); }, hlFail);
   }
 }
 A.hlCapToggle = function (d) { return hlCapToggle(d.id); };
@@ -890,7 +890,7 @@ A.hlCapReset = function () {
   const id = hlCapTargetId(); if (!id) return;
   const ids = VM.hlTopicConfig(id).resetIds;
   if (!ids.length) return;
-  return hlFetch('PUT', '/api/topics/' + encodeURIComponent(id) + '/caps', { ids: ids, on: null }).then(function () { return hlCapRefresh(id); }, hlFail);
+  return hlFetch('PUT', webApiPath('/api/topics/:id/caps', { id }), { ids: ids, on: null }).then(function () { return hlCapRefresh(id); }, hlFail);
 };
 A.hlTagAdd = function (d) {
   const id = HL.topic?.id; if (!id) return false;

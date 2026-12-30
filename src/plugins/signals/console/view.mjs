@@ -1,14 +1,11 @@
 export default function (ui) {
   const t = ui.t;
-  const endpoint = (op) => '/api/plugins/signals/' + op;
-  const signals = (id) => '/api/topics/' + encodeURIComponent(id) + '/signals';
   const stateFor = (topicId) => ui.pluginState(topicId);
   const name = (id) => ui.members().find((member) => member.id === id)?.name ?? id;
   const candidates = (topicId) => ui.members().filter((member) => member.enabled && member.kind === 'agent' && (!topicId || ui.topicWorksHere(topicId, member)));
   const topicOptions = (except) => ui.topicCatalog().filter((topic) => topic.id !== except && ui.hostsWork(topic))
     .map((topic) => [topic.id, ui.topicPath(topic.id).map((step) => step.title).join(' › ')]);
 
-  const notesPath = (topicId) => '/api/topics/' + encodeURIComponent(topicId) + '/annotations';
   let noteTarget, noteRead;
 
   function updateNotes() {
@@ -53,7 +50,7 @@ export default function (ui) {
       queued = [];
       let result;
       try {
-        const { cards } = await ui.request('GET', '/api/annotations?' + query, undefined, signal);
+        const { cards } = await ui.request('GET', ui.apiPath('/api/annotations', null, query), undefined, signal);
         let next = cards.filter((card) => card.kind === 'comment' && !card.locator);
         for (const change of queued) {
           const applied = applyNoteChange(next, change);
@@ -182,8 +179,8 @@ export default function (ui) {
       on: () => {
         const target = ui.val('signals-source-topic');
         return ui.save(moving
-          ? ui.request('PATCH', endpoint('sources/' + encodeURIComponent(source)), { topicId: target })
-          : ui.request('POST', signals(target || inboxId) + '/sources', { url: ui.val('signals-source-url'), name: ui.val('signals-source-name') }));
+          ? ui.request('PATCH', ui.apiPath('/api/plugins/signals/sources/:source', { source }), { topicId: target })
+          : ui.request('POST', ui.apiPath('/api/topics/:id/signals/sources', { id: target || inboxId }), { url: ui.val('signals-source-url'), name: ui.val('signals-source-name') }));
       },
     });
   }
@@ -256,7 +253,7 @@ export default function (ui) {
         state.reading = request;
         ui.render('workbench');
         try {
-          const { doc, topicId: owner } = await ui.request('POST', endpoint('read'), { id: topicId, item, mode: refresh ? 'refresh' : 'expand' });
+          const { doc, topicId: owner } = await ui.request('POST', '/api/plugins/signals/read', { id: topicId, item, mode: refresh ? 'refresh' : 'expand' });
           if (ui.topic()?.id !== here || state.selected !== item || state.tab !== 'items' || state.reading !== request) return;
           if (owner === here) {
             state.full = { item, doc };
@@ -278,14 +275,14 @@ export default function (ui) {
       async openOriginal({ item, topicId }) {
         const here = ui.topic().id;
         try {
-          const { resource } = await ui.request('POST', endpoint('archive'), { id: topicId, item });
+          const { resource } = await ui.request('POST', '/api/plugins/signals/archive', { id: topicId, item });
           // The download can outlast the reader's interest: open it only where it was asked for.
           if (ui.topic()?.id === here && stateFor(here).selected === item) return ui.documents.openSource(here, { resource });
         } catch (error) { ui.fail(error); }
       },
       async directDiscuss({ item, topicId }) {
         try {
-          const result = await ui.request('POST', endpoint('direct-discuss'), { id: topicId, item });
+          const result = await ui.request('POST', '/api/plugins/signals/direct-discuss', { id: topicId, item });
           return ui.openTopic(result.topicId, { after() {
             ui.openMainView(result.topicId, 'chat');
             ui.composeQuote({ ...result.reference, topicId: result.topicId });
@@ -309,7 +306,7 @@ export default function (ui) {
           members, none: t('inheritMember') }],
           on: () => {
             const value = ui.val('signals-member');
-            return ui.save(ui.request('POST', signals(topicId) + '/digest', { member: value }));
+            return ui.save(ui.request('POST', ui.apiPath('/api/topics/:id/signals/digest', { id: topicId }), { member: value }));
           },
         });
       },
@@ -318,10 +315,9 @@ export default function (ui) {
       },
       editNote({ item, topicId, inboxId, resource, note, entryId, text }) {
         async function save(body) {
-          const path = notesPath(inboxId);
-          if (note) return ui.request('PATCH', path + '/' + encodeURIComponent(note) + '/entries/' + encodeURIComponent(entryId), { body });
-          const address = resource ?? (await ui.request('POST', endpoint('read'), { id: topicId, item, mode: 'preview' })).resource;
-          return ui.request('POST', path, { resource: address, body, kind: 'comment' });
+          if (note) return ui.request('PATCH', ui.apiPath('/api/topics/:id/annotations/:note/entries/:entryId', { id: inboxId, note, entryId }), { body });
+          const address = resource ?? (await ui.request('POST', '/api/plugins/signals/read', { id: topicId, item, mode: 'preview' })).resource;
+          return ui.request('POST', ui.apiPath('/api/topics/:id/annotations', { id: inboxId }), { resource: address, body, kind: 'comment' });
         }
         ui.dialog({ title: t(note ? 'editNote' : 'addNote'), ok: ui.tc('common.save'),
           fields: [{ id: 'signals-note-text', label: t('notes'), area: true, rows: 6, req: true, value: text || '' }],
@@ -332,15 +328,15 @@ export default function (ui) {
         });
       },
       removeNote({ inboxId, note }) {
-        return ui.request('DELETE', notesPath(inboxId) + '/' + encodeURIComponent(note)).catch(ui.fail);
+        return ui.request('DELETE', ui.apiPath('/api/topics/:id/annotations/:note', { id: inboxId, note })).catch(ui.fail);
       },
       refresh({ allTopics }) {
-        return ui.request('POST', endpoint('refresh'), allTopics ? {} : { id: ui.topic().id }).catch(ui.fail);
+        return ui.request('POST', '/api/plugins/signals/refresh', allTopics ? {} : { id: ui.topic().id }).catch(ui.fail);
       },
       addSource({ inboxId }) { editSource(inboxId, undefined, inboxId); },
       moveSource({ inboxId, id, topicId }) { editSource(inboxId, id, topicId); },
       removeSource({ id, topicId }) {
-        return ui.request('DELETE', signals(topicId) + '/sources/' + encodeURIComponent(id)).catch(ui.fail);
+        return ui.request('DELETE', ui.apiPath('/api/topics/:id/signals/sources/:source', { id: topicId, source: id })).catch(ui.fail);
       },
     },
   };

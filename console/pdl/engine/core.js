@@ -16,7 +16,7 @@ function h(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c
    各层加载时只登记（组件、声明、动作、视图模型），不读数据；入口等所有脚本按序执行完后调用 pdlStart，按阶段跑：
    data 应用从接口读数据 → early 应用里依赖数据的初始化（PDL 之前的那些模块）→ pdl 插件的 PDL 片段 → doc 主题文档（当前主题、升级）→
    late 依赖主题文档的初始化（工作台的各个面板）→ boot 打开第一屏。返回 Promise 的函数要等它完成才进下一阶段。同一阶段里按登记的先后跑（就是脚本的加载顺序：engine → platform → library → theme → app） */
-const START = { theme: [], data: [], early: [], pdl: [], doc: [], late: [], boot: [] };   /* theme 最先：主题包读完之前别的阶段都不开始（界面、配色、文案都来自主题） */
+const START = { platform: [], theme: [], data: [], early: [], pdl: [], doc: [], late: [], boot: [] };   /* platform 最先（跨端共享编码器），theme 随后：主题包读完之前别的阶段都不开始（界面、配色、文案都来自主题） */
 /* 只有首屏依赖的任务标 required。辅助任务单独报错，同阶段的其他任务仍按登记顺序启动。 */
 function onStart(phase, fn, { required = false } = {}) {
   START[phase].push(function () {

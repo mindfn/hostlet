@@ -42,7 +42,7 @@ function hlStartComposerTopic(raw, ready, from) {
       await hlSaveDraftDirectories(made.id, directories);
     }
     if (from && content.trim() && !made.relayed) {
-      await hlFetch('POST', '/api/topics/' + encodeURIComponent(made.id) + '/relay', {
+      await hlFetch('POST', webApiPath('/api/topics/:id/relay', { id: made.id }), {
         fromTopic: from.topic, fromThread: from.thread, content: hlSerializeTopicMarks(content.trim(), null, false),
       });
       made.relayed = true;
@@ -61,7 +61,7 @@ function hlStartComposerTopic(raw, ready, from) {
   }).catch(hlFail);
 }
 /* The composer's one button stops every turn that runs in this topic. */
-A.stop = function () { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/stop').catch(hlFail); };
+A.stop = function () { const t = HL.topic; if (t) hlFetch('POST', webApiPath('/api/topics/:id/stop', { id: t.id })).catch(hlFail); };
 /* There is one composer and one draft per channel. Selecting a reply or quote only sets the delivery target. */
 function hlIsComposer(id) { return id === HL_COMPOSE_INPUT; }
 function hlComposerDraft() { return HL.topic; }
@@ -278,14 +278,13 @@ A.hlComposerToggleLocal = function () {
   render(true);
 };
 async function hlSaveDraftDirectories(topicId, directories) {
-  const path = '/api/topics/' + encodeURIComponent(topicId);
-  const read = function () { return hlFetch('GET', path); };
+  const read = function () { return hlFetch('GET', webApiPath('/api/topics/:id', { id: topicId })); };
   let topic = await read();
   for (const directory of directories) {
     const has = function (record) { return record.refs.some(function (ref) { return ref.path === directory; }); };
     if (has(topic)) continue;
     try {
-      topic = await hlFetch('POST', path + '/refs', { path: directory });
+      topic = await hlFetch('POST', webApiPath('/api/topics/:id/refs', { id: topicId }), { path: directory });
     } catch (error) {
       /* A second page can add the same directory between the read and the write. */
       topic = await read();
@@ -295,10 +294,9 @@ async function hlSaveDraftDirectories(topicId, directories) {
 }
 async function hlSendDraftPayload(topicId, body, revision, directories) {
   if (directories.length) await hlSaveDraftDirectories(topicId, directories);
-  const path = '/api/topics/' + encodeURIComponent(topicId);
-  if (body.content || body.attachments?.length) return hlFetch('POST', path + '/messages', { ...body, draftRevision: revision });
+  if (body.content || body.attachments?.length) return hlFetch('POST', webApiPath('/api/topics/:id/messages', { id: topicId }), { ...body, draftRevision: revision });
   if (revision === undefined) return {};
-  const draft = await hlFetch('PUT', path + '/draft', { revision: revision });
+  const draft = await hlFetch('PUT', webApiPath('/api/topics/:id/draft', { id: topicId }), { revision: revision });
   return draft.conflict ? {} : { draft: draft };
 }
 function hlDraftAttachmentPaths(attachments, text) {
@@ -626,7 +624,7 @@ function hlAddDraftAttachment(topicOrId, input, attachment) {
         hlAddDraftAttachment(topicId, input, attachment);
         return;
       }
-      const latest = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topicId) + '/draft');
+      const latest = await hlFetch('GET', webApiPath('/api/topics/:id/draft', { id: topicId }));
       if (hlTopicSending(topicId)) {
         hlAddDraftAttachment(topicId, input, attachment);
         return;
@@ -637,7 +635,7 @@ function hlAddDraftAttachment(topicOrId, input, attachment) {
       const quote = !replyTo && latest?.quote && !HL_DELETED.has(latest.quote) ? latest.quote : null;
       const refs = Array.isArray(latest?.refs) ? latest.refs.slice() : [];
       hlStageDraftAttachments(topicId, [attachment], revision + 1);
-      const saved = await hlFetch('PUT', '/api/topics/' + encodeURIComponent(topicId) + '/draft', {
+      const saved = await hlFetch('PUT', webApiPath('/api/topics/:id/draft', { id: topicId }), {
         revision: revision, text: nextText, replyTo: replyTo, quote: quote, refs: refs,
       });
       if (!saved?.conflict) {
@@ -676,12 +674,11 @@ async function hlReadDraftFile(source) {
   throw new Error(tc('hl.common.fileUnreadable', name));
 }
 async function hlStoreDraftFile(topicId, source) {
-  const path = '/api/topics/' + encodeURIComponent(topicId) + '/attachments';
   const original = source.url || source.path;
   const knownTopic = source.paste && hlTopic(topicId);
   if (original && !webAway(topicId)) {
     try {
-      return await hlFetch('POST', path + '/reference', { source: original });
+      return await hlFetch('POST', webApiPath('/api/topics/:id/attachments/reference', { id: topicId }), { source: original });
     } catch (error) {
       if (!source.file || ![403, 404].includes(error.status)) throw error;
     }
@@ -691,7 +688,7 @@ async function hlStoreDraftFile(topicId, source) {
     const target = hlTopic(topicId);
     if (!target || target.deletedAt != null || target.archivedAt != null) return;
   }
-  return hlRequest('POST', path + '?name=' + encodeURIComponent(name),
+  return hlRequest('POST', webApiPath('/api/topics/:id/attachments', { id: topicId }, { name }),
     { headers: { 'content-type': 'application/octet-stream' }, body: bytes });
 }
 async function hlAddComposerFiles(input, sources) {
@@ -996,7 +993,7 @@ function hlDropDeletedDraftTarget(topicOrId) {
     }
     if (initialSlot && !initialSlot.replyTo && !initialSlot.quote) return;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const latest = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topicId) + '/draft');
+      const latest = await hlFetch('GET', webApiPath('/api/topics/:id/draft', { id: topicId }));
       const hasReply = Boolean(latest?.replyTo && (HL_DELETED.has(latest.replyTo) || (clearedReply && latest.replyTo === clearedReply)));
       const hasQuote = Boolean(!latest?.replyTo && latest?.quote && (HL_DELETED.has(latest.quote) || (clearedQuote && latest.quote === clearedQuote)));
       if (!hasReply && !hasQuote) return;
@@ -1005,7 +1002,7 @@ function hlDropDeletedDraftTarget(topicOrId) {
       const replyTo = hasReply ? null : (latest?.replyTo || null);
       const quote = hasQuote ? null : (!replyTo && latest?.quote ? latest.quote : null);
       const refs = Array.isArray(latest?.refs) ? latest.refs.slice() : [];
-      const saved = await hlFetch('PUT', '/api/topics/' + encodeURIComponent(topicId) + '/draft', {
+      const saved = await hlFetch('PUT', webApiPath('/api/topics/:id/draft', { id: topicId }), {
         revision: revision, text: text, replyTo: replyTo, quote: quote, refs: refs,
       });
       if (!saved?.conflict) {
@@ -1086,7 +1083,7 @@ A.hlMsgDelete = function (d) {
   const warn = typeof hlPartDeleteWarning === 'function' ? hlPartDeleteWarning(m) : '';
   if (warn) text += (S.lang === 'en' ? ' ' : '') + warn;
   dialog({ title: tc('hl.msg.delConfirmTitle'), text: text, ok: tc('hl.common.delete'), danger: true, on: function () {
-    return hlFetch('DELETE', '/api/messages/' + m.id).then(hlMsgRemoved);
+    return hlFetch('DELETE', webApiPath('/api/messages/:id', { id: m.id })).then(hlMsgRemoved);
   } });
 };
 let HL_JUMP_TOKEN = 0, HL_JUMP = null;

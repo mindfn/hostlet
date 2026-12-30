@@ -22,13 +22,13 @@ async function hlJumpToMessage(t, mid, opts) {
   const signal = job.controller.signal;
   try {
     const view = t.chatView || 'floors';
-    const path = '/api/topics/' + encodeURIComponent(t.id), locate = function () { return hlFetch('GET', path + '/messages/' + encodeURIComponent(mid) + '/locate', undefined, signal); };
+    const locate = function () { return hlFetch('GET', webApiPath('/api/topics/:id/messages/:mid/locate', { id: t.id, mid }), undefined, signal); };
     let message = hlMessageIn(t, mid);
     if (!message || (view === 'floors' && message.thread && !message.threadDeleted && !hlMessageIn(t, message.thread))) {
       let loc = await locate();
       if (!hlJumpCurrent(job)) return;
       if (loc.status === 'live' && !hlMessageIn(t, mid)) {
-        const state = await hlFetch('GET', path + '/state', undefined, signal);
+        const state = await hlFetch('GET', webApiPath('/api/topics/:id/state', { id: t.id }), undefined, signal);
         if (!hlJumpCurrent(job)) return;
         const live = state.live.find(function (turn) { return turn.messageId === mid; });
         if (!hlMessageIn(t, mid) && !HL_DELETED.has(mid)) {
@@ -52,7 +52,7 @@ async function hlJumpToMessage(t, mid, opts) {
           hlMergeMessageRange(t, history, from);
         }
         if (view === 'floors' && !hlMessageIn(t, mid) && loc.seq != null) {
-          const page = await hlFetch('GET', path + '/messages?thread=' + encodeURIComponent(mid) + '&limit=20&summary=true', undefined, signal);
+          const page = await hlFetch('GET', webApiPath('/api/topics/:id/messages', { id: t.id }, { thread: mid, limit: 20, summary: true }), undefined, signal);
           if (!hlJumpCurrent(job)) return;
           hlMergeMessageRange(t, page, t.before ?? from);
         }

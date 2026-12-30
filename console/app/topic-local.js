@@ -35,7 +35,7 @@ function hlTopicLocal(id = HL.topic?.id) {
 function hlTopicLocalTitle(id) { return hlTopicLocal(id)?.snapshot.spec?.title || tc('hl.topicLocal.title'); }
 function hlTopicLocalReady(id) { return !!hlTopicLocal(id)?.view; }
 function hlTopicLocalRead(id, signal, history = false) {
-  return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/view' + (history ? '?history=true' : ''), undefined, signal);
+  return hlFetch('GET', webApiPath('/api/topics/:id/view', { id }, history ? { history: true } : undefined), undefined, signal);
 }
 
 function topicViewPublic(act) {
@@ -119,7 +119,7 @@ function topicViewCompile(id, spec) {
       if (typeof node.src !== 'string' || !HL_TOPIC_FRAME_PATH.test(node.src) || node.on || node.message) {
         throw new Error(tc('hl.topicLocal.frameFilesOnly'));
       }
-      out.src = '/api/topics/' + encodeURIComponent(id) + '/view/files/' + encodeURIComponent(node.src);
+      out.src = webApiPath('/api/topics/:id/view/files/:path', { id, path: node.src });
       frames.add(out.src);
     }
     return out;
@@ -273,7 +273,7 @@ A.hlTopicViewUndo = async function () {
     });
     if (!candidate) return toast(tc('hl.topicLocal.noValidHistory'));
     if (HL.topic !== topic) return;
-    const result = await hlFetch('POST', '/api/topics/' + encodeURIComponent(topic.id) + '/view/undo',
+    const result = await hlFetch('POST', webApiPath('/api/topics/:id/view/undo', { id: topic.id }),
       { revision: candidate.revision, expect: past.viewRevision });
     if (result.error) throw new Error(result.error.file + ' · ' + result.error.message);
     hlTopicLocalApply(topic, result);

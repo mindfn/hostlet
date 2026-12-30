@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  address, array, errorText, HttpError, ljoin, ltext, object, OWNER_ID, readJson, visibleTo, writeDocuments,
+  address, apiPath, array, errorText, HttpError, ljoin, ltext, object, OWNER_ID, readJson, visibleTo, writeDocuments,
 } from 'hostlet/sdk';
 import type {
   Ctx, Home, Member, MemberHealthAttempt as Attempt, MemberHealthIssue as Issue,
@@ -8,7 +8,6 @@ import type {
 } from 'hostlet/sdk';
 
 const healthId = 'member-health';
-const api = '/api/' + healthId;
 const noticePrefix = healthId + ':';
 const string = { type: 'string' } as const;
 const boolean = { type: 'boolean' } as const;
@@ -329,8 +328,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
     const groupKey = noticePrefix + memberId;
     const shown = active.filter(({ ref }) => visible(ref));
     const allAttempts = shown.map(({ ref }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
-    const base = api + '/' + encodeURIComponent(memberId);
-    const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
+    const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: apiPath('/api/member-health/:memberId/pause', { memberId }), body, danger: true, confirm: {
       title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
       text: text('pauseText'), textI18n: msg('pauseText'),
     } });
@@ -345,7 +343,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
         { name: 'to', label: text('handoffTo'), labelI18n: msg('handoffTo'), options: candidates },
         { name: 'pause', label: text('handoffPause', { member: member.name }), labelI18n: msg('handoffPause', { member: member.name }), check: true },
       ];
-      return [{ ...label(labelKey), method: 'POST', path: base + '/handoff', body, confirm: {
+      return [{ ...label(labelKey), method: 'POST', path: apiPath('/api/member-health/:memberId/handoff', { memberId }), body, confirm: {
         title: text('handoffTitle', { member: member.name }), titleI18n: msg('handoffTitle', { member: member.name }),
         text: text(textKey), textI18n: msg(textKey), ok: text('handoffOk'), okI18n: msg('handoffOk'), fields,
       } }];
@@ -354,7 +352,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
     const groupActions: NoticeAction[] | undefined = shown.length > 1 ? [
       pause(shown[0]!.member, all),
       ...handoff(shown[0]!.member, shown, all, 'handoffAll', 'handoffAllText'),
-      { ...label('restartAll'), method: 'POST', path: base + '/retry', body: all },
+      { ...label('restartAll'), method: 'POST', path: apiPath('/api/member-health/:memberId/retry', { memberId }), body: all },
     ] : undefined;
     const desiredKeys = new Set<string>();
     for (const item of shown) {
@@ -372,7 +370,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
       const actions: NoticeAction[] = [
         pause(member, all),
         ...handoff(member, [item], { ...itemBody, current: allAttempts }, 'handoff', 'handoffText'),
-        { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
+        { ...label('restart'), method: 'POST', path: apiPath('/api/member-health/:memberId/retry', { memberId }), body: itemBody },
       ];
       const group: NoticeGroup = {
         key: groupKey,
@@ -473,7 +471,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
   ctx.effect(entry.group('member_health', '处理成员的回合失败'));
   ctx.effect(entry.op({
     name: 'member_health.pause', about: '确认后在所有主题停用该成员。',
-    input: batchInput, http: ['POST', api + '/:memberId/pause'],
+    input: batchInput, http: ['POST', '/api/member-health/:memberId/pause'],
     run: ({ memberId, attempts }) => {
       requireCurrentAttempts(memberId, attempts);
       return pauseMember(memberId, attempts);
@@ -481,7 +479,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
   }));
   ctx.effect(entry.op({
     name: 'member_health.retry', about: '按机主看到的尝试编号原位重试，报告开始、排队与跳过。',
-    input: batchInput, http: ['POST', api + '/:memberId/retry'],
+    input: batchInput, http: ['POST', '/api/member-health/:memberId/retry'],
     run: ({ memberId, attempts }) => {
       const started: string[] = [], queued: string[] = [], skipped: { replyId: string; reason: string }[] = [];
       for (const attempt of new Map(attempts.map((one) => [one.replyId, one])).values()) {
@@ -545,7 +543,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
   ctx.effect(entry.op({
     name: 'member_health.handoff', about: '把失败回合对应的原楼任务批量交给另一位可接手的成员。',
     input: handoffInput,
-    http: ['POST', api + '/:memberId/handoff'],
+    http: ['POST', '/api/member-health/:memberId/handoff'],
     run({ memberId, attempts, current, to, pause }) {
       const unique = [...new Map(attempts.map((one) => [one.replyId, one])).values()];
       if (pause) {

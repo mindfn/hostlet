@@ -69,12 +69,15 @@ test('built-in plugin imports stay outside host internals and other built-in pac
 
 test('the core, the runtime and the SDK import neither plugins nor the console', () => {
   const console = resolve(source, '../console');
-  /** One grammar for mentions, read by the host and in the browser: it holds no page and no state. */
-  const shared = join(console, 'sdk-browser', 'mentions.mjs');
+  /** Shared browser/host syntax modules under console/sdk-browser: they hold no page and no state. */
+  const shared = new Set([
+    join(console, 'sdk-browser', 'mentions.mjs'),
+    join(console, 'sdk-browser', 'api-path.mjs'),
+  ]);
   const violations = ['core', 'runtime', 'sdk'].flatMap((area) => globSync('**/*.ts', { cwd: join(source, area) }).flatMap((path) => {
     const file = join(source, area, path);
     return localImports(file)
-      .filter(({ target }) => target !== shared && [join(source, 'plugins'), console].some((dir) => target.startsWith(dir + sep)))
+      .filter(({ target }) => !shared.has(target) && [join(source, 'plugins'), console].some((dir) => target.startsWith(dir + sep)))
       .map(({ specifier, line }) => `${relative(source, file)}:${line} imports ${specifier}`);
   }));
   assert.deepEqual(violations, []);

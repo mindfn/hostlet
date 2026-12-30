@@ -117,14 +117,14 @@ A.hlForwardMessages = async function () {
     const targets = (f?.targets || []).filter(function (x) { return pool.has(x); });
     if (!targets.length) { dlgError(tc('hl.select.needRecipient')); return false; }
     const note = f ? f.note : val('hl-forward-note', true);
-    return hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/relay', { fromTopic: t.id, messageIds: ids, content: note, targets: targets }).then(function () {
+    return hlFetch('POST', webApiPath('/api/topics/:id/relay', { id }), { fromTopic: t.id, messageIds: ids, content: note, targets: targets }).then(function () {
       HU.forward = null;
       toast(tc('hl.select.sent', ids.length));
       if (HL.topic === t && t.selection === selection) A.hlSelectDone();
     });
   } });
 };
-function hlPatch(id, body) { return hlFetch('PATCH', '/api/topics/' + encodeURIComponent(id), body); }
+function hlPatch(id, body) { return hlFetch('PATCH', webApiPath('/api/topics/:id', { id }), body); }
 /* Topic actions come from the page head (the open topic) or from a row's menu in the side list (that row's topic). */
 function hlTid(d) { return (d && d.id) || (HL.topic && HL.topic.id); }
 /* A sub-topic of any topic, from its menu: it is made under that topic and the way down to it opens in the side tree. */
@@ -182,7 +182,7 @@ A.hlMoveTo = function (d) {
   if (!p || t?.id !== p.topic || p.pending) return;
   const [id, ...ids] = p.ids;
   p.pending = true;
-  return hlFetch('POST', '/api/messages/' + id + '/move', { replyTo: d.thread || null, ids }).then(function (moved) {
+  return hlFetch('POST', webApiPath('/api/messages/:id/move', { id }), { replyTo: d.thread || null, ids }).then(function (moved) {
     if (HL.topic !== t) return;
     moved.forEach((message) => hlUpdateMessage(t, message));
     hlSyncChanged(t); hlStreamMarkDirty();
@@ -207,14 +207,14 @@ A.hlRename = function (d) {
   if (HL.topic?.id === id) inlineEditOpen('topic-head:' + id);
 };
 /* Archiving and deleting ask nothing: both are undone from the archive and the trash. */
-A.hlArchive = function (d) { return hlFetch('POST', '/api/topics/' + encodeURIComponent(hlTid(d)) + '/archive').catch(hlFail); };
-A.hlUnarchive = function (d) { return hlFetch('POST', '/api/topics/' + encodeURIComponent(hlTid(d)) + '/unarchive').catch(hlFail); };
+A.hlArchive = function (d) { return hlFetch('POST', webApiPath('/api/topics/:id/archive', { id: hlTid(d) })).catch(hlFail); };
+A.hlUnarchive = function (d) { return hlFetch('POST', webApiPath('/api/topics/:id/unarchive', { id: hlTid(d) })).catch(hlFail); };
 A.hlDelete = function (d) {
   const id = hlTid(d);
   const inSubtree = function (which) { return hlTopicPath(which).some(function (topic) { return topic.id === id; }); };
   const open = HL.topic?.id;
   const selected = open && inSubtree(open);
-  return hlFetch('DELETE', '/api/topics/' + encodeURIComponent(id)).then(function () {
+  return hlFetch('DELETE', webApiPath('/api/topics/:id', { id })).then(function () {
     if (!selected || HL.topic?.id !== open) return;
     HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; HU.composeLocal = false;
     return hlNavQuery({ view: 'recent' }).then(function (data) {

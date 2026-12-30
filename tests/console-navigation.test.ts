@@ -7,6 +7,7 @@ import ts from 'typescript';
 import { CORE_I18N_PACKS } from '../src/core/i18n.ts';
 import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
+import { apiPath as sharedApiPath } from '../console/sdk-browser/api-path.mjs';
 
 const read = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url), 'utf8');
 const readPlugin = (path: string) => readFileSync(new URL('../src/plugins/' + path, import.meta.url), 'utf8');
@@ -33,6 +34,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
   const location = { hash: '', origin: 'http://localhost:4170' };
   const context = createContext({
     mentionSyntax,
+    sharedApiPath,
     pdl, themeI18n, location, navigator: { platform: 'MacIntel' }, AbortController, AbortSignal, URL, URLSearchParams, TextEncoder, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
     EventTarget, CustomEvent, MessageChannel,
     CSS: { escape: (s: string) => String(s).replace(/([^\w-])/g, '\\$1') },
@@ -68,6 +70,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
     run(`globalThis.__paintPlugins = () => RENDER_AFTER.slice(${pluginRenderStart}, ${Number(run('RENDER_AFTER.length'))}).forEach((fn) => fn(true));`);
   }
   run('hlMentionSyntax = mentionSyntax;');
+  run('webSetApiPath(sharedApiPath);');
   run('Object.keys(themeI18n).forEach((l) => defineI18n(l, themeI18n[l]));');
   load('pdl/library/registry.js', 'pdl/library/fold.js');
   if (withTopicViews) {
@@ -11200,6 +11203,7 @@ test('sessions execution section collapses into one button and runs search and I
       openMenu: (items: unknown) => { S.menu = { items }; menuAnchorCalls++; },
       pickDirectory: (_title: string, cb: (p: string) => void) => cb('/picked/dir'),
       resource: views.resource,
+      apiPath: sharedApiPath,
       request: async (method: string, path: string, body?: unknown) => {
         requests.push({ method, path, body });
         const handler = replies[`${method} ${path}`];
@@ -11316,6 +11320,7 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         closePop: (name: string) => { delete S.popOn[name]; },
         clearPop: (name: string) => { delete S.popOn[name]; },
         resource: views.resource,
+        apiPath: sharedApiPath,
         request: async (method: string, path: string) => {
           calls.push({ method, path });
           if (method !== 'GET') return pending.promise;
@@ -11386,6 +11391,7 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
           closePop: (name: string) => { delete S.popOn[name]; },
           clearPop: (name: string) => { delete S.popOn[name]; },
           resource: views.resource,
+          apiPath: sharedApiPath,
           request: async (method: string, path: string, body?: Record<string, string>) => {
             if (method === 'GET') return view();
             const reply = Promise.withResolvers<unknown>();
@@ -11491,6 +11497,7 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         clearPop: (name: string) => { delete S.popOn[name]; },
         pickDirectory: (_title: string, cb: (p: string) => void) => { pickedCb = cb; },
         resource: sessionViewsFake().resource,
+        apiPath: sharedApiPath,
         request: async (method: string, path: string, body?: unknown) => {
           calls.push({ method, path, body });
           return { members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }], dirs: ['/d'] };
@@ -11694,7 +11701,7 @@ test('mounting the terminal workbench view checks hlView and opens the active to
     });
     const mount = (${factory});
     const mounted = mount({
-      shown: hlViewShown, io: hlIoOn, emit: ioSend, tc, fail: hlFail,
+      shown: hlViewShown, io: hlIoOn, emit: ioSend, tc, fail: hlFail, apiPath: webApiPath,
       render: () => render(true), drawSoon: () => hlDrawSoon(),
       dialogState: () => S.dialog, topic: () => HL.topic,
       effectiveMain: hlEffectiveMain, viewVisible: hlView,
@@ -11999,6 +12006,7 @@ test('usage search scopes only from its topic condition and ignores a response f
       identity: hlIdentity,
       topicById: hlTopic,
       search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
+      apiPath: webApiPath,
       request(method, path) {
         const query = Object.fromEntries(new URL(path, location.origin).searchParams);
         return new Promise(resolve => pending.push({ query, resolve }));
@@ -12130,6 +12138,7 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
         const shared = hlResource(name, spec, 'fts-tree');
         return Object.assign(Object.create(shared), { hold: (inUse) => shared.hold(typeof inUse === 'function' ? inUse : () => true) });
       },
+      apiPath: webApiPath,
       async request(method, path, body) {
         calls.push({ method, path, body });
         if (path === '/api/memory') return engineStatus();
@@ -14065,7 +14074,8 @@ test('remote webSelectFiles mounts in body, isolates synthetic click in web.js, 
     const location = { hash: '', origin: 'http://localhost:4170' };
     const bodyChildren: any[] = [];
     const ctx = createContext({
-      mentionSyntax, pdl, themeI18n, location, navigator: { platform: 'iPhone' }, AbortController, AbortSignal, URL, URLSearchParams, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
+      mentionSyntax,
+    sharedApiPath, pdl, themeI18n, location, navigator: { platform: 'iPhone' }, AbortController, AbortSignal, URL, URLSearchParams, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
       EventTarget, CustomEvent, MessageChannel,
       CSS: { escape: (s: string) => String(s).replace(/([^\w-])/g, '\\$1') },
       localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },

@@ -22,14 +22,14 @@ VM.hlTrash = function () {
 };
 function hlTrashItem(id) { return HL.trash.find(function (item) { return item.id === id; }); }
 A.hlTrashPreview = function (d) {
-  return hlFetch('GET', '/api/trash/' + d.id + '/preview').then(function (item) {
+  return hlFetch('GET', webApiPath('/api/trash/:id/preview', { id: d.id })).then(function (item) {
     if (S.route !== 'trash') return;
     item.messages.forEach(function (message) { message.byline = message.who + ' · ' + hlMsgTime(message.createdAt); });
     dialog({ kind: 'hlTrashPreview', title: item.title, args: item });
   }, hlFail);
 };
 A.hlTrashRestore = function (d) {
-  return hlFetch('POST', '/api/trash/' + d.id + '/restore').then(function (result) {
+  return hlFetch('POST', webApiPath('/api/trash/:id/restore', { id: d.id })).then(function (result) {
     toast(result.movedToRoot ? tc('hl.trash.restoredRoot', result.reason) : tc('hl.trash.restored', result.topic.title));
   }, hlFail);
 };
@@ -37,7 +37,7 @@ A.hlTrashPurge = function (d) {
   const item = hlTrashItem(d.id);
   if (!item) return;
   dialog({ title: tc('hl.trash.purgeTitle', item.title), text: tc('hl.trash.purgeText'),
-    ok: tc('hl.trash.purgeOk'), danger: true, on: function () { return hlFetch('DELETE', '/api/trash/' + d.id); } });
+    ok: tc('hl.trash.purgeOk'), danger: true, on: function () { return hlFetch('DELETE', webApiPath('/api/trash/:id', { id: d.id })); } });
 };
 A.hlTrashEmpty = function () {
   dialog({ title: tc('hl.trash.emptyTitle'), text: tc('hl.trash.emptyText', HL.trash.length),

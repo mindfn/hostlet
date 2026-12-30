@@ -5,7 +5,7 @@ import { extname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { removePathSync } from '#platform';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
-import { elsewhere } from './address.ts';
+import { apiPath, elsewhere } from './address.ts';
 import { configOwnership } from './config.ts';
 import type { ConfigField } from './config-schema.ts';
 import { writeDocuments } from './documents.ts';
@@ -162,7 +162,7 @@ function profilePicture(png: string) {
 }
 
 function withPicture(member: MemberProfile, picture: Profile['picture']): Profile {
-  if (picture) member.avatarPath = `/api/members/${encodeURIComponent(member.id)}/avatar/${picture.file}`;
+  if (picture) member.avatarPath = apiPath('/api/members/:id/avatar/:file', { id: member.id, file: picture.file });
   return { member, picture };
 }
 
@@ -336,7 +336,7 @@ export function membersPlugin(home: Home): Plugin {
     ctx.on('config.changed', ({ scope }) => { if (scope === 'settings') ownerNow = undefined; });
     const owner = (): Owner => ownerNow ??= {
       name: config.get<string>('settings', 'owner.name'), handle: config.get<string>('settings', 'owner.handle'),
-      ...(picture && { avatarPath: '/api/owner/avatar/' + picture.file }),
+      ...(picture && { avatarPath: apiPath('/api/owner/avatar/:file', { file: picture.file }) }),
     };
     const people = (): Member[] => [{ id: OWNER_ID, kind: 'person', ...owner(), adapter: '', options: {}, enabled: true }];
     const get = (id: string): MemberProfile | undefined => plugins.get(id)?.profile.member ?? find(id)?.member ?? people().find((m) => m.id === id);

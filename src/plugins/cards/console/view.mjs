@@ -121,7 +121,7 @@ export default function (ui) {
     const exec = c.outcome || (items.length === 1 ? items[0].result : null);
     const pic = (o) => {
       if (!o.image) return null;
-      const src = '/api/cards/' + m.id + '/image/' + encodeURIComponent(o.id);
+      const src = ui.apiPath('/api/cards/:id/image/:optionId', { id: m.id, optionId: o.id });
       const name = o.image.split('/').pop();
       return [{ name, src, act: ui.key('pic'), args: { src, name } }];
     };
@@ -431,7 +431,7 @@ export default function (ui) {
     if (topicId) ui.touchMessage(topicId, mid, false);
     cardsSource?.touch({ attention: false });
     ui.render([]);
-    return ui.request('POST', '/api/cards/' + mid + '/answer', Object.assign({ rev: c.rev, ask: c.ask }, answer)).then((now) => {
+    return ui.request('POST', ui.apiPath('/api/cards/:id/answer', { id: mid }), Object.assign({ rev: c.rev, ask: c.ask }, answer)).then((now) => {
       const entry = follow[mid];
       if (entry) entry.accepted = true;
       const running = autoOpen[mid];

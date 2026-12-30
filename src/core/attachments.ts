@@ -2,6 +2,7 @@ import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, open
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openNoFollow, removePathSync } from '#platform';
+import { apiPath } from './address.ts';
 import { fileMime, HttpError } from './entry.ts';
 import type { TurnAttachment } from './types.ts';
 
@@ -67,7 +68,7 @@ export function attachmentLocation(topicId: string, dir: string, path: string): 
   if (!name) return;
   const original = originalOf(dir, name);
   const file = original ? (originalStat(original) && original) : byName(dir, files, name);
-  return { file, url: '/api/topics/' + encodeURIComponent(topicId) + '/attachments/' + encodeURIComponent(name) };
+  return { file, url: apiPath('/api/topics/:id/attachments/:name', { id: topicId, name }) };
 }
 
 export function attachmentInputPath(dir: string, path: string): string {

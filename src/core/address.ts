@@ -1,4 +1,6 @@
 import type { Lang } from './i18n.ts';
+export { apiPath } from '../../console/sdk-browser/api-path.mjs';
+export type { ApiPathParamValue, ApiPathParams, ApiPathQuery, ApiPathQueryScalar, ApiPathQueryValue } from '../../console/sdk-browser/api-path.mjs';
 
 /**
  * Everything that can be referred to has an address: the part after `#` in the console's address bar. Whoever

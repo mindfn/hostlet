@@ -143,7 +143,7 @@ export default function (ui) {
   });
 
   const noteList = ui.resource('notes', {
-    read: () => ui.request('GET', '/api/notes?scope=all'),
+    read: () => ui.request('GET', ui.apiPath('/api/notes', null, { scope: 'all' })),
   });
   noteList.hold('memory');
   noteList.on((items) => {
@@ -156,8 +156,7 @@ export default function (ui) {
     state.inspectLoading = true;
     state.inspectError = undefined;
     ui.render('view');
-    const qs = q ? '?q=' + encodeURIComponent(q) : '';
-    return ui.request('GET', '/api/memory/engines/fts-tree/inspect' + qs).then((data) => {
+    return ui.request('GET', ui.apiPath('/api/memory/engines/fts-tree/inspect', null, q ? { q } : undefined)).then((data) => {
       if (read !== inspectRead) return;
       state.inspectData = data;
       state.inspectLoading = false;
@@ -181,7 +180,7 @@ export default function (ui) {
     if (kinds.length) params.set('kinds', kinds.join(','));
     if (since.since) params.set('since', since.since);
     if (since.until) params.set('until', since.until);
-    const request = state.search = ui.request('GET', '/api/memory/search?' + params);
+    const request = state.search = ui.request('GET', ui.apiPath('/api/memory/search', null, params));
     return request.then((r) => {
       if (state.search === request) { state.found = r; ui.render('view'); }
     }, (error) => {
@@ -259,7 +258,8 @@ export default function (ui) {
         const body = { text, title: ui.val('hl-mem-title'), tags: ui.val('hl-mem-tags').split(/[，,]/).map((s) => s.trim()).filter(Boolean) };
         if (note) { body.state = ui.val('hl-mem-state'); body.baseVersion = note.version; }
         else if (ui.val('hl-mem-scope')) body.topicId = ui.val('hl-mem-scope');
-        return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then((r) => {
+        const path = note ? ui.apiPath('/api/notes/:id', { id: note.id }) : '/api/notes';
+        return ui.request(note ? 'PATCH' : 'POST', path, body).then((r) => {
           if (r.conflict) {
             throw new Error(t('noteConflict', r.note.version));   /* the stored note is pushed */
           }
@@ -271,7 +271,7 @@ export default function (ui) {
   actions.forget = (d) => {
     ui.dialog({
       title: t('noteDeleteTitle'), text: t('noteDeleteText'), ok: t('delete'), danger: true,
-      on: () => ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)),
+      on: () => ui.request('DELETE', ui.apiPath('/api/notes/:id', { id: d.id })),
     });
   };
 

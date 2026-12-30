@@ -127,7 +127,7 @@ A.hlPluginToggle = function (d, el) {
     const body = { action: off ? 'enable' : 'disable' };
     if (confirm) body.confirm = true;
     if (plan) body.plan = plan;
-    return hlFetch('POST', hlPluginPath(p.name) + '/switch', body);
+    return hlFetch('POST', webApiPath('/api/plugins/:name/switch', { name: p.name }), body);
   };
   const restore = function () { if (el) el.setAttribute('aria-checked', off ? 'false' : 'true'); };
   const askSwitch = function (error) {

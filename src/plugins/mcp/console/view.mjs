@@ -7,8 +7,8 @@ export default function (ui) {
     listId: 'hl-sec-mcp-sources',
     capPrefix: 'mcp:',
     resource: 'mcp.sources',
-    readPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/mcp/sources'; },
-    pickPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/mcp/conflict'; },
+    readPath(topicId) { return ui.apiPath('/api/topics/:id/mcp/sources', { id: topicId }); },
+    pickPath(topicId) { return ui.apiPath('/api/topics/:id/mcp/conflict', { id: topicId }); },
     normalize(raw) {
       return { warning: raw && raw.warning || '', items: raw && Array.isArray(raw.sources) ? raw.sources : [] };
     },
@@ -135,7 +135,7 @@ export default function (ui) {
     },
     hlMcpProbe(d) {
       state.probing = d.name; ui.render('page');
-      ui.request('POST', '/api/mcp/' + encodeURIComponent(d.name) + '/probe').then(function (r) { ui.toast(t('probeOk', r.tools.length)); }, ui.fail).then(function () { state.probing = ''; ui.render('page'); });   /* the tools found come back pushed */
+      ui.request('POST', ui.apiPath('/api/mcp/:name/probe', { name: d.name })).then(function (r) { ui.toast(t('probeOk', r.tools.length)); }, ui.fail).then(function () { state.probing = ''; ui.render('page'); });   /* the tools found come back pushed */
     },
     hlMcpTool(d) {
       const m = state.data || { host: [], external: [] }, isHost = d.k && d.k.indexOf('h:') === 0, serverName = (d.k || '').slice(2);
@@ -159,7 +159,7 @@ export default function (ui) {
       });
     },
     hlMcpRemove(d) {
-      ui.dialog({ title: t('delTitle', d.name), text: t('delText'), ok: ui.tc('hl.common.delete'), on: function () { return ui.save(ui.request('DELETE', '/api/mcp/' + d.name)); } });
+      ui.dialog({ title: t('delTitle', d.name), text: t('delText'), ok: ui.tc('hl.common.delete'), on: function () { return ui.save(ui.request('DELETE', ui.apiPath('/api/mcp/:name', { name: d.name }))); } });
     }
   };
   const inputs = {

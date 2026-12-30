@@ -1,6 +1,21 @@
 'use strict';
 const WEB_LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+/* Single cross-runtime API path builder, shared with the host and SDK via /sdk-browser/api-path.mjs.
+   Loaded during the `platform` start phase, before `theme` and first-screen data reads. */
+let webApiPathImpl = null;
+function webSetApiPath(fn) { webApiPathImpl = fn; }
+function webApiPath(pattern, params, query) {
+  if (!webApiPathImpl) throw new Error('apiPath encoder not loaded');
+  return webApiPathImpl(pattern, params, query);
+}
+if (typeof onStart === 'function') {
+  onStart('platform', function () {
+    if (webApiPathImpl) return;
+    return import('/sdk-browser/api-path.mjs').then(function (mod) { webApiPathImpl = mod.apiPath; });
+  }, { required: true });
+}
+
 /* The desktop shell's bridge (its preload): its pages are this machine's console, on hostlet://app. */
 function webDesktop() {
   return window.top === window && typeof window.hostletDesktop === 'object' && window.hostletDesktop ? window.hostletDesktop : null;
