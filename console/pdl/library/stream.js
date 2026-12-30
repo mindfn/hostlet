@@ -171,9 +171,29 @@ function streamRowIsMine(n) {
   const mid = n.dataset?.mid;
   return !!(mid && typeof ENGINE_PARTS !== 'undefined' && typeof ENGINE_PARTS.streamIsMine === 'function' && ENGINE_PARTS.streamIsMine(mid));
 }
-/* 楼层因新回复或活跃回合重排时，在 start 阶段（任何兄弟节点原地 patchEl 改高度与 placeKids 挪位之前）按旧视口几何选稳阅读锚点：
-   1) 已有旧楼插队跳到最底且非机主自己发消息时，松开 stick-end 追底、稳住当前底楼；
-   2) 非贴底时，若视口横跨被重排拆开的多个连续块，按重排前视口内可见跨度（同等优先未后移块）选锚点。 */
+function streamFloorMap(nodes) {
+  const map = new Map();
+  const lookup = typeof ENGINE_PARTS !== 'undefined' && typeof ENGINE_PARTS.streamFloorOf === 'function' ? ENGINE_PARTS.streamFloorOf : null;
+  let cur = null;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (!n || n.nodeType !== 1) continue;
+    const k = streamNodeKey(n);
+    if (!k) continue;
+    if (lookup) {
+      const fid = lookup(k);
+      if (fid) map.set(k, fid);
+    } else {
+      if (!n.hasAttribute('data-nested')) cur = k;
+      map.set(k, cur || k);
+    }
+  }
+  return map;
+}
+/* 楼层因新回复或活跃回合重排时，在 start 阶段（任何兄弟节点原地 patchEl 改高度与 placeKids 挪位之前）按楼的身份与旧视口几何选稳阅读锚点：
+   - 仅当“楼与楼之间”相对顺序变化时生效；同一底楼内并行回复先后落盘换序、或时间线视图不触发脱离追底；
+   1) 已有旧楼越过当前底楼插队跳到最底且非机主自己发消息时，松开 stick-end 追底、稳住当前底楼；
+   2) 非贴底时，若视口横跨被重排拆开的多个连续楼块，按重排前视口内可见跨度（同等优先未后移楼块）选锚点。 */
 function streamReorderAnchor(live, next, old) {
   const sc = live && live.closest && live.closest('#stream');
   if (!sc || !sc.isConnected || sc.closest('.layer-covered') || (JUMP_WAIT && JUMP_WAIT.stream === sc)) return null;
@@ -184,35 +204,59 @@ function streamReorderAnchor(live, next, old) {
   let idx = 0;
   for (let c = live.firstElementChild; c; c = c.nextElementSibling) liveIdx.set(c, idx++);
   const nextKids = Array.prototype.slice.call(next.childNodes);
+  const floorByKey = streamFloorMap(nextKids);
+  if (!floorByKey.size) return null;
   const kept = [];
   for (let i = 0; i < nextKids.length; i++) {
     const n = nextKids[i];
     const k = streamNodeKey(n), o = k ? old.get(k) : null;
-    if (o && liveIdx.has(o)) kept.push({ el: o, oldIdx: liveIdx.get(o), planIdx: i });
+    if (!o || !liveIdx.has(o)) continue;
+    const fid = floorByKey.get(k);
+    if (!fid) continue;
+    kept.push({ el: o, fid: fid, oldIdx: liveIdx.get(o), planIdx: i });
   }
   if (kept.length < 2) return null;
-  let ordered = true;
-  for (let i = 1; i < kept.length; i++) {
-    if (kept[i].oldIdx < kept[i - 1].oldIdx) { ordered = false; break; }
+  const floorOldPos = new Map(), floorNewOrder = [], floorNewSeen = new Set(), floorRows = new Map();
+  for (let i = 0; i < kept.length; i++) {
+    const item = kept[i];
+    const prevPos = floorOldPos.get(item.fid);
+    if (prevPos === undefined || item.oldIdx < prevPos) floorOldPos.set(item.fid, item.oldIdx);
+    if (!floorNewSeen.has(item.fid)) {
+      floorNewSeen.add(item.fid);
+      floorNewOrder.push(item.fid);
+    }
+    let rows = floorRows.get(item.fid);
+    if (!rows) { rows = []; floorRows.set(item.fid, rows); }
+    rows.push(item);
   }
-  if (ordered) return null;
-  const byOld = kept.slice().sort(function (a, b) { return a.oldIdx - b.oldIdx; });
-  byOld.forEach(function (item, rank) { item.oldRank = rank; });
+  if (floorNewOrder.length < 2) return null;
+  let floorsOrdered = true;
+  for (let i = 1; i < floorNewOrder.length; i++) {
+    if (floorOldPos.get(floorNewOrder[i]) < floorOldPos.get(floorNewOrder[i - 1])) { floorsOrdered = false; break; }
+  }
+  if (floorsOrdered) return null;
+  const floorsByOld = floorNewOrder.slice().sort(function (a, b) { return floorOldPos.get(a) - floorOldPos.get(b); });
+  const floorOldRank = new Map();
+  floorsByOld.forEach(function (fid, rank) { floorOldRank.set(fid, rank); });
   const blocks = [];
   let maxRankSeen = -1;
-  for (let i = 0; i < kept.length; i++) {
-    const item = kept[i], prev = i > 0 ? kept[i - 1] : null;
-    if (!prev || item.oldRank !== prev.oldRank + 1) {
-      blocks.push({ items: [item], movedDown: item.oldRank < maxRankSeen });
+  for (let i = 0; i < floorNewOrder.length; i++) {
+    const fid = floorNewOrder[i], rank = floorOldRank.get(fid);
+    const prevRank = i > 0 ? floorOldRank.get(floorNewOrder[i - 1]) : -2;
+    if (i === 0 || rank !== prevRank + 1) {
+      blocks.push({ items: floorRows.get(fid).slice(), movedDown: rank < maxRankSeen });
     } else {
-      blocks[blocks.length - 1].items.push(item);
+      blocks[blocks.length - 1].items.push.apply(blocks[blocks.length - 1].items, floorRows.get(fid));
     }
-    if (item.oldRank > maxRankSeen) maxRankSeen = item.oldRank;
+    if (rank > maxRankSeen) maxRankSeen = rank;
   }
   const lastBlock = blocks[blocks.length - 1];
   if (wasBottom) {
     if (!lastBlock.movedDown) return null;
-    const firstLastPlanIdx = lastBlock.items[0].planIdx;
+    let firstLastPlanIdx = Infinity;
+    for (let i = 0; i < lastBlock.items.length; i++) {
+      if (lastBlock.items[i].planIdx < firstLastPlanIdx) firstLastPlanIdx = lastBlock.items[i].planIdx;
+    }
     for (let i = firstLastPlanIdx; i < nextKids.length; i++) {
       const n = nextKids[i], k = streamNodeKey(n);
       if (n && n.nodeType === 1 && !(k && old.has(k)) && streamRowIsMine(n)) return null;

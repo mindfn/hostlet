@@ -207,7 +207,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       mainLast = x.m.id;
       pushEntry({ kind: 'msg', mid: x.m.id, x: x, viaReader: viaReader(x.m), head: heads.has(x.m.id) });
     }
-    return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
+    return { view: mode, topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
   }
   for (const x of ordered) {
     const m = x.m;
@@ -267,7 +267,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       pushEntry(replyEntry);
     }
   }
-  return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
+  return { view: mode, topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
 }
 function hlStreamBuildEntry(plan, entry) {
   if (entry.kind === 'earlier') return { kind: 'floor', mid: entry.mid, floorSummary: { toggle: {
@@ -528,6 +528,13 @@ if (typeof ENGINE_PARTS !== 'undefined') {
     if (!t || !mid) return false;
     const m = t.messages?.find(function (x) { return x.id === mid; });
     return !!(m && m.from?.kind === 'member' && m.from.id === HL.owner?.id);
+  };
+  ENGINE_PARTS.streamFloorOf = function (key) {
+    const plan = HL_STREAM_USE_PLAN || HL_STREAM_PLAN;
+    if (!plan || plan.view === 'timeline' || !key) return null;
+    const entry = plan.byMid?.get(key);
+    if (!entry) return null;
+    return entry.floorMid || (entry.x?.inFloor ? entry.x.m.thread : entry.mid);
   };
 }
 function hlFloorReplies(t, mid) {

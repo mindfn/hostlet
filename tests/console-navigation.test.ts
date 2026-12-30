@@ -13529,6 +13529,25 @@ test('fresh saved replies do not evict pre-open floorTail replies or auto-collap
     hlStreamMarkDirty();
   `);
   assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r4', 'r5'], 'manually closed floor respects user collapse');
+
+  // ENGINE_PARTS.streamFloorOf resolves canonical floor identity for heads, replies, live turns, and omits, and returns null in timeline mode.
+  nav.run(`
+    HL.topic.chatView = 'floors';
+    HL.topic.live = {
+      live_a: { messageId: 'live_a', turnId: 't_a', topicId: 'top_nofold', memberId: 'a', startedAt: 300, seq: null, thread: 'm1', replyTo: 'r5', parts: [] },
+      live_b: { messageId: 'live_b', turnId: 't_b', topicId: 'top_nofold', memberId: 'a', startedAt: 301, seq: null, thread: 'm1', replyTo: 'r5', parts: [] },
+    };
+    hlStreamSync(HL.topic);
+  `);
+  assert.deepEqual(JSON.parse(nav.run(`JSON.stringify([
+    ENGINE_PARTS.streamFloorOf('m1'),
+    ENGINE_PARTS.streamFloorOf('floor:omit:m1:0'),
+    ENGINE_PARTS.streamFloorOf('r4'),
+    ENGINE_PARTS.streamFloorOf('live_a'),
+    ENGINE_PARTS.streamFloorOf('live_b'),
+  ])`)), ['m1', 'm1', 'm1', 'm1', 'm1']);
+  nav.run("HL.topic.chatView = 'timeline'; hlStreamSync(HL.topic);");
+  assert.equal(nav.run("ENGINE_PARTS.streamFloorOf('live_a')"), null, 'timeline view has no floor grouping');
 });
 
 test('a message the person sends stays below a floor whose reply is still being written', () => {
