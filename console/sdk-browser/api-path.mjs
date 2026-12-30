@@ -38,13 +38,7 @@ export function apiPath(pattern, params, query) {
       const sp = new URLSearchParams();
       for (const [key, value] of Object.entries(query)) {
         if (value === undefined || value === null) continue;
-        if (Array.isArray(value)) {
-          for (const item of value) {
-            if (item !== undefined && item !== null) sp.append(key, String(item));
-          }
-        } else {
-          sp.append(key, String(value));
-        }
+        sp.append(key, String(value));
       }
       search = sp.toString();
     } else {

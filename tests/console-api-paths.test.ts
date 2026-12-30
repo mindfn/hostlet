@@ -8,6 +8,8 @@ import { createContext, Script } from 'node:vm';
 import ts from 'typescript';
 import type { Ctx, Plugin } from '../src/runtime/runtime.ts';
 import type { Resolver } from '../src/core/entry.ts';
+import { httpArgs, object } from '../src/core/ops.ts';
+import { queryScope } from '../src/core/push.ts';
 import { apiPath as browserApiPath } from '../console/sdk-browser/api-path.mjs';
 import { apiPath as coreApiPath } from '../src/core/address.ts';
 import { apiPath as sdkApiPath, topicPathResource } from 'hostlet/sdk';
@@ -193,14 +195,18 @@ test('shared apiPath encoder is identical across console/sdk-browser, core/addre
   assert.equal(decodeURIComponent(segs[3]!), far);
   assert.equal(decodeURIComponent(segs[5]!), tricky);
 
-  // Preserves 0, false, empty string in query; omits null/undefined; supports repeated keys and URLSearchParams order.
+  // Plain query objects preserve 0, false, empty string, omit null/undefined, and keep single-value String() serialization
+  // (matching URLSearchParams(record) & queryScope); callers needing repeated keys pass URLSearchParams explicitly.
   assert.equal(browserApiPath('/api/items/:n/:flag', { n: 0, flag: false }), '/api/items/0/false');
   assert.equal(
-    browserApiPath('/api/search', null, { q: '', zero: 0, off: false, skip: undefined, nope: null, tag: ['a+b', 'c d', null, '%2F'] }),
-    '/api/search?q=&zero=0&off=false&tag=a%2Bb&tag=c+d&tag=%252F',
+    browserApiPath('/api/search', null, {
+      q: '', zero: 0, off: false, skip: undefined, nope: null,
+      tags: ['one', 'two'] as unknown as string,
+    }),
+    '/api/search?q=&zero=0&off=false&tags=one%2Ctwo',
   );
-  const ordered = new URLSearchParams([['b', '1'], ['a', '2'], ['b', '3']]);
-  assert.equal(browserApiPath('/api/ordered', undefined, ordered), '/api/ordered?b=1&a=2&b=3');
+  const repeated = new URLSearchParams([['b', '1'], ['a', '2'], ['b', '3'], ['tag', 'a+b'], ['tag', 'c d'], ['tag', '%2F']]);
+  assert.equal(browserApiPath('/api/ordered', undefined, repeated), '/api/ordered?b=1&a=2&b=3&tag=a%2Bb&tag=c+d&tag=%252F');
   assert.equal(browserApiPath('/api/empty', null, new URLSearchParams()), '/api/empty');
   assert.equal(browserApiPath('/api/empty', null, { a: undefined, b: null }), '/api/empty');
 
@@ -565,6 +571,121 @@ test('regression: the 4 previously unencoded topicId call sites encode remote UR
     ['GET', `/api/topics/${encodedFar}/ops`],
     ['POST', `/api/topics/${encodedFar}/options`],
   ]);
+});
+
+test('regression: declarative plugCall query serialization stays consistent with httpArgs, queryScope, and plugPushed', async () => {
+  const ctx = createContext({
+    console,
+    URL,
+    URLSearchParams,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    requestAnimationFrame() {},
+    navigator: { platform: 'MacIntel', userAgent: '' },
+    location: { hash: '', origin: 'http://localhost:4170', hostname: 'localhost' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    document: { visibilityState: 'visible', body: { classList: { toggle() {} } }, addEventListener() {}, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+    window: { addEventListener() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class {},
+    history: { replaceState() {} },
+    sharedApiPath: browserApiPath,
+  });
+  ctx.window.top = ctx.window;
+  for (const rel of [
+    'console/pdl/engine/i18n.js',
+    'console/pdl/engine/core.js',
+    'console/pdl/engine/proj.js',
+    'console/pdl/engine/frame.js',
+    'console/pdl/engine/units.js',
+    'console/pdl/engine/pdl-view.js',
+    'console/pdl/engine/pdl.js',
+    'console/pdl/engine/tree.js',
+    'console/pdl/platform/web-links.js',
+    'console/pdl/library/markdown-text.js',
+    'console/app/views.js',
+    'console/app/api.js',
+    'console/app/topic-status.js',
+    'console/app/topic-nav.js',
+    'console/app/plugins.js',
+  ]) {
+    new Script(read(rel), { filename: rel }).runInContext(ctx);
+  }
+
+  const input = {
+    tags: ['one', 'two'],
+    topic: 'share:alice/topic/top_x',
+    blank: '',
+    count: 0,
+    archived: false,
+    omitted: undefined,
+  };
+  ctx.__input = input;
+  const result = await new Script(`(async () => {
+    webSetApiPath(sharedApiPath);
+    const seen = [];
+    hlFetch = async function (method, path) {
+      seen.push({ method, path });
+      return { rev: 1, rows: ['initial'] };
+    };
+    render = () => {};
+    const query = plugParams({
+      tags: '@tags',
+      topic: '@topic',
+      blank: '@blank',
+      count: '@count',
+      archived: '@archived',
+      omitted: '@omitted',
+    }, {}, __input);
+    const read = {
+      key: 'fixture:list',
+      plugin: 'fixture',
+      request: { path: 'list', pushed: 'fixture.list' },
+      query,
+      topicId: '',
+    };
+    await plugRead(read);
+    return {
+      path: seen[0].path,
+      clientScope: plugScope(query),
+      initialValue: read.value,
+      applyPush: (change) => ({ matched: plugPushed(read, change), value: read.value }),
+    };
+  })()`).runInContext(ctx) as {
+    path: string;
+    clientScope: string;
+    initialValue: { rev: number; rows: string[] };
+    applyPush: (change: { op: string; scope: string; items: unknown[] }) => { matched: boolean; value: { rev: number; rows: string[] } };
+  };
+
+  const url = new URL(result.path, 'http://localhost');
+  assert.equal(url.pathname, '/api/plugins/fixture/list');
+  const decoded = httpArgs(object({
+    tags: { type: 'string' },
+    topic: { type: 'string' },
+    blank: { type: 'string' },
+    count: { type: 'integer' },
+    archived: { type: 'boolean' },
+  }), {}, url.searchParams, undefined);
+  assert.deepEqual(decoded, {
+    tags: 'one,two',
+    topic: 'share:alice/topic/top_x',
+    blank: '',
+    count: 0,
+    archived: false,
+  });
+
+  const hostScope = queryScope(decoded);
+  assert.equal(result.clientScope, hostScope);
+  assert.equal(hostScope, 'archived=false&count=0&tags=one%2Ctwo&topic=share%3Aalice%2Ftopic%2Ftop_x');
+
+  const pushed = result.applyPush({ op: 'replace', scope: hostScope, items: [{ rev: 2, rows: ['pushed'] }] });
+  assert.equal(pushed.matched, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(pushed.value)), { rev: 2, rows: ['pushed'] });
 });
 
 test('regression: restart stalled-turn stop button encodes remote topicId and stops the live turn', async (ctx) => {

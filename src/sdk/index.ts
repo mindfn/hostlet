@@ -5,7 +5,7 @@ export {
 } from '#platform';
 export type { Browser } from '#platform';
 export { address, addressLink, addressRules, apiPath, conversationAt, elsewhere, topicLink, written } from '../core/address.ts';
-export type { ApiPathParamValue, ApiPathParams, ApiPathQuery, ApiPathQueryScalar, ApiPathQueryValue } from '../core/address.ts';
+export type { ApiPathParamValue, ApiPathParams, ApiPathQuery, ApiPathQueryValue } from '../core/address.ts';
 export { archiveMetadata, archivePath, extractTarGz, stripArchiveRoot } from '../core/archive.ts';
 export { cleanupPreview, dirVersion, fileVersion, measureEntry, measurePath, measureTree } from '../core/disk-usage.ts';
 export type { MeasureTreeOptions, MeasuredEntry, Reclaimable, StorageUsage, TreeUsage } from '../core/disk-usage.ts';

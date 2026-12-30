@@ -1,7 +1,6 @@
 export type ApiPathParamValue = string | number | boolean;
 export type ApiPathParams = Readonly<Record<string, ApiPathParamValue>>;
-export type ApiPathQueryScalar = string | number | boolean | null | undefined;
-export type ApiPathQueryValue = ApiPathQueryScalar | readonly ApiPathQueryScalar[];
+export type ApiPathQueryValue = string | number | boolean | null | undefined;
 export type ApiPathQuery = URLSearchParams | Readonly<Record<string, ApiPathQueryValue>>;
 
 /**
