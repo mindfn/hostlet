@@ -24241,6 +24241,30 @@ test('placeKids moves only out-of-order nodes via LIS/moveBefore, patchKids keep
   assert.equal(res.removeCalls, 0, 'kept stream row does not mutate classList when arrive is absent');
 });
 
+test('a switch kept for its transition gets the updated action arguments even when its placeholder was patched in place', () => {
+  const nav = consoleNav(true);
+  const result = nav.run(`(() => {
+    function button(values) {
+      return {
+        innerHTML: '<span></span>', isConnected: true, style: {}, values,
+        get attributes() { return Object.entries(values).map(([name, value]) => ({ name, value })); },
+        hasAttribute(k) { return k in values; }, getAttribute(k) { return values[k] ?? null; },
+        setAttribute(k, v) { values[k] = v; }, removeAttribute(k) { delete values[k]; },
+        remove() { this.isConnected = false; }
+      };
+    }
+    const el = button({ 'aria-checked': 'false', 'data-held': 'true', 'data-old': '1' });
+    const ph = button({ 'aria-checked': 'false', 'data-held': 'false', 'data-line': 'off' });
+    let placed;
+    ph.parentNode = { moveBefore(node) { placed = node; } };
+    globalThis.getComputedStyle = () => ({ display: 'block' });
+    REUSE_HOLD.push({ el, ph });
+    holdPlace();
+    return JSON.stringify([placed === el, ph.isConnected, el.values]);
+  })()`);
+  assert.deepEqual(JSON.parse(result), [true, false, { 'aria-checked': 'false', 'data-held': 'false', 'data-line': 'off' }]);
+});
+
 test('patchSegs falls back to insertBefore when moveBefore is absent or parent is disconnected, and uses moveBefore when supported', () => {
   const nav = consoleNav(true);
   const res = JSON.parse(nav.run(`JSON.stringify((() => {
@@ -26822,7 +26846,18 @@ test('a conversation that can no longer be read leaves the page after a moment, 
     assert.deepEqual(seen(), shown, 'each break has its own moment');
     await change({ ...away, ops: [...away.ops, 'topics.remove'] });
     assert.equal(nav.run('late.length'), 1, 'counted from the first word of it');
+    nav.run(`
+      globalThis.reads = [VM.hlStream, VM.hlTopicHead, VM.hlComposer, VM.hlOverview].map(draw => {
+        const deps = new Set();
+        READ_SCOPES.push(deps);
+        try { draw(); } finally { READ_SCOPES.pop(); }
+        return deps;
+      });
+      keyedChanged();
+    `);
     nav.run('late.forEach((run) => run())');
+    assert.equal(nav.run('(() => { const dirty = keyedChanged(); return reads.every(deps => readsHit(deps, dirty)); })()'), true,
+      'the timeout alone invalidates all mounted views that still show the conversation');
     assert.deepEqual(seen(), gone);
     assert.equal(nav.run('VM.hlComposer().showJump'), false);
     await change({ ops: ['channel.messages'], reachable: true });

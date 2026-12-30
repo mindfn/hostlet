@@ -907,9 +907,17 @@ HL_TOPIC_OPS.on(function (items, change, id) {
   const t = HL.topic?.id === id ? HL.topic : null, now = items[0], could = HL_TOPIC_COULD.get(id);
   if (now?.ops && webAway(id)) HL_TOPIC_COULD.set(id, now.ops);
   if (now?.ops && !now.ops.includes('channel.messages')) {
-    if (t) t.going ??= setTimeout(function () { t.gone = true; if (HL.topic === t) { hlStreamMarkDirty(); render(true); } }, HL_GONE_AFTER_MS);
+    if (t) t.going ??= setTimeout(function () {
+      t.gone = true;
+      if (HL.topic !== t) return;
+      // The timeout changes the open topic without changing its messages or its operation list.
+      HL_CHAT.touch('topic');
+      hlStreamMarkDirty();
+      render(true);
+    }, HL_GONE_AFTER_MS);
   } else if (now && t) {
-    clearTimeout(t.going); t.going = undefined; t.gone = false;
+    clearTimeout(t.going); t.going = undefined;
+    if (t.gone) { t.gone = false; HL_CHAT.touch('topic'); }
     if (could && !could.includes('channel.messages') && !t.held) void hlResyncTopic();
   }
   if (could && now?.ops?.some(function (op) { return !could.includes(op); })) {

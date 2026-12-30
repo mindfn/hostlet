@@ -462,8 +462,8 @@ function flipMove(container, mutate, skip) {
   });
 }
 /* 原地过渡的节点：组件在节点上原地改了状态、过渡正在跑（开关的开 / 关），登记 reuseHold(el)；--dur-fast 之内的整页重画留住它：
-   画之前把它原样挪到文档里的一边（moveBefore：节点不离开文档，过渡不断），原位置放一个副本；画之后副本还在（所在的孤岛整个被复用）就换回原位，
-   否则按树键 + 签名 + 第几个找到新画的同一个节点：里面的内容一样就换回原节点、属性按新画的补齐（状态以重画为准：和原地改的一样，过渡接着跑；
+   画之前把它原样挪到文档里的一边（moveBefore：节点不离开文档，过渡不断），原位置放一个副本。副本可能被原地更新，移除时才按树键 + 签名 + 第几个找新节点。
+   里面的内容一样就换回原节点、属性按新画的补齐（状态以重画为准：和原地改的一样，过渡接着跑；
    不一样，就从当前位置过渡回去），里面的内容变了就用新画的 */
 const REUSE_HOLD = [];
 function holdSig(el) { return treeKey(el) + '|' + el.tagName + '.' + el.classList[0]; }
@@ -483,11 +483,9 @@ function holdPark() {
 function holdPlace() {
   REUSE_HOLD.forEach(function (o) {
     if (!o.ph) return; const ph = o.ph; o.ph = null;
-    if (ph.isConnected) { ph.parentNode.moveBefore(o.el, ph); ph.remove(); return; }
-    const nu = Array.prototype.find.call(document.querySelectorAll(o.el.tagName + '.' + o.el.classList[0]), function (x) { return x !== o.el && holdKey(x, o.el) === o.key; });
+    const nu = ph.isConnected ? ph : Array.prototype.find.call(document.querySelectorAll(o.el.tagName + '.' + o.el.classList[0]), function (x) { return x !== o.el && holdKey(x, o.el) === o.key; });
     if (!nu || nu.innerHTML !== o.el.innerHTML) { o.el.remove(); return; }
-    Array.prototype.slice.call(o.el.attributes).forEach(function (a) { if (!nu.hasAttribute(a.name)) o.el.removeAttribute(a.name); });
-    Array.prototype.slice.call(nu.attributes).forEach(function (a) { if (o.el.getAttribute(a.name) !== a.value) o.el.setAttribute(a.name, a.value); });
+    syncAttrs(o.el, nu);
     getComputedStyle(nu).display; nu.parentNode.moveBefore(o.el, nu); nu.remove();   /* 目标处先有样式再挪进去（挪进还没算过样式的新子树时浏览器会丢掉正在跑的过渡） */
   });
   for (let i = REUSE_HOLD.length - 1; i >= 0; i--) if (!REUSE_HOLD[i].el.isConnected) REUSE_HOLD.splice(i, 1);
