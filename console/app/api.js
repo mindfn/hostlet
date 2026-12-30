@@ -374,7 +374,9 @@ function hlMsgRemoved(d) {
   const t = here ? HL.topic : HL_TOPIC_CACHE.get(d.topicId);
   if (t) {
     hlSyncChanged(t);
+    const droppedLive = t.live[d.id];
     t.messages = hlVisibleMessages(t.messages);
+    if (droppedLive && typeof hlKeepTurnFloorTriggers === 'function') hlKeepTurnFloorTriggers(t, droppedLive);
     delete t.live[d.id];
     delete t.queuedRetries?.[d.id];
     Object.values(t.live).forEach(hlMarkDeletedRefs);
@@ -1732,8 +1734,14 @@ async function hlResyncTopic() {
       hlParticipantsRead(t);
       return;
     }
+    const prevLive = t.live;
     t.messages = messages;
     t.live = live;
+    if (typeof hlKeepTurnFloorTriggers === 'function' && prevLive) {
+      for (const [mid, prev] of Object.entries(prevLive)) {
+        if (!live[mid] || live[mid].turnId !== prev.turnId) hlKeepTurnFloorTriggers(t, prev);
+      }
+    }
     t.recentContacts = nextRecent;
     Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(t, turn.thread); });
     if (typeof hlKeepReadFloorReplies === 'function') hlKeepReadFloorReplies(t, t.unread, nextUnread);
@@ -2112,7 +2120,10 @@ function hlPushHandlers(es) {
     if (!t) return false;
     hlSyncChanged(t);
     if (d.message) hlUpdateMessage(t, d.message);
-    if (hlTurnId(active) === tid) delete t.live[mid];
+    if (hlTurnId(active) === tid) {
+      if (typeof hlKeepTurnFloorTriggers === 'function') hlKeepTurnFloorTriggers(t, active, d.message);
+      delete t.live[mid];
+    }
     if (d.discardedReplyId) {
       if (HU.trajFocus === d.discardedReplyId) HU.trajFocus = id;
       if (typeof hlTrajRetarget === 'function') hlTrajRetarget(d.discardedReplyId, id);
@@ -2132,6 +2143,7 @@ function hlPushHandlers(es) {
     if (active && active.turnId !== m.turnId) return activity;
     if (t) {
       if (active) {
+        if (typeof hlKeepTurnFloorTriggers === 'function') hlKeepTurnFloorTriggers(t, active, m);
         hlChatFindSettled(m);
         delete t.live[m.id];
         hlSyncChanged(t);

@@ -165,13 +165,122 @@ treeMatch('#stream [data-stream] > .stream-message[data-mid]', function (m) {
 /* 同一条回复在流式输出和落定时沿用消息编号，保持 DOM 位置。 */
 function streamUnitKey(it) { return it && it.mid != null ? String(it.mid) : null; }
 function streamNodeKey(n) { return n.nodeType === 1 ? n.dataset.run || n.dataset.mid || null : null; }
+function streamRowIsMine(n) {
+  if (!n || n.nodeType !== 1) return false;
+  if (n.querySelector && n.querySelector('.user-msg')) return true;
+  const mid = n.dataset?.mid;
+  return !!(mid && typeof ENGINE_PARTS !== 'undefined' && typeof ENGINE_PARTS.streamIsMine === 'function' && ENGINE_PARTS.streamIsMine(mid));
+}
+/* 楼层因新回复或活跃回合重排时，在 start 阶段（任何兄弟节点原地 patchEl 改高度与 placeKids 挪位之前）按旧视口几何选稳阅读锚点：
+   1) 已有旧楼插队跳到最底且非机主自己发消息时，松开 stick-end 追底、稳住当前底楼；
+   2) 非贴底时，若视口横跨被重排拆开的多个连续块，按重排前视口内可见跨度（同等优先未后移块）选锚点。 */
+function streamReorderAnchor(live, next, old) {
+  const sc = live && live.closest && live.closest('#stream');
+  if (!sc || !sc.isConnected || sc.closest('.layer-covered') || (JUMP_WAIT && JUMP_WAIT.stream === sc)) return null;
+  const prevAnchor = ANCHOR.get(sc);
+  const wasBottom = sc.classList.contains('stick-end')
+    && (prevAnchor ? (!!prevAnchor.bottom && scrollAtBottom(sc)) : scrollAtBottom(sc));
+  const liveIdx = new Map();
+  let idx = 0;
+  for (let c = live.firstElementChild; c; c = c.nextElementSibling) liveIdx.set(c, idx++);
+  const nextKids = Array.prototype.slice.call(next.childNodes);
+  const kept = [];
+  for (let i = 0; i < nextKids.length; i++) {
+    const n = nextKids[i];
+    const k = streamNodeKey(n), o = k ? old.get(k) : null;
+    if (o && liveIdx.has(o)) kept.push({ el: o, oldIdx: liveIdx.get(o), planIdx: i });
+  }
+  if (kept.length < 2) return null;
+  let ordered = true;
+  for (let i = 1; i < kept.length; i++) {
+    if (kept[i].oldIdx < kept[i - 1].oldIdx) { ordered = false; break; }
+  }
+  if (ordered) return null;
+  const byOld = kept.slice().sort(function (a, b) { return a.oldIdx - b.oldIdx; });
+  byOld.forEach(function (item, rank) { item.oldRank = rank; });
+  const blocks = [];
+  let maxRankSeen = -1;
+  for (let i = 0; i < kept.length; i++) {
+    const item = kept[i], prev = i > 0 ? kept[i - 1] : null;
+    if (!prev || item.oldRank !== prev.oldRank + 1) {
+      blocks.push({ items: [item], movedDown: item.oldRank < maxRankSeen });
+    } else {
+      blocks[blocks.length - 1].items.push(item);
+    }
+    if (item.oldRank > maxRankSeen) maxRankSeen = item.oldRank;
+  }
+  const lastBlock = blocks[blocks.length - 1];
+  if (wasBottom) {
+    if (!lastBlock.movedDown) return null;
+    const firstLastPlanIdx = lastBlock.items[0].planIdx;
+    for (let i = firstLastPlanIdx; i < nextKids.length; i++) {
+      const n = nextKids[i], k = streamNodeKey(n);
+      if (n && n.nodeType === 1 && !(k && old.has(k)) && streamRowIsMine(n)) return null;
+    }
+  }
+  const sr = sc.getBoundingClientRect();
+  if (!sr.height) return null;
+  let best = null;
+  for (let b = 0; b < blocks.length; b++) {
+    const blk = blocks[b];
+    let top = Infinity, bot = -Infinity;
+    const visRows = [], visAny = [];
+    for (let j = 0; j < blk.items.length; j++) {
+      const el = blk.items[j].el;
+      const q = el.getBoundingClientRect();
+      if (!q.height || q.bottom <= sr.top || q.top >= sr.bottom) continue;
+      if (q.top < top) top = q.top;
+      if (q.bottom > bot) bot = q.bottom;
+      const vis = Math.min(q.bottom, sr.bottom) - Math.max(q.top, sr.top);
+      const full = q.top >= sr.top - 0.5 && q.bottom <= sr.bottom + 0.5;
+      const row = { el: el, y: q.top - sr.top, vis: vis, full: full };
+      if (streamRowId(el)) visRows.push(row);
+      else if (nodeId(el)) visAny.push(row);
+    }
+    const rows = visRows.length ? visRows : visAny;
+    if (!rows.length) continue;
+    const span = Math.max(0, Math.min(bot, sr.bottom) - Math.max(top, sr.top));
+    if (!span) continue;
+    const cand = { span: span, rows: rows, stationary: !blk.movedDown };
+    if (!best) { best = cand; continue; }
+    if (wasBottom) {
+      if (cand.stationary !== best.stationary) { if (cand.stationary) best = cand; }
+      else if (cand.span > best.span) best = cand;
+    } else if (cand.span > best.span + 1 || (Math.abs(cand.span - best.span) <= 1 && cand.stationary && !best.stationary)) {
+      best = cand;
+    }
+  }
+  if (!best) return null;
+  let pick = best.rows.findIndex(function (x) { return x.full; });
+  if (pick < 0) {
+    pick = 0;
+    for (let i = 1; i < best.rows.length; i++) {
+      if (best.rows[i].vis > best.rows[pick].vis) pick = i;
+    }
+  }
+  const orderedRows = [best.rows[pick]].concat(best.rows.filter(function (_, i) { return i !== pick; }));
+  const refs = orderedRows.map(function (x) {
+    const ref = anchorRef(sc, x.el);
+    ref.y = x.y;
+    return ref;
+  });
+  anchorOverride(sc, { st: sc.scrollTop, y: refs[0].y, refs: refs });
+  return { sc: sc, wasBottom: wasBottom };
+}
+function streamReorderAfter(state) {
+  if (!state?.wasBottom || !state.sc?.isConnected) return;
+  /* 重排后整条消息流仍不足一屏（无滚动条）时保留 stick-end，避免短对话永久失去追底。 */
+  if (scrollMax(state.sc) <= 1.5) anchorOverride(state.sc, { bottom: true, st: state.sc.scrollTop });
+}
 OWN.stream = pdlUnitsOwn(streamNodeKey, {
   start: function (live, next, old) {
     return { hadTyping: old.has('typing') || Array.prototype.some.call(live.children, function (c) { return c.dataset.mid === 'typing'; }),
-      had: Array.prototype.some.call(next.children, function (n) { const k = streamNodeKey(n); return k && n.dataset.mid !== 'typing' && old.has(k); }) };
+      had: Array.prototype.some.call(next.children, function (n) { const k = streamNodeKey(n); return k && n.dataset.mid !== 'typing' && old.has(k); }),
+      reorder: streamReorderAnchor(live, next, old) };
   },
   kept: function (o) { if (o.classList.contains('arrive')) o.classList.remove('arrive'); },
-  added: function (n, o, c) { if (!o && c.had && !pdlUnitsFilling() && (n.dataset.mid === 'typing' || !c.hadTyping)) n.classList.add('arrive'); }
+  added: function (n, o, c) { if (!o && c.had && !pdlUnitsFilling() && (n.dataset.mid === 'typing' || !c.hadTyping)) n.classList.add('arrive'); },
+  afterPlace: function (live, plan, c) { if (c.reorder) streamReorderAfter(c.reorder); }
 });
 /* 消息导航：一格一个单元，按消息 id */
 OWN.ticks = pdlUnitsOwn(function (n) { return n.nodeType === 1 ? n.dataset.mid || null : null; });

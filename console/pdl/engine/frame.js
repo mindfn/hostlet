@@ -1008,7 +1008,7 @@ function renderAll(keep) {
   const short = [];   /* 还原时内容还不够高（被截短）的滚动区：画完后的钩子补齐内容（读数、测量）后再还原一次 */
   scKeys().forEach(function (x) {
     const el = x[0], k = x[1];
-    if (JUMP_WAIT && JUMP_WAIT.stream === el) return;
+    if ((JUMP_WAIT && JUMP_WAIT.stream === el) || SCROLL_RESET.has(el) || ANCHOR_OVERRIDDEN.has(el)) return;
     if (anchors[k]?.bottom) { const from = el.scrollTop; el.scrollTop = scrollMax(el); anchorWrote(el, from); return; }
     if (sc[k] != null) { el.scrollTop = sc[k]; if (el.scrollTop < sc[k] - 1) short.push([el, sc[k]]); }
   });
@@ -1020,13 +1020,14 @@ function renderAll(keep) {
   unitsStatInc('renderAll');
   pdlUnitsVerifyRun();
   renderAfter(keep);
-  short.forEach(function (x) { if (x[0].isConnected && !SCROLL_RESET.has(x[0]) && !(JUMP_WAIT && JUMP_WAIT.stream === x[0])) x[0].scrollTop = x[1]; });
+  short.forEach(function (x) { if (x[0].isConnected && !SCROLL_RESET.has(x[0]) && !ANCHOR_OVERRIDDEN.has(x[0]) && !(JUMP_WAIT && JUMP_WAIT.stream === x[0])) x[0].scrollTop = x[1]; });
   const restored = new Map(scKeys());
   anchorKeepAll(Array.from(restored.keys()), function (el) {
-    if (SCROLL_RESET.has(el)) return ANCHOR.get(el);
+    if (SCROLL_RESET.has(el) || ANCHOR_OVERRIDDEN.has(el)) return ANCHOR.get(el);
     return anchors[restored.get(el)] || (el.classList.contains('stick-end') ? ANCHOR.get(el) : undefined);
   });
   SCROLL_RESET.clear();
+  ANCHOR_OVERRIDDEN.clear();
 }
 
 /* ───────── 投影：按容器树画每个容器的栈顶 ─────────
@@ -1341,6 +1342,7 @@ function renderLocal(keep, changed) {
   pdlUnitsVerifyRun();
   renderAfter(keep);
   SCROLL_RESET.clear();
+  ANCHOR_OVERRIDDEN.clear();
   return true;
 }
 function projPieces(k) {

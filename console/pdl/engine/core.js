@@ -530,17 +530,20 @@ const ANCHOR = new WeakMap();
 /* 节点身份所在的那个属性（找同身份的节点时只按它原生查找，再比身份和所在的树） */
 function keySel(n) { const d = n.dataset; return d.island ? '[data-island="' + CSS.escape(d.island) + '"]' : nodeId(n).indexOf('m:') === 0 ? '[data-mid="' + CSS.escape(d.mid) + '"]' : n.id ? '#' + CSS.escape(n.id) : d.id ? '[data-id="' + CSS.escape(d.id) + '"]' : '[data-k="' + CSS.escape(d.k) + '"]'; }
 function keyedIn(sc, ref) { return Array.prototype.filter.call(sc.querySelectorAll(ref.sel), function (x) { return nodeId(x) === ref.id && treeKey(x) === ref.key; }); }
-/* 从第一张完整可见的单位起取 max 张。找不到完整可见的就用第一张部分可见的。单位是带身份的最外层节点。 */
+/* 从第一张完整可见的单位起取 max 张。找不到完整可见的就用视口内可见高度最大的那张部分可见单位。单位是带身份的最外层节点。 */
 function anchorUnits(sc, r, max, accept = nodeId) {
   const out = [];
-  let clipped;
+  let clipped, clippedVis = 0;
   (function walk(p) {
     for (let n = p.firstElementChild; n && out.length < max; n = n.nextElementSibling) {
       const q = n.getBoundingClientRect();
       if (n.matches(KEYED_SEL)) {
         if (accept(n) && q.height) {
           if (out.length || (q.top >= r.top - 0.5 && q.bottom <= r.bottom + 0.5)) out.push(n);
-          else if (!clipped && q.bottom > r.top && q.top < r.bottom) clipped = n;
+          else if (q.bottom > r.top && q.top < r.bottom) {
+            const vis = Math.min(q.bottom, r.bottom) - Math.max(q.top, r.top);
+            if (!clipped || vis > clippedVis) { clipped = n; clippedVis = vis; }
+          }
         }
         continue;
       }
@@ -664,6 +667,13 @@ function scrollResetTop(el) {
   if (from) { el.scrollTop = 0; anchorWrote(el, from); }
   ANCHOR.set(el, { top: true, st: 0 });
   SCROLL_RESET.add(el);
+}
+/* 本帧渲染中由自管列表在重排前改写的锚点（如旧楼插队时松开 stick-end 或切到主视口楼层）：避免 renderAll 用重绘前快照覆盖它 */
+const ANCHOR_OVERRIDDEN = new Set();
+function anchorOverride(sc, a) {
+  if (!sc || !sc.isConnected || !a) return;
+  ANCHOR.set(sc, a);
+  ANCHOR_OVERRIDDEN.add(sc);
 }
 /* stick-end 首次挂载即落在底部并建立底部锚点；容器自身尺寸变化（如输入框变高）时沿同一锚点还原。 */
 function stickEndSync(els) {

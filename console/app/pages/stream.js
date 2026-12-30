@@ -19,11 +19,12 @@ function hlFloorLiveTriggers(replies) {
   }
   return ids;
 }
-function hlFloorTailIndices(replies) {
+function hlFloorTailIndices(replies, t, manual) {
   const keep = new Set();
   let left = hlFloorTail();
   for (let i = replies.length - 1; i >= 0 && left > 0; i--) {
     if (replies[i].turn) continue;
+    if (!manual && t && hlFloorFresh(t, replies[i])) continue;
     keep.add(i);
     left--;
   }
@@ -42,7 +43,7 @@ function hlFloorMustShow(t, x, liveTriggers) {
   return !!x.turn || hlFloorNeedsOwner(t, x) || hlFloorIsIncomingReceipt(t, x) || !!(liveTriggers && liveTriggers.has(x.m.id));
 }
 function hlFloorCanFold(t, replies) {
-  const tail = hlFloorTailIndices(replies), triggers = hlFloorLiveTriggers(replies);
+  const tail = hlFloorTailIndices(replies, t, true), triggers = hlFloorLiveTriggers(replies);
   for (let i = 0; i < replies.length; i++) {
     if (!tail.has(i) && !hlFloorMustShow(t, replies[i], triggers)) return true;
   }
@@ -52,12 +53,14 @@ function hlFloorCanFold(t, replies) {
 function hlFloorFolded(t, mid, replies) {
   if (t.openFloors.has(mid)) return false;
   if (t.closedFloors?.has(mid)) return hlFloorCanFold(t, replies);
-  return hlFloorCanFold(t, replies) && replies.filter(function (x) { return !hlFloorFresh(t, x); }).length >= hlFloorFoldAt();
+  return hlFloorCanFold(t, replies)
+    && replies.filter(function (x) { return !hlFloorFresh(t, x); }).length >= hlFloorFoldAt()
+    && hlFloorBaseKeepSet(t, mid, replies).size < replies.length;
 }
 function hlFloorBaseKeepSet(t, mid, replies) {
-  const keep = hlFloorTailIndices(replies);
+  const manual = !!t.closedFloors?.has(mid);
+  const keep = hlFloorTailIndices(replies, t, manual);
   const triggers = hlFloorLiveTriggers(replies);
-  const manual = t.closedFloors?.has(mid);
   replies.forEach(function (x, i) {
     if (hlFloorMustShow(t, x, triggers) || (!manual && hlFloorFresh(t, x))) keep.add(i);
   });
@@ -519,6 +522,14 @@ beforeRender(function () {
   hlChatMetaSync(t);
 });
 onRender(function () { HL_STREAM_USE_PLAN = null; });
+if (typeof ENGINE_PARTS !== 'undefined') {
+  ENGINE_PARTS.streamIsMine = function (mid) {
+    const t = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
+    if (!t || !mid) return false;
+    const m = t.messages?.find(function (x) { return x.id === mid; });
+    return !!(m && m.from?.kind === 'member' && m.from.id === HL.owner?.id);
+  };
+}
 function hlFloorReplies(t, mid) {
   const { all } = hlChatAllEntries(t);
   const byId = new Map(all.map(function (x) { return [x.m.id, x]; }));

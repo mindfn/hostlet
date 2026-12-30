@@ -154,6 +154,27 @@ function hlKeepReadFloorReplies(t, prevUnread, nextUnread) {
     set.add(m.id);
   }
 }
+/* Keep pre-open floor replies surfaced by an active turn visible for the rest of this visit once that turn ends. */
+function hlKeepTurnFloorTriggers(t, turn, message) {
+  if (!t || !turn) return;
+  const rawHead = (message && message.thread && message.thread !== message.id ? message.thread : null)
+    || (turn.thread && turn.thread !== turn.messageId ? turn.thread : null);
+  if (!rawHead || t.openFloors?.has(rawHead) || t.closedFloors?.has(rawHead)) return;
+  const ids = [];
+  const replyTo = turn.replyTo || message?.replyTo;
+  if (replyTo && replyTo !== rawHead) ids.push(replyTo);
+  for (const id of (turn.read || [])) if (id && id !== rawHead) ids.push(id);
+  if (!ids.length) return;
+  const byId = new Map((t.messages || []).map(function (m) { return [m.id, m]; }));
+  for (const id of ids) {
+    const m = byId.get(id);
+    if (!m || m.thread !== rawHead || m.id === rawHead) continue;
+    const revealed = t.revealedFloors ??= new Map();
+    let set = revealed.get(rawHead);
+    if (!set) { set = new Set(); revealed.set(rawHead, set); }
+    set.add(id);
+  }
+}
 /* Viewport dwell-to-read: when the owner views ordinary addressed messages in the active stream, mark them read via
    channel.read without ever touching pending interactive cards (which require explicit handling). */
 const HL_VIEWPORT_READ_DWELL_MS = 800;

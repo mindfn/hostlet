@@ -365,6 +365,7 @@ function pdlUnitsOwn(nodeKey, hook) {
       return n;
     });
     placeKids(live, plan);
+    if (hook && hook.afterPlace) hook.afterPlace(live, plan, ctx);
   };
 }
 

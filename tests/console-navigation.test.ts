@@ -13426,6 +13426,111 @@ test('concurrent live replies do not consume floorTail quota and always keep the
   assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'live_head']);
 });
 
+test('fresh saved replies do not evict pre-open floorTail replies or auto-collapse, and finished live triggers stay revealed until manual collapse or reopen', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js');
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'a', name: 'A', handle: 'a', enabled: true, kind: 'agent' }];
+    fixtureTopics([{ id: 'top_nofold', title: '不自动折叠', archivedAt: null }]);
+    const reply = (n, extra) => Object.assign({ id: 'r' + n, seq: n, createdAt: n, from: { kind: 'member', id: 'a' }, content: '回复' + n, parts: [], thread: 'm1', replyTo: 'm1' }, extra || {});
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 3 },
+      { key: 'chat.floorTail', value: 2 },
+    ] }] };
+    HL.topic = { id: 'top_nofold', text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(), expandedRetries: new Set(), foldSeq: 3,
+      messages: [
+        { id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
+        reply(1), reply(2), reply(3),
+      ] };
+  `);
+  const mids = () => JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))'));
+  const headFloor = () => JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)'));
+
+  // On open with 3 replies (foldAt=3, tail=2): r1 omitted, r2 & r3 visible.
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r2', 'r3']);
+
+  // New saved replies r4 & r5 arrive during visit (seq > foldSeq): must NOT evict r2 or r3.
+  nav.run(`
+    HL.topic.messages.push(
+      { id: 'r4', seq: 4, createdAt: 4, from: { kind: 'member', id: 'a' }, content: '回复4', parts: [], thread: 'm1', replyTo: 'r3' },
+      { id: 'r5', seq: 5, createdAt: 5, from: { kind: 'member', id: 'a' }, content: '回复5', parts: [], thread: 'm1', replyTo: 'r4' },
+    );
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r2', 'r3', 'r4', 'r5'], 'fresh replies append without folding r2/r3 away');
+
+  // Manual collapse (expand r1 -> collapse) cleanly folds to latest floorTail=2 ([r4, r5]).
+  nav.run("A.hlFloorToggle({ mid: 'm1' }); A.hlFloorToggle({ mid: 'm1' });");
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r4', 'r5'], 'manual collapse folds to latest tail');
+  assert.equal(headFloor().open, false);
+
+  // Cold reopen (fresh foldSeq=5, empty closedFloors) also folds to [r4, r5].
+  nav.run("HL.topic.closedFloors = new Set(); HL.topic.openFloors = new Set(); HL.topic.revealedFloors = new Map(); HL.topic.foldSeq = 5; hlStreamMarkDirty();");
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r4', 'r5']);
+
+  // Edge case: floorFoldAt=1, floorTail=2, opens with 2 pre-open replies (none hidden), then fresh r3 arrives:
+  // all 3 stay visible AND floor head reports open=true (Collapse), never a no-op Expand button.
+  nav.run(`
+    HLP.config.groups[0].fields[0].value = 1;
+    HLP.config.groups[0].fields[1].value = 2;
+    HL.topic.openFloors = new Set(); HL.topic.closedFloors = new Set(); HL.topic.revealedFloors = new Map();
+    HL.topic.foldSeq = 2;
+    HL.topic.messages = [
+      { id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
+      { id: 'r1', seq: 1, createdAt: 1, from: { kind: 'member', id: 'a' }, content: '回复1', parts: [], thread: 'm1', replyTo: 'm1' },
+      { id: 'r2', seq: 2, createdAt: 2, from: { kind: 'member', id: 'a' }, content: '回复2', parts: [], thread: 'm1', replyTo: 'r1' },
+      { id: 'r3', seq: 3, createdAt: 3, from: { kind: 'member', id: 'a' }, content: '回复3', parts: [], thread: 'm1', replyTo: 'r2' },
+    ];
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['m1', 'r1', 'r2', 'r3']);
+  assert.equal(headFloor().open, true, 'floor with zero omitted rows shows collapse instead of no-op expand');
+  nav.run("A.hlFloorToggle({ mid: 'm1' })");
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r2', 'r3'], 'clicking collapse folds cleanly to latest two');
+
+  // Live trigger retention: omitted r1 surfaced by live turn stays visible after turn ends (unless manually closed).
+  nav.run(`
+    HLP.config.groups[0].fields[0].value = 3;
+    HLP.config.groups[0].fields[1].value = 2;
+    HL.topic.openFloors = new Set(); HL.topic.closedFloors = new Set(); HL.topic.revealedFloors = new Map();
+    HL.topic.foldSeq = 4;
+    HL.topic.messages = [
+      { id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
+      { id: 'r1', seq: 1, createdAt: 1, from: { kind: 'member', id: 'a' }, content: '旧1', parts: [], thread: 'm1', replyTo: 'm1' },
+      { id: 'r2', seq: 2, createdAt: 2, from: { kind: 'member', id: 'a' }, content: '旧2', parts: [], thread: 'm1', replyTo: 'r1' },
+      { id: 'r3', seq: 3, createdAt: 3, from: { kind: 'member', id: 'a' }, content: '旧3', parts: [], thread: 'm1', replyTo: 'r2' },
+      { id: 'r4', seq: 4, createdAt: 4, from: { kind: 'member', id: 'a' }, content: '旧4', parts: [], thread: 'm1', replyTo: 'r3' },
+    ];
+    const activeTurn = { messageId: 'r5', turnId: 't_5', topicId: 'top_nofold', memberId: 'a', startedAt: 100, seq: null, thread: 'm1', replyTo: 'r1', read: ['r1'], parts: [] };
+    HL.topic.live = { r5: activeTurn };
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['m1', 'r1', 'floor:omit:m1:0', 'r3', 'r4', 'r5'], 'live turn surfaces omitted trigger r1');
+  nav.run(`
+    const active = HL.topic.live.r5;
+    const saved = { id: 'r5', seq: 5, createdAt: 5, from: { kind: 'member', id: 'a' }, content: '答复r1', parts: [], thread: 'm1', replyTo: 'r1' };
+    hlKeepTurnFloorTriggers(HL.topic, active, saved);
+    delete HL.topic.live.r5;
+    HL.topic.messages.push(saved);
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['m1', 'r1', 'floor:omit:m1:0', 'r3', 'r4', 'r5'], 'trigger r1 stays visible after turn ends');
+  assert.equal(headFloor().open, true, 'floor head switches to collapse when extra trigger reply is revealed');
+
+  // Manually closed floor does not retain live triggers once turn ends.
+  nav.run(`
+    A.hlFloorToggle({ mid: 'm1' });
+    const active2 = { messageId: 'r6', turnId: 't_6', topicId: 'top_nofold', memberId: 'a', startedAt: 200, seq: null, thread: 'm1', replyTo: 'r2', read: ['r2'], parts: [] };
+    HL.topic.live = { r6: active2 };
+    hlKeepTurnFloorTriggers(HL.topic, active2);
+    delete HL.topic.live.r6;
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r4', 'r5'], 'manually closed floor respects user collapse');
+});
+
 test('a message the person sends stays below a floor whose reply is still being written', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js');
