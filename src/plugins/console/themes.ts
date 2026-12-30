@@ -5,7 +5,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import JSZip from 'jszip';
 import YAML from 'yaml';
-import { array, HANDLED, HttpError, newId, object, removePathSync, renamePathSync, sendUserFile } from 'hostlet/sdk';
+import { apiPath, array, HANDLED, HttpError, newId, object, removePathSync, renamePathSync, sendUserFile } from 'hostlet/sdk';
 import type { ConsoleFragment, Ctx, Home } from 'hostlet/sdk';
 
 const PDL_BASE_VERSION = 5;
@@ -254,7 +254,7 @@ function readPackFromDir(packId: string, dir: string): LoadedThemePack {
   }
 
   const assets: Record<string, JsonRecord> = {};
-  const assetUrl = (rel: string) => `/api/console/theme-packs/${encodeURIComponent(id)}/asset/${encodeURIComponent(rel)}`;
+  const assetUrl = (rel: string) => apiPath('/api/console/theme-packs/:id/asset/:path', { id, path: rel });
   if (isRecord(manifest.assets)) {
     for (const [key, item] of Object.entries(manifest.assets)) {
       if (!isRecord(item) || typeof item.src !== 'string') continue;

@@ -25,7 +25,7 @@ STATE_ROOTS.hl = function () { return HU; };
 const HL_ADAPTERS = hlResource('adapters', {
   key: function (a) { return a.name; },
   resident: true,
-  read: function (_scope, opts) { return hlFetch('GET', opts?.fresh ? '/api/adapters?fresh=true' : '/api/adapters'); },
+  read: function (_scope, opts) { return hlFetch('GET', webApiPath('/api/adapters', null, opts?.fresh ? { fresh: true } : undefined)); },
 });
 HL_ADAPTERS.on(function (items) { HLP.adapters = items; hlDrawSoon(); });
 /* Asking again probes the clients again (after a login or install finished). */
@@ -194,11 +194,11 @@ async function hlEnsureMemberChatTopic(member) {
   const id = hlMemberChatTopicId(member.id);
   const unarchive = function (topic) {
     if (!topic || topic.archivedAt == null) return Promise.resolve(topic);
-    return hlFetch('POST', '/api/topics/' + id + '/unarchive', {});
+    return hlFetch('POST', webApiPath('/api/topics/:id/unarchive', { id }), {});
   };
   let existing = null;
   try {
-    existing = await hlFetch('GET', '/api/topics/' + id);
+    existing = await hlFetch('GET', webApiPath('/api/topics/:id', { id }));
   } catch (error) {
     if (error?.status !== 404) throw error;
   }
@@ -211,12 +211,12 @@ async function hlEnsureMemberChatTopic(member) {
     if (error?.status !== 409) throw error;
   }
   try {
-    const restored = await hlFetch('POST', '/api/trash/' + id + '/restore', {});
+    const restored = await hlFetch('POST', webApiPath('/api/trash/:id/restore', { id }), {});
     return await unarchive(restored?.topic || restored);
   } catch (error) {
     if (error?.status !== 404 && error?.status !== 409) throw error;
   }
-  return unarchive(await hlFetch('GET', '/api/topics/' + id));
+  return unarchive(await hlFetch('GET', webApiPath('/api/topics/:id', { id })));
 }
 A.hlMemberChat = function (d) {
   const member = hlMember(d?.id);

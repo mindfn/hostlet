@@ -724,7 +724,7 @@ function hlIdentitiesChanged() {
   hlDrawSoon();
 }
 const HL_RECIPIENTS = hlResource('members.participants', {
-  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/recipients'); },
+  scoped: true, read: function (id) { return hlFetch('GET', webApiPath('/api/topics/:id/recipients', { id })); },
 });
 HL_RECIPIENTS.hold(function (id) { return HL.topic?.id === id; });
 HL_RECIPIENTS.on(function (rows, change, id, before) {
@@ -886,15 +886,15 @@ function hlTopicViewAvailability(id) {
    shape and held while that topic is the one open. */
 const HL_TOPIC_ABOUT = hlResource('topic.about', {
   scoped: true, key: function (about) { return about.topic.id; },
-  read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/about').then(function (about) { return [about]; }); },
+  read: function (id) { return hlFetch('GET', webApiPath('/api/topics/:id/about', { id })).then(function (about) { return [about]; }); },
 });
 const HL_TOPIC_CAPS = hlResource('topic.caps', {
-  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/caps'); },
+  scoped: true, read: function (id) { return hlFetch('GET', webApiPath('/api/topics/:id/caps', { id })); },
 });
 /* What can be done on a topic when that is not everything: it is archived, or it lives on another host. */
 const HL_TOPIC_OPS = hlResource('topic.ops', {
   scoped: true, byTopic: false, key: function () { return 'ops'; },
-  read: function (id) { return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/ops').then(function (now) { return [now]; }); },
+  read: function (id) { return hlFetch('GET', webApiPath('/api/topics/:id/ops', { id })).then(function (now) { return [now]; }); },
 });
 /* The tree says of each topic of another host what can be done there, so that is kept in step on every page. It is sent
    without the page looking at the topic (`byTopic`), which would bring all that is said in it as well. */
@@ -1020,7 +1020,7 @@ function hlParticipantsRead(topic) {
   topic.participantsTimer = null;
   topic.participantsDirty = false;
   const reading = topic.participantsReading = {};
-  return hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/participants')
+  return hlFetch('GET', webApiPath('/api/topics/:id/participants', { id: topic.id }))
     .catch(function () { return null; })
     .then(function (participants) {
       if (HL.topic !== topic || topic.participantsReading !== reading) return;
@@ -1112,9 +1112,14 @@ HL_EVENTS.listen('channel.recent', function (change) {
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
 function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; }
 function hlRunSessionFoldKey(topic, memberId, key) { return hlRunMembersId(topic) + '-' + memberId + '-' + encodeURIComponent(key); }
-function hlTurnSessionPath(topic, memberId, sessionId) {
-  const filter = sessionId == null ? '&withoutSession=true' : '&sessionId=' + encodeURIComponent(sessionId);
-  return '/api/topics/' + encodeURIComponent(topic.id) + '/turns?memberId=' + encodeURIComponent(memberId) + filter + '&limit=50&summary=true';
+function hlTurnSessionPath(topic, memberId, sessionId, extra) {
+  return webApiPath('/api/topics/:id/turns', { id: topic.id }, {
+    memberId,
+    ...(sessionId == null ? { withoutSession: true } : { sessionId }),
+    limit: 50,
+    summary: true,
+    ...(extra || {}),
+  });
 }
 function hlRunSessionOpen(topic, participant, key) {
   return S.folds[hlRunSessionFoldKey(topic, participant.memberId, key)] ?? (!!participant.sessionId && key === hlRunSessionKey(participant.sessionId));
@@ -1188,7 +1193,7 @@ function hlTraceRead(topic, key, earlier) {
   const session = hlSessParts(key);
   const before = earlier ? known?.oldest : '';
   if (earlier && (!known || !known.more || !before)) return Promise.resolve();
-  const path = hlTurnSessionPath(topic, session.memberId, hlSessId(session.sessionKey)) + '&detail=true' + (before ? '&before=' + encodeURIComponent(before) : '');
+  const path = hlTurnSessionPath(topic, session.memberId, hlSessId(session.sessionKey), { detail: true, ...(before ? { before } : {}) });
   const read = known || { oldest: '', more: false, reading: null, done: Promise.resolve() };
   const reading = read.reading = hlFetch('GET', path).then(function (turns) {
     if (HL.topic !== topic || reads.get(key) !== read || read.reading !== reading) return;
@@ -1218,7 +1223,7 @@ function hlTraceMore(topic, key) {
 function hlTraceFull(topic, turnId) {
   const reads = topic.traceFullReads ??= new Map();
   if (!turnId || reads.has(turnId)) return reads.get(turnId);
-  const reading = hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/turns?detail=true&turnId=' + encodeURIComponent(turnId)).then(function (turns) {
+  const reading = hlFetch('GET', webApiPath('/api/topics/:id/turns', { id: topic.id }, { detail: true, turnId })).then(function (turns) {
     if (HL.topic !== topic || reads.get(turnId) !== reading) return;
     const turn = turns[0];
     if (turn) {
@@ -1240,7 +1245,7 @@ function hlRetryPartsRead(topic, message) {
   if (reads.has(message)) return;
   const read = {};
   reads.set(message, read);
-  return hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/messages/' + encodeURIComponent(message.id)).then(function (full) {
+  return hlFetch('GET', webApiPath('/api/topics/:id/messages/:mid', { id: topic.id, mid: message.id })).then(function (full) {
     if (topic.retryPartsReads !== reads || HL.topic !== topic || HL_DELETED.has(message.id) || !topic.messages.includes(message)) return;
     hlUpdateMessage(topic, full);
     hlStreamMarkDirty();
@@ -1284,7 +1289,7 @@ function hlReadViewed() {
   if (pending) { pending.again = true; return; }
   const reading = { again: false };
   HL_READS.set(id, reading);
-  hlFetch('POST', '/api/topics/' + encodeURIComponent(id) + '/read', { messageId: null }).then(function () {
+  hlFetch('POST', webApiPath('/api/topics/:id/read', { id }), { messageId: null }).then(function () {
     HL_READS.delete(id);
     if (reading.again && id === hlViewedTopic()) hlReadViewed();
   }, function (error) { HL_READS.delete(id); hlFail(error); });
@@ -1363,9 +1368,10 @@ function hlEnsureFloor(t, thread) {
   const reads = t.floorReads ??= new Set();
   if (reads.has(thread)) return;
   reads.add(thread);
-  const path = '/api/topics/' + encodeURIComponent(t.id) + '/messages?thread=' + encodeURIComponent(thread);
-  Promise.all([hlFetch('GET', path + '&limit=1&summary=true'),
-    hlFetch('GET', path + '&before=' + Number.MAX_SAFE_INTEGER + '&limit=20&summary=true')]).then(function (pages) {
+  Promise.all([
+    hlFetch('GET', webApiPath('/api/topics/:id/messages', { id: t.id }, { thread, limit: 1, summary: true })),
+    hlFetch('GET', webApiPath('/api/topics/:id/messages', { id: t.id }, { thread, before: Number.MAX_SAFE_INTEGER, limit: 20, summary: true })),
+  ]).then(function (pages) {
     const page = pages.flat();
     if (HL.topic !== t || t.floorReads !== reads || (t.chatView || 'floors') !== 'floors') return;
     if (!page.length) return;
@@ -1382,7 +1388,7 @@ function hlEnsureFloor(t, thread) {
 function hlEnsureDraftTarget(t, mid, kind) {
   if (!t || !mid || t.draftTargets?.[mid]) return;
   const draft = t.draft;
-  hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages/' + encodeURIComponent(mid)).then(function (msg) {
+  hlFetch('GET', webApiPath('/api/topics/:id/messages/:mid', { id: t.id, mid })).then(function (msg) {
     if (HL.topic !== t || t.draft !== draft || !msg || HL_DELETED.has(mid)) return;
     (t.draftTargets ||= {})[msg.id] = msg;
     if (kind === 'reply' && HU.floor?.mid === mid) {
@@ -1435,7 +1441,7 @@ function hlQueueTopicDetails(topic, warm) {
     }
     if (topic.participants === undefined && !topic.participantsReading) hlParticipantsRead(topic);
     const turns = topic.turns;
-    hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/turns?summary=true', undefined, signal).then(function (recent) {
+    hlFetch('GET', webApiPath('/api/topics/:id/turns', { id: topic.id }, { summary: true }), undefined, signal).then(function (recent) {
       if (signal.aborted || HL.topic !== topic || topic.turns !== turns) return;
       const changed = new Set();
       for (const turn of recent) {
@@ -1467,7 +1473,7 @@ async function hlRefreshEmptyDraft(t, signal) {
   const slot = t.draft, seq = hlDraftWriteSeq.get(t.id);
   if (slot.edit || hlDraftBusy(t.id)) return;
   try {
-    const raw = await hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/draft', undefined, signal);
+    const raw = await hlFetch('GET', webApiPath('/api/topics/:id/draft', { id: t.id }), undefined, signal);
     if (signal.aborted || HL.topic !== t || t.draft !== slot || slot.edit || hlDraftBusy(t.id) || hlDraftWriteSeq.get(t.id) !== seq) return;
     if (!raw || raw.revision <= slot.revision) return;
     hlInstallDraft(t, raw);
@@ -1579,9 +1585,11 @@ function hlReadTopic(id, chatView, signal) {
   const readChannel = bindSpan(function () {
     if (signal?.aborted) return Promise.resolve(null);
     const writeSeq = hlDraftWriteSeq.get(id) || 0;
-    const parts = ['messages?view=' + chatView + '&summary=true', 'state', 'draft'].map(function (name) {
-      return hlFetch('GET', '/api/topics/' + encodeURIComponent(id) + '/' + name, undefined, signal);
-    });
+    const parts = [
+      hlFetch('GET', webApiPath('/api/topics/:id/messages', { id }, { view: chatView, summary: true }), undefined, signal),
+      hlFetch('GET', webApiPath('/api/topics/:id/state', { id }), undefined, signal),
+      hlFetch('GET', webApiPath('/api/topics/:id/draft', { id }), undefined, signal),
+    ];
     return Promise.all(parts).then(function (res) {
       return { res: res, writeSeq: writeSeq };
     }, bindSpan(async function (error) {
@@ -1644,8 +1652,9 @@ async function hlRecheckFloorPages(t, state, from, signal) {
       while (end < rows.length && end - i < 200 && !(rows[end].floorEarlier > end)) end++;
       const batch = rows.slice(i, end);
       i = end;
-      const path = '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(key) +
-        '&from=' + batch[0].seq + '&before=' + (batch.at(-1).seq + 1) + '&limit=' + batch.length + '&summary=true';
+      const path = webApiPath('/api/topics/:id/messages', { id: t.id }, {
+        thread: key, from: batch[0].seq, before: batch.at(-1).seq + 1, limit: batch.length, summary: true,
+      });
       const page = await hlFetch('GET', path, undefined, signal);
       if (signal.aborted) return;
       state.messages.push(...page);
@@ -1665,7 +1674,7 @@ async function hlResyncTopic() {
   const read = t.resync = { from, controller, changed: false };
   const current = function () { return HL.topic === t && S.route === 'chat' && t.resync === read; };
   try {
-    const state = await hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/state?from=' + from + '&view=' + view + '&summary=true', undefined, signal);
+    const state = await hlFetch('GET', webApiPath('/api/topics/:id/state', { id: t.id }, { from, view, summary: true }), undefined, signal);
     if (!current()) return;
     if (view === 'floors' && !read.changed) await hlRecheckFloorPages(t, state, from, signal);
     if (!current()) return;
@@ -1800,9 +1809,8 @@ NAV_RESET.push(function (o) { if (!o.popupsOnly) hlCancelTopicOpen(); });
 /* Load the older pages leading back to a selected message. */
 async function hlReadMessageRange(id, from, before, signal, view) {
   const size = 200, history = [], mode = view || 'floors';
-  const path = '/api/topics/' + encodeURIComponent(id) + '/messages?view=' + mode + '&before=' + before + '&limit=' + size + '&summary=true';
   while (from < before) {
-    const page = await hlFetch('GET', path + '&from=' + from, undefined, signal);
+    const page = await hlFetch('GET', webApiPath('/api/topics/:id/messages', { id }, { view: mode, before, limit: size, summary: true, from }), undefined, signal);
     if (signal.aborted) return;
     history.push(...page);
     if (page.length < size) break;
@@ -1970,7 +1978,7 @@ function hlConnect() {
   const want = hlSubscriptionWanted();
   hlSubClient = '';
   hlSubOpened = JSON.stringify(want);
-  HL_EVENTS.open('/api/events?' + new URLSearchParams({ events: want.events.join(','), topics: want.topics.join(',') }));
+  HL_EVENTS.open(webApiPath('/api/events', null, { events: want.events.join(','), topics: want.topics.join(',') }));
 }
 function hlPushHandlers(es) {
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */

@@ -67,10 +67,10 @@ export default function (ui) {
     Object.keys(params).sort().forEach(function (key) { if (params[key] !== undefined && params[key] !== '') out.set(key, String(params[key])); });
     return out.toString();
   }
-  const scopedRead = function (path) { return function (scope) { return ui.request('GET', path + '?' + scope); }; };
+  const scopedRead = function (path) { return function (scope) { return ui.request('GET', ui.apiPath(path, null, new URLSearchParams(scope))); }; };
   const taskList = ui.resource('schedule.tasks', { scoped: true, read: scopedRead('/api/schedule/tasks') });
   const daysList = ui.resource('schedule.days', { scoped: true, key: function (d) { return d.date; }, read: scopedRead('/api/schedule/days') });
-  const dayList = ui.resource('schedule.day', { scoped: true, key: function (d) { return d.date; }, read: function (scope) { return ui.request('GET', '/api/schedule/day?' + scope).then(function (day) { return [day]; }); } });
+  const dayList = ui.resource('schedule.day', { scoped: true, key: function (d) { return d.date; }, read: function (scope) { return ui.request('GET', ui.apiPath('/api/schedule/day', null, new URLSearchParams(scope))).then(function (day) { return [day]; }); } });
   /* Of each, the query of this host first, and one for every topic on another host that is shown beside it. */
   const HLS_SCOPES = { tasks: [], days: [], day: [] };
   const pageHolds = function (which) { return function (scope) { return ui.shown('schedule') && HLS_SCOPES[which].includes(scope); }; };
@@ -291,16 +291,16 @@ export default function (ui) {
   actions.hlSchedToggle = function ({ id }, control) {
     // The shared switch sets its checked state before invoking the action.
     const enabled = control.getAttribute('aria-checked') === 'true';
-    return ui.request('PATCH', '/api/schedule/tasks/' + encodeURIComponent(id), { enabled }).catch(ui.fail);
+    return ui.request('PATCH', ui.apiPath('/api/schedule/tasks/:id', { id }), { enabled }).catch(ui.fail);
   };
-  actions.hlSchedRun = function (d) { ui.request('POST', '/api/schedule/tasks/' + encodeURIComponent(d.id) + '/run').catch(ui.fail); };
+  actions.hlSchedRun = function (d) { ui.request('POST', ui.apiPath('/api/schedule/tasks/:id/run', { id: d.id })).catch(ui.fail); };
   actions.hlSchedRemove = function (d) {
     const t = HLS.tasks.find(function (x) { return x.id === d.id; }); if (!t) return;
-    ui.dialog({ title: tr('dlgDelTitle'), text: tr('dlgDelText', taskTitle(t)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/tasks/' + encodeURIComponent(t.id))); } });
+    ui.dialog({ title: tr('dlgDelTitle'), text: tr('dlgDelText', taskTitle(t)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', ui.apiPath('/api/schedule/tasks/:id', { id: t.id }))); } });
   };
   actions.hlSchedRunRemove = function (d) {
     const r = (HLS.shown?.ran || []).find(function (x) { return x.id === d.id; }); if (!r) return;
-    ui.dialog({ title: tr('dlgDelRunTitle'), text: tr('dlgDelRunText', taskTitle(r)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/runs/' + encodeURIComponent(r.id))); } });
+    ui.dialog({ title: tr('dlgDelRunTitle'), text: tr('dlgDelRunText', taskTitle(r)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', ui.apiPath('/api/schedule/runs/:id', { id: r.id }))); } });
   };
   const schedKinds = () => [['once', tr('once')], ['every', tr('kindEvery')], ['daily', tr('kindDaily')], ['weekly', tr('kindWeekly')]];
   function hlSchedLocal(at) { const d = new Date(at), pad = (n) => String(n).padStart(2, '0'); return hlSchedYmd(d) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()); }
@@ -455,7 +455,7 @@ export default function (ui) {
           same = !!w && w.kind === 'daily' && w.time === rule.time && JSON.stringify(w.days || null) === JSON.stringify(rule.days || null);
         }
         const body = Object.assign(same ? {} : { when: rule }, cur?.key ? {} : readBinding());
-        return ui.save((cur ? ui.request('PATCH', '/api/schedule/tasks/' + encodeURIComponent(cur.id), body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; }));
+        return ui.save((cur ? ui.request('PATCH', ui.apiPath('/api/schedule/tasks/:id', { id: cur.id }), body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; }));
       },
     };
   }
@@ -520,7 +520,7 @@ export default function (ui) {
             body.remind = { beforeMinutes: Number(remindVal) };
           }
         }
-        return ui.save((cur ? ui.request('PATCH', '/api/schedule/events/' + encodeURIComponent(cur.id), body) : ui.request('POST', '/api/schedule/events', body)).then(function () { HLS.dialog = null; }));
+        return ui.save((cur ? ui.request('PATCH', ui.apiPath('/api/schedule/events/:id', { id: cur.id }), body) : ui.request('POST', '/api/schedule/events', body)).then(function () { HLS.dialog = null; }));
       },
     };
   }
@@ -588,7 +588,7 @@ export default function (ui) {
   actions.hlSchedEventEdit = hlSchedEventForm;
   actions.hlSchedEventRemove = function (d) {
     const ev = (HLS.shown?.events || []).find(function (x) { return x.id === d.id; }); if (!ev) return;
-    ui.dialog({ title: tr('dlgEvtDelTitle'), text: tr('dlgEvtDelText', ev.title), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/events/' + encodeURIComponent(ev.id))); } });
+    ui.dialog({ title: tr('dlgEvtDelTitle'), text: tr('dlgEvtDelText', ev.title), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', ui.apiPath('/api/schedule/events/:id', { id: ev.id }))); } });
   };
   const REDRAWS = ['hl-sch-kind', 'hl-sch-topic', 'hl-evt-mode', 'hl-evt-remind'];
   document.addEventListener('change', function (e) { if (REDRAWS.includes(e.target?.id)) redrawForm(); }, { signal: ui.signal });

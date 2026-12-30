@@ -246,7 +246,7 @@ function hlDraftSlot(topic) {
 }
 async function hlDraftRevision(topic, slot) {
   if (slot.revision === undefined) {
-    const draft = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topic.id) + '/draft');
+    const draft = await hlFetch('GET', webApiPath('/api/topics/:id/draft', { id: topic.id }));
     // The normal read also returns the revision of an empty draft.
     // An editor without a revision can start from an empty slot.
     if (!draft.text && !(draft.refs && draft.refs.length)) slot.revision = draft.revision;
@@ -294,7 +294,7 @@ function hlDraftSchedule(topic, text, opts) {
     if (topic.attach?.length) {
       hlStageDraftAttachments(topic.id, hlAttachmentsInText(topic.attach, stored), revision + 1);
     }
-    const saved = await hlFetch('PUT', '/api/topics/' + encodeURIComponent(topic.id) + '/draft', {
+    const saved = await hlFetch('PUT', webApiPath('/api/topics/:id/draft', { id: topic.id }), {
       revision: revision, text: stored, replyTo: replyTo, quote: quote, refs: refs,
     });
     if (saved.conflict) return;
@@ -396,7 +396,7 @@ function hlDraftClearNow(topicId) {
     const slot = wasSending ? (t && hlDraftSlot(t)) : initialSlot;
     const edit = wasSending ? slot?.edit : initialEdit;
     if (wasSending) hlCancelDraftSave(topicId);
-    await hlFetch('DELETE', '/api/topics/' + encodeURIComponent(topicId) + '/draft');
+    await hlFetch('DELETE', webApiPath('/api/topics/:id/draft', { id: topicId }));
     if (slot) delete slot.revision;
     if (!slot || slot.edit === edit) {
       hlDraftUpsertLocal(topicId, '', Infinity, null, null, []);
@@ -426,7 +426,7 @@ function hlRunners(live, name) {
     return { who: turn.memberId, mid: turn.messageId, state: state, tip: who + ' ' + state, atLabel: '@ ' + who, stopLabel: tc('hl.composer.stopWho', who) };
   });
 }
-A.hlStopOne = function (d) { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/stop', { memberId: d.id }).catch(hlFail); };
+A.hlStopOne = function (d) { const t = HL.topic; if (t) hlFetch('POST', webApiPath('/api/topics/:id/stop', { id: t.id }), { memberId: d.id }).catch(hlFail); };
 function hlComposerTyped(e) {
   const ta = e.target, draft = hlComposerDraft();
   if (hlComposerSending(draft)) {

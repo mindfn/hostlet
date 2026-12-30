@@ -67,7 +67,7 @@ return function (ui) {
     loading = true;
     error = '';
     ui.render('summary');
-    void ui.request('GET', '/api/ops/usage?' + queryString).then(data => {
+    void ui.request('GET', ui.apiPath('/api/ops/usage', null, query)).then(data => {
       if (reading !== request || ui.signal.aborted) return;
       result = data;
     }, failure => {
@@ -234,8 +234,8 @@ const metricsView = (() => {
 const windows = ['100', '1000', '1h', '2d'];
 const kinds = ['http', 'topic', 'page', 'container', 'frame'];
 
-async function get(path, signal) {
-  const res = await fetch('/api/ops/' + path, { signal });
+async function getMetrics(url, signal) {
+  const res = await fetch(url, { signal });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   return res.json();
 }
@@ -316,7 +316,7 @@ return function (ui, collection) {
     data = presentation = undefined; failure = ''; selected = '';
     ui.render('recent');
     try {
-      const result = await get('metrics?' + new URLSearchParams({ kind, window }), ui.signal);
+      const result = await getMetrics(ui.apiPath('/api/ops/metrics', null, { kind, window }), ui.signal);
       if (revision === request && !ui.signal.aborted) data = result;
     } catch (error) {
       if (revision === request && !ui.signal.aborted) failure = error.message;
@@ -566,7 +566,7 @@ return function (ui, collection) {
   let active = false, kind = 'request', list, selected = '', rows = [], revision = 0, missingSample = false;
   const current = n => n === revision && !ui.signal.aborted;
   async function show(pick, n) {
-    const spans = pick ? await sampler.read('/api/ops/traces/' + pick.traceId + (pick.root ? '?root=' + pick.root : '')) : [];
+    const spans = pick ? await sampler.read(ui.apiPath('/api/ops/traces/:id', { id: pick.traceId }, pick.root ? { root: pick.root } : undefined)) : [];
     if (!current(n)) return;
     selected = pick ? recordKey(pick) : '';
     rows = waterfall(spans, t);
@@ -574,8 +574,7 @@ return function (ui, collection) {
   }
   async function read(id, n) {
     missingSample = false;
-    const query = new URLSearchParams({ kind });
-    const next = await sampler.read('/api/ops/traces?' + query);
+    const next = await sampler.read(ui.apiPath('/api/ops/traces', null, { kind }));
     if (!current(n)) return;
     list = next;
     return show(next.find(s => recordKey(s) === id) ?? next[0], n);
@@ -611,7 +610,7 @@ return function (ui, collection) {
         const [traceId, root] = trace.split('/');
         kind = 'request';
         load(async n => {
-          const spans = await sampler.read('/api/ops/traces/' + traceId + '?root=' + root);
+          const spans = await sampler.read(ui.apiPath('/api/ops/traces/:id', { id: traceId }, root ? { root } : undefined));
           if (!current(n)) return;
           const server = spans.find(s => s.name === 'http.server');
           missingSample = !server;

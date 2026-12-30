@@ -583,8 +583,7 @@ A.hlFloorEarlier = async function (d) {
   if (pending.has(d.anchor)) return;
   pending.add(d.anchor);
   try {
-    const page = await hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages?thread=' + encodeURIComponent(d.anchor) +
-      '&before=' + d.before + '&limit=20&summary=true');
+    const page = await hlFetch('GET', webApiPath('/api/topics/:id/messages', { id: t.id }, { thread: d.anchor, before: d.before, limit: 20, summary: true }));
     if (HL.topic !== t || t.floorPaging !== pending || (t.chatView || 'floors') !== 'floors') return;
     hlMergeMessageRange(t, page, t.before ?? 1);
     hlSetFloorOpen(t, d.mid, true);
@@ -635,7 +634,7 @@ A.hlRetry = function (d) {
   const retrying = t.retrying ??= new Set();
   if (retrying.has(d.mid)) return;
   retrying.add(d.mid);
-  return hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/turns/' + d.mid + '/retry', { turnId: d.turnId })
+  return hlFetch('POST', webApiPath('/api/topics/:id/turns/:mid/retry', { id: t.id, mid: d.mid }), { turnId: d.turnId })
     .then(function ({ queued }) {
       if (!queued || HL.topic !== t || t.live[d.mid]) return;
       const m = t.messages.find(function (message) { return message.id === d.mid; });

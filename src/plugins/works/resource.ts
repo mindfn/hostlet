@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-import { canonicalPath, encodedPath, HttpError, parseResource, refResource, topicPathResource } from 'hostlet/sdk';
+import { apiPath, canonicalPath, encodedPath, HttpError, parseResource, refResource, topicPathResource } from 'hostlet/sdk';
 import type { DirRef, ResourceRef, Topic } from 'hostlet/sdk';
 
 export const TOPIC_ROOT = '0';
@@ -61,7 +61,8 @@ export function resourceFile(topicId: string, roots: FileRoot[], resource: strin
   }
 }
 
-export const previewFile = (topicId: string, root: FileRoot, path: string) => `/p/${topicId}/${root.root}/${encodedPath(path)}`;
+export const previewFile = (topicId: string, root: FileRoot, path: string) =>
+  `${apiPath('/p/:topicId/:root', { topicId, root: root.root })}/${encodedPath(path)}`;
 
 /** Both the requested path and the resolved file must stay in the root. */
 export function insideFileRoot(dir: string, path: string): string {

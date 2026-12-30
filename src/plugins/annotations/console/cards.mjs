@@ -1,3 +1,4 @@
+import { apiPath } from '/sdk-browser/api-path.mjs';
 import { memberSelect } from '/pdl/library/member-select.mjs';
 import { floatingWindow } from '/pdl/library/floating-window.mjs';
 
@@ -99,9 +100,6 @@ export function annotationPopup(container, { t, signal, dismiss, cls = '' }) {
 }
 
 export function apiFor(topicId, signal) {
-  const path = '/api/topics/' + encodeURIComponent(topicId) + '/annotations';
-  const cardPath = (id) => path + '/' + encodeURIComponent(id);
-  const entryPath = (id, entry) => cardPath(id) + '/entries/' + encodeURIComponent(entry);
   const request = async (url, method = 'GET', body, allowMissing = false) => {
     const response = await fetch(url, {
       method, signal, headers: body ? { 'content-type': 'application/json' } : undefined,
@@ -112,18 +110,18 @@ export function apiFor(topicId, signal) {
     if (!response.ok) throw new Error(data.error || response.statusText);
     return data;
   };
-  const list = (filters) => request('/api/annotations?' + new URLSearchParams({ topicId, ...filters }));
+  const list = (filters) => request(apiPath('/api/annotations', null, { topicId, ...filters }));
   return {
     list: async (filters) => (await list(filters)).cards,
     document: async (resource) => (await list({ resource })).document,
-    read: (id) => request(cardPath(id), 'GET', undefined, true),
-    create: (resource, locator, excerpt, body, kind) => request(path, 'POST', { resource, locator, excerpt, body, kind }),
-    append: (id, body) => request(cardPath(id) + '/entries', 'POST', { body }),
-    ask: (id, to) => request(cardPath(id) + '/ask', 'POST', { to }),
-    edit: (id, entry, body) => request(entryPath(id, entry), 'PATCH', { body }),
-    removeEntry: (id, entry) => request(entryPath(id, entry), 'DELETE'),
-    decide: (id, outcome) => request(cardPath(id), 'PATCH', { outcome }),
-    remove: (id) => request(cardPath(id), 'DELETE'),
+    read: (id) => request(apiPath('/api/topics/:topicId/annotations/:id', { topicId, id }), 'GET', undefined, true),
+    create: (resource, locator, excerpt, body, kind) => request(apiPath('/api/topics/:topicId/annotations', { topicId }), 'POST', { resource, locator, excerpt, body, kind }),
+    append: (id, body) => request(apiPath('/api/topics/:topicId/annotations/:id/entries', { topicId, id }), 'POST', { body }),
+    ask: (id, to) => request(apiPath('/api/topics/:topicId/annotations/:id/ask', { topicId, id }), 'POST', { to }),
+    edit: (id, entry, body) => request(apiPath('/api/topics/:topicId/annotations/:id/entries/:entry', { topicId, id, entry }), 'PATCH', { body }),
+    removeEntry: (id, entry) => request(apiPath('/api/topics/:topicId/annotations/:id/entries/:entry', { topicId, id, entry }), 'DELETE'),
+    decide: (id, outcome) => request(apiPath('/api/topics/:topicId/annotations/:id', { topicId, id }), 'PATCH', { outcome }),
+    remove: (id) => request(apiPath('/api/topics/:topicId/annotations/:id', { topicId, id }), 'DELETE'),
   };
 }
 

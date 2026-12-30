@@ -7,8 +7,8 @@ export default function (ui) {
     listId: 'hl-sec-skill-sources',
     capPrefix: 'skill:',
     resource: 'skills.conflicts',
-    readPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/skills/conflicts'; },
-    pickPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/skills/conflict'; },
+    readPath(topicId) { return ui.apiPath('/api/topics/:id/skills/conflicts', { id: topicId }); },
+    pickPath(topicId) { return ui.apiPath('/api/topics/:id/skills/conflict', { id: topicId }); },
     normalize(raw) { return { items: Array.isArray(raw) ? raw : [] }; },
     itemId(item) { return item.place + ':' + item.name; },
     stateOf(item) {
@@ -64,7 +64,7 @@ export default function (ui) {
     history.replaceState(null, '', '#skills/' + encodeURIComponent(name));
     ui.render('page');
     if (state.texts[name]) { d.after?.(); return; }
-    ui.request('GET', '/api/skills/' + encodeURIComponent(name)).then(function (s) {
+    ui.request('GET', ui.apiPath('/api/skills/:name', { name })).then(function (s) {
       state.texts[name] = s.text;
       ui.render('page');
       if (ui.shown?.('skills') && state.sel === d.k) d.after?.();
@@ -112,7 +112,7 @@ export default function (ui) {
     hlSkillRowToggle(d) {
       const s = (state.data?.skills || []).find(function (x) { return x.name === d.k.slice(2); });
       if (!s) return;
-      return ui.request('POST', '/api/skills/' + encodeURIComponent(s.name) + '/' + (s.enabled ? 'disable' : 'enable')).catch(ui.fail);
+      return ui.request('POST', ui.apiPath('/api/skills/:name/:action', { name: s.name, action: s.enabled ? 'disable' : 'enable' })).catch(ui.fail);
     },
     hlSkillPickFile() {
       const form = ui.dialogState();
