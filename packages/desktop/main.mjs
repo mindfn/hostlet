@@ -4,7 +4,7 @@
 import { app, BaseWindow, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray, WebContentsView } from 'electron';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { homedir, userInfo } from 'node:os';
@@ -16,6 +16,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { CONSOLE_PERMISSIONS, isHostPage, isWebUrl, resolveBrowserSocketPath } from './cdp-policy.mjs';
 import { tcpListeners } from './listening.mjs';
 import { readPasteImage } from './paste-image.mjs';
+import { createDesktopUpdater, resolveUpdaterSocketPath, UPDATER_KEY_HEADER } from './updater.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ORIGIN = 'hostlet://app';
@@ -39,12 +40,19 @@ let socket = '';
 const KEY = randomBytes(32).toString('base64url');
 /** Separate 32B key for the private desktop built-in browser bridge (least privilege from the host socket key). */
 const BROWSER_KEY = randomBytes(32).toString('base64url');
+/** Separate 32B key for the private desktop updater bridge (isolated from both host and browser keys). */
+const UPDATER_KEY = randomBytes(32).toString('base64url');
 const WINDOWS = process.platform === 'win32';
+const LAUNCH_ENV_HOME = process.env.HOSTLET_HOME?.trim() || null;
+const LAUNCH_ENV_TOPICS = process.env.HOSTLET_TOPICS_DIR?.trim() || null;
 let host;
 let quitting = false;
+let upgradeStopMonitor = null;
+let activeBootstrapHome = null;
 let mainWindow;
 let browserPool;
 let browserBridge;
+let updaterBridge;
 let startupWindow;
 let hostReady = false;
 /** In a smoke run: every forwarded request with the Origin it carried and the host's answer. */
@@ -147,7 +155,7 @@ function loginShellEnv() {
   });
 }
 
-function startHost(shellEnv, recordedDataDir) {
+function startHost(shellEnv, recordedDataDir, pendingBoot = null) {
   if (quitting) return;
   hostReady = false;
   const env = {
@@ -157,11 +165,25 @@ function startHost(shellEnv, recordedDataDir) {
     HOSTLET_LISTEN_KEY: KEY,
     HOSTLET_DESKTOP_BROWSER: browserBridge.socketPath,
     HOSTLET_DESKTOP_BROWSER_KEY: BROWSER_KEY,
+    ...(updaterBridge ? {
+      HOSTLET_DESKTOP_UPDATER: updaterBridge.socketPath,
+      HOSTLET_DESKTOP_UPDATER_KEY: UPDATER_KEY,
+    } : {}),
   };
+  if (pendingBoot) {
+    if (pendingBoot.launchEnvHome) env.HOSTLET_HOME = pendingBoot.launchEnvHome;
+    else delete env.HOSTLET_HOME;
+    if (pendingBoot.launchEnvTopics) env.HOSTLET_TOPICS_DIR = pendingBoot.launchEnvTopics;
+    else delete env.HOSTLET_TOPICS_DIR;
+    if (pendingBoot.expectedHomeDir) env.HOSTLET_DESKTOP_EXPECT_HOME = pendingBoot.expectedHomeDir;
+    if (pendingBoot.expectedTopicsDir) env.HOSTLET_DESKTOP_EXPECT_TOPICS = pendingBoot.expectedTopicsDir;
+  }
   // The folder is passed as --home, not HOSTLET_HOME: the host treats an environment home as fixed, while a --home one
   // can be moved in Settings -> Storage (the host then records the new place in that folder's .env and migrates). An
   // explicit HOSTLET_HOME still wins.
-  const home = env.HOSTLET_HOME ? [] : ['--home', dataDir(recordedDataDir)];
+  const bootstrapHome = env.HOSTLET_HOME ? null : (pendingBoot?.launchBootstrapHome || dataDir(recordedDataDir));
+  activeBootstrapHome = bootstrapHome;
+  const home = bootstrapHome ? ['--home', bootstrapHome] : [];
   delete env.HOSTLET_HOST;
   delete env.HOSTLET_PORT;
   delete env.ELECTRON_RUN_AS_NODE;
@@ -187,6 +209,12 @@ function startHost(shellEnv, recordedDataDir) {
     hostReady = false;
     // Something the host started may still hold its stderr open.
     await Promise.race([heard, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    if (upgradeStopMonitor) {
+      const monitor = upgradeStopMonitor;
+      upgradeStopMonitor = null;
+      monitor.onExit(code, signal);
+      return;
+    }
     if (!quitting) fail(`hostlet stopped (${signal ?? `exit code ${code}`}).\n\n${said}`.trim());
   });
 }
@@ -196,6 +224,10 @@ function fail(text) {
   if (failed) return;
   failed = true;
   closeStartup();
+  if (updaterBridge) {
+    const stage = String(text).includes('HOSTLET_HOME_MISMATCH') ? 'home-dir-mismatch' : 'boot-not-ready';
+    updaterBridge.settleBootFailure(stage, text);
+  }
   console.error(`[desktop] ${text}`);
   if (SMOKE) { process.exitCode = 1; return void app.quit(); }
   dialog.showErrorBox('Hostlet', text);
@@ -434,11 +466,70 @@ function openStartup() {
   void startupWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
 }
 
+/**
+ * Graceful host stop exclusively for desktop upgrades: reuses the normal stop signal / socket stop route,
+ * NEVER sends SIGKILL or taskkill on timeout, and ignores late exits after timeout cancellation.
+ */
+function requestHostStopForUpgrade() {
+  const running = host;
+  if (!running) {
+    return { promise: Promise.resolve({ clean: true, code: 0, signal: null }), cancel: () => {} };
+  }
+  let cancelled = false;
+  let answered = false;
+  let retryTimer;
+  let resolveExit;
+  const promise = new Promise((resolve) => { resolveExit = resolve; });
+  const monitor = {
+    onExit(code, signal) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      if (cancelled) return;
+      resolveExit({ clean: code === 0 && signal === null, code, signal });
+    },
+  };
+  upgradeStopMonitor = monitor;
+  if (WINDOWS) {
+    const body = '{}';
+    let retry;
+    const sendStop = () => {
+      if (answered || cancelled) return;
+      const req = request({
+        socketPath: socket, agent: false, method: 'POST', path: '/api/host/stop',
+        headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        if ((res.statusCode ?? 500) < 400) { answered = true; clearTimeout(retryTimer); retryTimer = undefined; }
+        else retry();
+      });
+      req.once('error', retry);
+      req.end(body);
+    };
+    retry = () => {
+      if (answered || cancelled || retryTimer) return;
+      retryTimer = setTimeout(() => { retryTimer = undefined; sendStop(); }, 100);
+    };
+    sendStop();
+  } else {
+    running.kill('SIGTERM');
+  }
+  return {
+    promise,
+    cancel() {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      if (upgradeStopMonitor === monitor) upgradeStopMonitor = null;
+    },
+  };
+}
+
 /** Stop the host before leaving; bin/hostlet.js passes the signal on and the host stops its members cleanly. */
 app.on('before-quit', (event) => {
   if (quitting && !host) return;
   quitting = true;
   void browserBridge?.close().catch(() => {});
+  void updaterBridge?.close().catch(() => {});
   browserPool?.dispose();
   if (!host) return;
   event.preventDefault();
@@ -530,6 +621,7 @@ async function smoke() {
   const hostApiSnapshots = await mainWindow.webContents.executeJavaScript(`Promise.all([
     fetch('/api/host/status').then((r) => r.json()),
     fetch('/api/host/paths').then((r) => r.json()),
+    fetch('/api/host/update').then((r) => r.json()),
   ])`);
   const containsSecret = (value, needle) => {
     if (typeof value === 'string') return value.includes(needle);
@@ -541,6 +633,30 @@ async function smoke() {
   };
   result.browserKeyLeaked = containsSecret(hostApiSnapshots, BROWSER_KEY);
   result.browserSocketLeaked = containsSecret(hostApiSnapshots, browserBridge.socketPath);
+  result.updaterKeyLeaked = containsSecret(hostApiSnapshots, UPDATER_KEY);
+  result.updaterSocketLeaked = updaterBridge ? containsSecret(hostApiSnapshots, updaterBridge.socketPath) : false;
+  result.updaterBridge = await (async () => {
+    if (!updaterBridge) return { ok: false, error: 'missing' };
+    const call = (method, path, headers = {}, body) => new Promise((resolveCall, rejectCall) => {
+      const payload = body === undefined ? undefined : JSON.stringify(body);
+      const req = request({
+        socketPath: updaterBridge.socketPath, agent: false, method, path,
+        headers: { ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}), ...headers },
+      }, async (res) => {
+        let text = '';
+        for await (const chunk of res.setEncoding('utf8')) text += chunk;
+        resolveCall({ status: res.statusCode, body: JSON.parse(text) });
+      });
+      req.once('error', rejectCall);
+      if (payload) req.end(payload); else req.end();
+    });
+    const noKey = await call('GET', '/info');
+    const info = await call('GET', '/info', { [UPDATER_KEY_HEADER]: UPDATER_KEY });
+    const badApply = await call('POST', '/apply', { [UPDATER_KEY_HEADER]: UPDATER_KEY }, {
+      taskId: 'upd_0123456789abcdef', version: '9.9.9', assetName: 'bad.bin', expectedSha256: '0'.repeat(64), expectedHomeDir: app.getPath('userData'),
+    });
+    return { ok: noKey.status === 403 && info.status === 200 && badApply.status === 400, noKey: noKey.status, info: info.status, badApply: badApply.status };
+  })();
   // The page of another origin goes in a frame of the console. The console may still replace its page once (see
   // above), which drops the frame: put it in again until it is there and loaded.
   const otherOrigin = new URL(otherUrl).origin;
@@ -654,6 +770,8 @@ async function smoke() {
     && result.desktopEmbed?.poppedOut === true && result.desktopEmbed?.dockedBackSameView === true && result.desktopEmbed?.closedCleanly === true
     && result.hostProcesses === 2 && result.withoutKey === 403
     && result.browserKeyLeaked === false && result.browserSocketLeaked === false
+    && result.updaterKeyLeaked === false && result.updaterSocketLeaked === false
+    && result.updaterBridge?.ok === true
     && result.eventsAfterRestart === 'open'
     && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
     && Array.isArray(result.shellAfterCloseListening) && result.shellAfterCloseListening.length === 0
@@ -709,8 +827,53 @@ app.whenReady().then(async () => {
   } catch (error) {
     return fail(error.message);
   }
+  let pendingBoot = null;
+  if (app.isPackaged || SMOKE) {
+    try {
+      const hostPkgVersion = JSON.parse(readFileSync(join(HOSTLET_ROOT, 'package.json'), 'utf8')).version;
+      const appVersion = app.isPackaged ? app.getVersion() : hostPkgVersion;
+      updaterBridge = createDesktopUpdater({
+        userDataDir: app.getPath('userData'),
+        socketPath: resolveUpdaterSocketPath(app.getPath('userData')),
+        key: UPDATER_KEY,
+        appVersion,
+        isPackaged: app.isPackaged,
+        execPath: process.execPath,
+        launchEnvHome: LAUNCH_ENV_HOME,
+        launchEnvTopics: LAUNCH_ENV_TOPICS,
+        getLaunchBootstrapHome: () => activeBootstrapHome,
+        openPath: (filePath) => shell.openPath(filePath),
+        requestHostStop: requestHostStopForUpgrade,
+        exitForUpgrade: () => {
+          quitting = true;
+          void browserBridge?.close().catch(() => {});
+          void updaterBridge?.close().catch(() => {});
+          browserPool?.dispose();
+          app.exit(0);
+        },
+        onUpgradeFailed: (record) => {
+          if (!SMOKE && record?.error) {
+            dialog.showErrorBox('Hostlet', `${record.error}${record.recoveryPath ? `\n\n${record.recoveryPath}` : ''}`);
+          }
+          if (!host) {
+            quitting = true;
+            void browserBridge?.close().catch(() => {});
+            void updaterBridge?.close().catch(() => {});
+            browserPool?.dispose();
+            app.quit();
+          }
+        },
+        helperHeadless: SMOKE,
+        getHostPid: () => host?.pid,
+      });
+      await updaterBridge.start();
+      pendingBoot = updaterBridge.reconcileOnBoot().pendingBoot;
+    } catch (error) {
+      return fail(error.message);
+    }
+  }
   const [environment, recorded] = await Promise.all([shellEnv, recordedDataDir]);
-  startHost(environment, recorded);
+  startHost(environment, recorded, pendingBoot);
   try { if (!await untilListening()) return; }
   catch (error) { return fail(error.message); }
   hostReady = true;

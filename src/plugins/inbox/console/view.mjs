@@ -392,6 +392,7 @@ export default function (ui) {
         const run = function (values) {
           return ui.request(action.method, action.path, Object.assign({}, action.body, values)).then(function (result) {
             if (typeof result?.feedback === 'string') ui.toast(result.feedback);
+            if (typeof ui.emit === 'function') ui.emit('notice.action', { method: action.method, path: action.path, result: result });
           });
         };
         if (!action.confirm) return run().catch(function (error) { ui.fail(error); });

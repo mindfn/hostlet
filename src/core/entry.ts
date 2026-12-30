@@ -377,6 +377,12 @@ export interface Entry {
    * public operations, logs or member subprocess environments.
    */
   readonly desktopBrowser?: { readonly socket: string; readonly key: string };
+  /**
+   * Private desktop updater bridge endpoint (HOSTLET_DESKTOP_UPDATER[_KEY]), only present when launched by
+   * the desktop shell on a local socket. Separate 32B key from `desktopBrowser`; never exposed to public
+   * operations, logs or member subprocess environments.
+   */
+  readonly desktopUpdater?: { readonly socket: string; readonly key: string };
 }
 
 type StaticTarget = { dir: string; path: string; append?: (file: string, mime: string) => string | undefined };
@@ -532,6 +538,18 @@ export function entryPlugin(home: Home): Plugin {
         }
         checkSocketPath(browserSocket, true, 'HOSTLET_DESKTOP_BROWSER');
         desktopBrowser = Object.freeze({ socket: browserSocket, key: browserKey });
+      }
+      const updaterSocket = socket ? process.env.HOSTLET_DESKTOP_UPDATER || undefined : undefined;
+      const updaterKey = socket ? process.env.HOSTLET_DESKTOP_UPDATER_KEY || undefined : undefined;
+      delete process.env.HOSTLET_DESKTOP_UPDATER;
+      delete process.env.HOSTLET_DESKTOP_UPDATER_KEY;
+      let desktopUpdater: { readonly socket: string; readonly key: string } | undefined;
+      if (updaterSocket || updaterKey) {
+        if (!updaterSocket || !updaterKey?.trim()) {
+          throw new Error('HOSTLET_DESKTOP_UPDATER and HOSTLET_DESKTOP_UPDATER_KEY must both be set. / HOSTLET_DESKTOP_UPDATER 和 HOSTLET_DESKTOP_UPDATER_KEY 必须成对提供。');
+        }
+        checkSocketPath(updaterSocket, true, 'HOSTLET_DESKTOP_UPDATER');
+        desktopUpdater = Object.freeze({ socket: updaterSocket, key: updaterKey });
       }
       if (socket) checkSocketPath(socket, !!key);
       else if (host !== requested) log('entry', 'Only loopback listeners are supported, using 127.0.0.1');
@@ -1159,6 +1177,7 @@ export function entryPlugin(home: Home): Plugin {
         ...(socket ? { socket } : {}),
         ...(key ? { socketKey: key } : {}),
         ...(desktopBrowser ? { desktopBrowser } : {}),
+        ...(desktopUpdater ? { desktopUpdater } : {}),
         route,
         group(name, about) {
           if (groups.has(name)) throw new Error(`group already declared: ${name}`);

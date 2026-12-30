@@ -1230,6 +1230,8 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
   const openedExternal: string[] = [];
   const snapshots: Array<Record<string, unknown>> = [];
   const focusRequests: Array<{ topicId: string; tabId: number }> = [];
+  const orderLog: string[] = [];
+  const beforeRequestHandlers: Array<(details: Record<string, unknown>, cb: (res: { cancel?: boolean }) => void) => void> = [];
   let failCapture = false;
   let captureGate: (() => void) | null = null;
   let captureEntered: (() => void) | null = null;
@@ -1294,6 +1296,7 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
     stop() { this.loading = false; this.emit('did-stop-loading'); }
     send(ch: string, payload: unknown) { this.sent.push({ ch, payload }); }
     isDevToolsOpened() { return this.devTools; }
+    getType() { return 'window'; }
     openDevTools() { this.devTools = true; this.emit('devtools-opened'); }
     closeDevTools() { this.devTools = false; this.emit('devtools-closed'); }
     async capturePage() {
@@ -1321,7 +1324,11 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
         setPermissionRequestHandler() {},
         setPermissionCheckHandler() {},
         setDevicePermissionHandler() {},
-        webRequest: { onBeforeRequest() {} },
+        webRequest: {
+          onBeforeRequest(fn: (details: Record<string, unknown>, cb: (res: { cancel?: boolean }) => void) => void) {
+            beforeRequestHandlers.push(fn);
+          },
+        },
         getUserAgent: () => 'FakeElectron',
         cookies: { get: async () => [], set: async () => {} },
         clearStorageData: async () => {},
@@ -1338,8 +1345,14 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
     here: dir,
     smoke: true,
     zh: true,
-    onStateChange: (s: Record<string, unknown>) => snapshots.push(s),
-    onFocusTopicTab: (f: { topicId: string; tabId: number }) => focusRequests.push(f),
+    onStateChange: (s: Record<string, unknown>) => {
+      snapshots.push(s);
+      orderLog.push(`state:${String((s as { revision?: number }).revision ?? '')}`);
+    },
+    onFocusTopicTab: (f: { topicId: string; tabId: number }) => {
+      focusRequests.push(f);
+      orderLog.push(`focus:${f.topicId}:${f.tabId}`);
+    },
   });
   const bridge = createCdpBridge({ pool, key, socketPath });
   await bridge.start();
@@ -1438,6 +1451,24 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
   assert.equal(entry.wc.getURL(), 'https://agent.example/dashboard');
   const dtOn = pool.toggleDevTools(agentTab.tabId);
   assert.equal(dtOn.open, true);
+  // 4b. Session webRequest must allow Electron's internal remote/devtools frontend (devtools://devtools/ & devtools://theme/)
+  //     while strictly blocking registered page tabs, unregistered window WebContents, WebContents-less requests, and chrome/file/hostlet!
+  assert.ok(beforeRequestHandlers.length >= 1);
+  const checkBeforeRequest = (details: Record<string, unknown>): boolean => {
+    let allowed = false;
+    beforeRequestHandlers[0]!(details, (res) => { allowed = !res.cancel; });
+    return allowed;
+  };
+  const fakeRemoteDtWc = { getType: () => 'remote' };
+  const fakeWindowWc = { getType: () => 'window' };
+  assert.equal(checkBeforeRequest({ url: 'devtools://devtools/bundled/devtools_app.html', webContents: fakeRemoteDtWc }), true, 'remote DevTools frontend must load bundled DevTools UI');
+  assert.equal(checkBeforeRequest({ url: 'devtools://theme/colors.css?sets=ui,chrome', webContents: fakeRemoteDtWc }), true, 'remote DevTools frontend must load theme CSS');
+  assert.equal(checkBeforeRequest({ url: 'devtools://devtools/bundled/devtools_app.html', webContents: entry.wc }), false, 'registered page tab must NEVER load devtools://');
+  assert.equal(checkBeforeRequest({ url: 'devtools://devtools/bundled/devtools_app.html', webContents: fakeWindowWc }), false, 'window WebContents must NEVER load devtools://');
+  assert.equal(checkBeforeRequest({ url: 'devtools://devtools/bundled/devtools_app.html', webContents: undefined }), false, 'WebContents-less request (e.g. ServiceWorker) must NEVER load devtools://');
+  assert.equal(checkBeforeRequest({ url: 'chrome://settings', webContents: fakeRemoteDtWc }), false, 'remote DevTools frontend still cannot load chrome://');
+  assert.equal(checkBeforeRequest({ url: 'file:///etc/passwd', webContents: fakeRemoteDtWc }), false, 'remote DevTools frontend still cannot load file://');
+  assert.equal(checkBeforeRequest({ url: 'hostlet://app/', webContents: fakeRemoteDtWc }), false, 'remote DevTools frontend still cannot load hostlet://');
   const dtOff = pool.toggleDevTools(agentTab.tabId);
   assert.equal(dtOff.open, false);
   pool.openTabExternal(agentTab.tabId);
@@ -1469,7 +1500,15 @@ test('browser-pool Step 3 lifecycle: dock/freeze/fallback, lossless popOut/dockB
   assert.equal(pool.dockTab(sa.tabId, mainWin, { x: 0, y: 0, width: 400, height: 300 }).ok, false, 'non-topic tab cannot be docked without explicit topic adoption');
   assert.equal(pool.listTabsForTopic('top_s3').some((e: { tabId: number }) => e.tabId === sa.tabId), false);
   // Click toolbar "dock" button (sender-verified): moves standalone window into active topic top_s3 and attaches CDP!
+  orderLog.length = 0;
+  snapshots.length = 0;
   pool.handleToolbarCommand(saRefs.toolbar, 'dock');
+  // State snapshot (already carrying topicId: 'top_s3') MUST be emitted synchronously BEFORE onFocusTopicTab fires!
+  const focusIdx = orderLog.indexOf(`focus:top_s3:${sa.tabId}`);
+  assert.ok(focusIdx >= 1, `expected synchronous state emit before focus, got ${JSON.stringify(orderLog)}`);
+  assert.match(orderLog[focusIdx - 1]!, /^state:/);
+  const preFocusSnap = snapshots[focusIdx - 1] as { tabs?: Array<{ tabId: number; topicId: string | null }> };
+  assert.equal(preFocusSnap.tabs?.find((x) => x.tabId === sa.tabId)?.topicId, 'top_s3', 'state snapshot emitted before focus must already assign topicId');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(saEntry.topicId, 'top_s3');
   assert.equal(saEntry.wc.isDestroyed(), false);

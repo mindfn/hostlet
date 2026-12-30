@@ -68,6 +68,7 @@ textarea.input { height: auto; min-height: calc(3lh + 2 * var(--sp-s)); padding:
 .toolbar { display: flex; gap: var(--sp-s); align-items: center; flex-wrap: wrap; }   /* 一排控件：和上下的块同一条左右边 */
 .toolbar::before { content: ''; flex: none; width: 0; height: var(--field-h); margin-right: calc(-1 * var(--sp-s)); }   /* 撑住一个字段高（不用 min-height：竖排弹性盒里写了 min-height 这一排会被压扁）：按条件出现的字段（排序下拉……）来去时这一排不变高矮 */
 .toolbar .grow { flex: 1; }
+.toolbar > .input.grow { flex: 1 1 0; min-width: 0; width: auto; }
 .toolbar:has(> .pdl-ellipsis) { flex-wrap: nowrap; }
 .search { position: relative; min-width: var(--span-3); flex: 1 1 var(--span-4); max-width: var(--search-max, var(--span-4)); }   /* 宽度是容器给的 token（列表栏、弹窗行里铺满），不是各页自己补 */
 .search > .search-go { position: absolute; left: var(--sp-xs); top: 50%; transform: translateY(-50%); width: var(--ctl-xs); height: var(--ctl-xs); display: grid; place-items: center; padding: 0; border: 0; border-radius: var(--r-s); background: none; color: var(--fg-faint); cursor: pointer; }

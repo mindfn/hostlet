@@ -1,6 +1,38 @@
 {
   "releases": [
     {
+      "tag": "v0.1.0-alpha.11",
+      "date": "2026-12-30",
+      "title": {
+        "en": "Built-in desktop browser, verified in-app auto-updates, tree drag ordering & in-place Office editing",
+        "zh": "桌面内置浏览器、校验后一键自动升级、主题树拖拽排序与 Office 原地编辑"
+      },
+      "summary": {
+        "en": "A feature-packed release for desktop ergonomics and everyday workflows. The desktop app now embeds a built-in browser directly in the workbench and supports verified one-click updates, topics reorder by dragging anywhere in the tree, DOCX and XLSX files edit in place, and recovery, routing, and notifications are unified. After upgrading Hostlet, update the `browser`, `feishu`, and `weixin` official plugins once their new releases are published.",
+        "zh": "聚焦桌面体验与日常协作的大版本：桌面版新增嵌入工作台的内置浏览器与强校验一键升级，主题支持树内直接拖拽排序与移层，DOCX / XLSX 支持查看器原地轻量编辑，异常恢复、主题路由与收件箱通知也全部统一。请先升级 Hostlet 到本版，待新版插件上线后再更新 `browser`、`feishu` 和 `weixin` 官方插件。"
+      },
+      "highlights": {
+        "en": [
+          "After upgrading: upgrade Hostlet to `v0.1.0-alpha.11` first, then update the official `browser`, `feishu`, and `weixin` plugins once their `>=0.1.0-alpha.11` releases are available for the desktop built-in browser backend and owner private-chat identity (`computer-use` and `github` also refresh their Hostlet version range). Existing data from `v0.1.0-alpha.7` onward upgrades automatically at startup (schema v8) with automatic backups",
+          "Built-in desktop browser: the desktop app embeds a zero-TCP built-in browser inside the workbench preview (`ws.preview`) with per-topic tab and Agent-action isolation while regular tabs share the desktop browser's persistent login state (`persist:browser`, alongside ephemeral sessions), background Agent tab activity badges that never steal focus, and lossless pop-out and dock-back windows. Works together with the updated `browser` plugin over a private local bridge",
+          "In-app auto-updates: desktop installs check GitHub Releases automatically (with a 24-hour cooldown and a manual check on the About page), download installers with mandatory SHA-256 verification, ask for confirmation before a clean host shutdown, and restart into the new version on macOS and Windows (with read-only / data-inside-app safeguards and an external `RECOVERY.txt` guide). npm installs show the exact versioned upgrade command and reuse host restart; source checkouts skip automatic checks",
+          "Topics, onboarding & inbox: the home screen lets you pick local clients to start your first conversation and jump into 1-on-1 chats with enabled agents. Topic pinning is replaced by direct drag-and-drop reordering and reparenting in the tree, with undo. You can clear sidebar unread counts by active topic scope without clearing inbox receipts, notices now group by source with actionable items first, and the Approvals page adds search, bounded scrolling, op grouping, and pagination",
+          "Office editing, terminal & routing: DOCX and XLSX files support lightweight in-place editing right inside the viewer alongside read-only preview and local default-app open. Members can ask the owner to run a command in a local workbench terminal via approval card. Topics use unified `recent` or fixed-target routing with local visibility badges and external channel participants routed cleanly through plugin channels",
+          "Unified recovery & platform fixes: `member-health`, `member-relay`, and `recovery` consolidate into one built-in `recovery` plugin with policy-scoped credentials, outage auto-retry, lossless short recovery, and history retention; quota windows name the exact models they limit. The console caches the 5 most recent topics to remove cold-switch jumps, keeps you on a plugin page during hot reload, improves phone touch targets and landscape drawers, and supports full migration undo and batched ACL handling on Windows",
+          "For plugin authors: `topics.update` replaces `defaultMember` with `routing` (`{ mode: 'recent' } | { mode: 'fix', target }`) and removes `pinned` in favor of tree ordering (`beforeId` / `afterId` / `parentId`; `cursor.rank` and `parents[].cursor.rank` are removed from `topics.navigation`). `channel.send` resolves `targets[]` in the destination topic (including external URIs and topic-scoped handles). `files.save` replaces `runs` with `text`, `segments` (DOCX), or `cells` (XLSX), and `hostlet/sdk` removes `WordParagraph`. Plugin data now lives under `data/<id>/` separate from plugin code, and per-member personas live in `members.json`"
+        ],
+        "zh": [
+          "升级后更新插件：请先将 Hostlet 升级到 `v0.1.0-alpha.11`，待对应新版插件上线后再更新官方 `browser`、`feishu` 和 `weixin` 插件（均要求宿主 `>=0.1.0-alpha.11`）以启用桌面内置浏览器后端与机主私聊身份（`computer-use` 与 `github` 也同步补齐宿主版本声明）。`v0.1.0-alpha.7` 起的存量数据会在启动时自动备份并升级（数据版本 v8），无需手工迁移",
+          "桌面内置浏览器：桌面版在工作台预览区（`ws.preview`）原生嵌入零 TCP 的内置浏览器，普通标签共享桌面登录态（`persist:browser`，另支持无痕会话），按主题隔离标签与 Agent 操作范围，Agent 后台操作只亮徽标与胶囊不抢屏，并支持与独立浏览器窗口无损移交和回贴；配合新版 `browser` 插件经私有本地通道使用",
+          "自动检测与校验后一键升级：桌面安装版支持自动（24 小时冷却）与在「关于」页手动检查 GitHub Releases 新版本，下载后强制核对 SHA-256 摘要，经明确确认后先优雅停机落盘再由独立助手覆盖安装并自动重启（支持 macOS `.dmg` 与 Windows `.exe`，含只读/数据在 `.app` 内安全降级与外部 `RECOVERY.txt` 恢复指引）；npm 安装版给出精确版本号升级命令并复用宿主重启，源码模式静默跳过",
+          "主题树、首启引导与收件箱：首页支持直接挑选本机客户端开启首条对话，并支持直达单个启用成员的 1v1 对话；主题置顶改为树内直接拖拽排序与跨层移动（支持撤销）；左侧栏支持按当前主题范围一键清未读而不影响收件箱回执；通知默认按来源分组并优先展示可操作项；审批页新增搜索、有界滚动、按操作分组与分页",
+          "Office 原地编辑、本地终端与主题路由：DOCX 和 XLSX 文件支持在查看器内原地轻量编辑，并保留只读预览与本机默认应用打开；成员可通过审批卡请求机主在本地工作台终端执行单条命令；主题统一为「最近对话 / 指定对象」路由并标注局部可见范围，外部通道参与者经插件通道统一路由",
+          "统一异常恢复与跨平台修复：`member-health`、`member-relay` 与 `recovery` 合并为统一内置 `recovery` 插件，支持按策略隔离凭据、断网自动重试、短障无损恢复与历史清理，额度窗口标明受限模型；控制台缓存最近 5 个主题消除冷切换跳动，插件热载期间保留当前页，手机端触控热区与横屏抽屉更顺手，Windows 支持迁移撤销与批量私有 ACL 提速",
+          "插件作者：`topics.update` 用 `routing`（`{ mode: 'recent' } | { mode: 'fix', target }`）替代 `defaultMember`，并移除 `pinned` 改由树排序参数（`beforeId` / `afterId` / `parentId`）维护，`topics.navigation` 移除 `cursor.rank` 与 `parents[].cursor.rank`；`channel.send` 的 `targets[]` 在目标主题内解析（含外部 URI 与主题级句柄）；`files.save` 移除 `runs` 改收 `text`、`segments`（DOCX）或 `cells`（XLSX），`hostlet/sdk` 移除 `WordParagraph`；插件自有数据统一落在 `data/<id>/` 与代码分离，成员人设迁入 `members.json`"
+        ]
+      }
+    },
+    {
       "tag": "v0.1.0-alpha.10",
       "date": "2026-12-26",
       "title": {

@@ -562,7 +562,7 @@ function pvControl(c, sc, root) {
         id: id, value: draft ? pdlDraftValue(id) : val, placeholder: P(c.placeholder), label: P(c.label),
         input: draft ? 'pdlField' : P(c.input), change: c.change, data: data, on: P(c.on),
         mono: P(c.mono), disabled: P(c.disabled), ro: P(c.ro), invalid: P(c.invalid)
-      }) : '<input class="input' + (P(c.mono) ? ' mono' : '') + '" id="' + h(id) + '" value="' + h(val == null ? '' : val) + '" placeholder="' + pvText(c.placeholder, sc, root) + '"' + (c.input ? ' data-input="' + c.input + '"' : '') + (c.change ? ' data-change="' + c.change + '"' : '') + data + (P(c.num) ? ' inputmode="numeric"' : '') + (P(c.ro) ? ' readonly' : '') + (P(c.invalid) ? ' aria-invalid="true"' : '') + (inputType ? ' type="' + inputType + '"' : '') + (c.max ? ' maxlength="' + c.max + '"' : '') + (c.label || c.placeholder ? ' aria-label="' + pvText(c.label || c.placeholder, sc, root) + '"' : '') + (P(c.disabled) ? ' disabled' : '') + onAttrs(c.on) + '>';
+      }) : '<input class="input' + (P(c.mono) ? ' mono' : '') + (c.grow ? ' grow' : '') + '" id="' + h(id) + '" value="' + h(val == null ? '' : val) + '" placeholder="' + pvText(c.placeholder, sc, root) + '"' + (c.input ? ' data-input="' + c.input + '"' : '') + (c.change ? ' data-change="' + c.change + '"' : '') + data + (P(c.num) ? ' inputmode="numeric"' : '') + (P(c.ro) ? ' readonly' : '') + (P(c.invalid) ? ' aria-invalid="true"' : '') + (inputType ? ' type="' + inputType + '"' : '') + (c.max ? ' maxlength="' + c.max + '"' : '') + (c.label || c.placeholder ? ' aria-label="' + pvText(c.label || c.placeholder, sc, root) + '"' : '') + (P(c.disabled) ? ' disabled' : '') + onAttrs(c.on) + '>';
       const inp = ctl + (c.post ? ' <span class="vw-meta">' + pvText(c.post, sc, root) + '</span>' : '');   /* post：框后的单位 */
       /* listFrom：候选（字符串，或 { v, label, sub }）——框尾一个下拉按钮，点开组件库的菜单，选中的写回框里（inputs.js 的 comboOpen） */
       /* reload：候选是读来的，可以重读——框尾一直有一个刷新（{ act, args, busy, tip, why }，读的时候它自己转；why 有值 = 这次不能读，置灰、悬停说原因） */
@@ -1370,7 +1370,13 @@ Object.assign(PDL_BLOCKS, {
     const xs = pvList(b.from, sc, root);   /* 一排标签页只有一个样子；声明了 close 的每个标签带 ×；滚动只裹标签，后置按钮留在外侧不被滚走 */
     const strip = pvRepeatRows(b, sc, root, xs, function (x, r) {
       const on = !!pv(b.selected, x, r);
-      const tab = '<button type="button" role="tab" aria-selected="' + on + '" data-act="' + b.act + '"' + pvArgs(b.args, x, r) + ' data-tip="' + pvText(b.tip, x, r) + '">' + pvParts(b.parts, x, r) + '</button>';
+      const inner = Array.isArray(b.parts)
+        ? b.parts.map(function (p) {
+            const out = pvPart(p, x, r);
+            return out && !/^</.test(out) ? '<span class="pdl-ellipsis">' + out + '</span>' : out;
+          }).filter(Boolean).join('')
+        : pvParts(b.parts, x, r);
+      const tab = '<button type="button" role="tab" aria-selected="' + on + '" data-act="' + b.act + '"' + pvArgs(b.args, x, r) + ' data-tip="' + pvText(b.tip, x, r) + '">' + inner + '</button>';
       return '<span class="wpv-tab' + (on ? ' on' : '') + '">' + tab + (b.close ? pvControl(b.close, x, r) : '') + '</span>';
     }).html;
     return '<div class="wpv-tabs"><div class="scroll-x wpv-tabs-strip" role="tablist"' + (b.label ? ' aria-label="' + pvText(b.label, sc, root) + '"' : '') + '>' + strip + '</div>' + pvControls(b.after, sc, root) + '</div>';

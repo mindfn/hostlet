@@ -9896,9 +9896,10 @@ test('topic plugin switches hide registered views and keep blocked skill control
 
 test('the restart plugin declares its waiting inserts and the shell stays generic', () => {
   const fragment = JSON.parse(readPlugin('ops/console/pdl.json'));
-  assert.deepEqual(fragment.inserts.slice(-2).map((insert: { id: string; anchor: string; at: string }) => [insert.id, insert.anchor, insert.at]), [
+  assert.deepEqual(fragment.inserts.slice(-3).map((insert: { id: string; anchor: string; at: string }) => [insert.id, insert.anchor, insert.at]), [
     ['composer-waiting', 'composer.lanes', 'after'],
     ['delivery-notice', 'main.chat', 'inside'],
+    ['host-update', 'hl-about-links-section', 'before'],
   ]);
   assert.equal(fragment.popups['restart.waiting'].at, 'center');
   assert.equal(fragment.views['restart.waiting'].blocks[0].title, 't:ops.waitList');
@@ -28886,6 +28887,8 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
   assert.match(html1, /data-native-viewport="1"/);
   assert.doesNotMatch(html1, /<iframe/);
   assert.match(html1, /wpv-tabs/);
+  assert.match(html1, /<button[^>]*role="tab"[^>]*><span class="pdl-ellipsis">Agent A<\/span><\/button>/, 'tab label text must be wrapped in .pdl-ellipsis so it never overlaps the close icon');
+  assert.match(html1, /<input class="input grow" id="hl-preview-url"/, 'URL input with grow:true must carry .grow so toolbar stays single-line even in popped-out/empty states');
 
   // 3. While watching unpinned, Agent opens tab 2 -> spectator automatically follows tab 2.
   nav.run(`__pushState({
@@ -29073,7 +29076,8 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
   assert.equal(nav.run('__staleRaceImg'), null, 'superseded async freeze must not paint stale PNG');
   assert.equal(nav.run('__docksAfterPopPush'), 0, 'popped-out window state push must never trigger re-dock');
 
-  // 6. Focus handoff from detached window back to topic opens preview on requested tab.
+  // 6. Focus handoff from detached window back to topic opens preview on requested tab — BOTH normal order (state -> focus)
+  //    AND out-of-order IPC (focus arrives before state assigns topicId to the newly adopted standalone tab)!
   nav.run(`__pushState({
     revision: 7, dockedTabId: null, activeAgentTabs: {},
     tabs: [
@@ -29083,6 +29087,22 @@ test('desktop ws.preview unifies tabs, spectator focus rules, activity badge/cap
   nav.run(`navTabs('panel').open = false; __pushFocus({ topicId: 'top_a', tabId: 9 });`);
   assert.equal(nav.run('hlViewOpen("preview")'), true);
   assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 9);
+
+  // 6b. Out-of-order focus (focus arrives BEFORE state updates standalone tab 10 into top_a) must retain pending focus and select tab 10 once state arrives!
+  nav.run(`
+    navTabs('panel').open = false;
+    __pushFocus({ topicId: 'top_a', tabId: 10 });
+  `);
+  assert.equal(nav.run('hlViewOpen("preview")'), false, 'must wait for state snapshot containing tab 10 instead of wiping selection on stale state');
+  nav.run(`__pushState({
+    revision: 71, dockedTabId: null, activeAgentTabs: {},
+    tabs: [
+      { tabId: 9, topicId: 'top_a', url: 'https://docked-back.example/', title: 'Docked Back', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+      { tabId: 10, topicId: 'top_a', url: 'https://adopted-standalone.example/', title: 'Adopted Standalone', loading: false, canGoBack: false, canGoForward: false, origin: 'human', adoptedByHuman: true, ephemeral: false, mode: 'parked', devToolsOpen: false, activeAgent: false, lastAgentActivityAt: 0 },
+    ],
+  })`);
+  assert.equal(nav.run('hlViewOpen("preview")'), true, 'preview must open once adopted tab arrives in state');
+  assert.equal(JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlPreview']())") as string).activeTabId, 10, 'adopted standalone tab 10 must be selected and focused');
 
   // 7. Human manually selects a tab BEFORE any Agent activity exists -> pin MUST survive when Agent later opens/selects tabs!
   nav.run(`

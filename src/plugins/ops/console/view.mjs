@@ -774,8 +774,289 @@ function restartView(ui) {
   };
 }
 
+function hostUpdateView(ui) {
+  let state = null;
+  let seen = false;
+  let busyAction = false;
+  /** Task IDs accepted by THIS tab's POST /api/host/update/download (HTTP 200). */
+  const acceptedDownloadTaskIds = new Set();
+  let promptedTaskId = '';
+
+  const formatBytes = (bytes) => {
+    if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    if (bytes >= 1024) return (bytes / 1024).toFixed(0) + ' KB';
+    return String(bytes) + ' B';
+  };
+  const linesToParts = (text) => ({
+    parts: String(text || '').split('\n').flatMap(function (line, index) {
+      return index ? [{ br: true }, { lit: line }] : [{ lit: line }];
+    }),
+  });
+  const formatTime = (ms) => {
+    if (!ms) return '';
+    try { return new Date(ms).toLocaleString(ui.lang() === 'en' ? 'en-US' : 'zh-CN'); }
+    catch { return ''; }
+  };
+
+  async function openApplyConfirm(expectedTaskId) {
+    if (!ui.isLocalConsole()) return;
+    let latest = state;
+    try {
+      latest = await ui.request('GET', '/api/host/update');
+      if (!seen) {
+        state = latest;
+        ui.render('hostUpdate');
+      }
+    } catch {}
+    const ready = latest?.ready;
+    if (!ready) return;
+    if (expectedTaskId && ready.taskId !== expectedTaskId) return;
+    const isOpenDmg = ready.installMode === 'macos-open-dmg';
+    const isDataInApp = ready.installMode === 'macos-data-in-app';
+    const busyCount = Number(latest?.busyCount || 0);
+    const recovery = ready.recoveryPath || '';
+    const title = ui.t(
+      isDataInApp ? 'update.confirmDataInAppTitle' : isOpenDmg ? 'update.confirmOpenTitle' : 'update.confirmTitle',
+      ready.version,
+    );
+    const ok = ui.t(isDataInApp ? 'update.confirmDataInAppOk' : isOpenDmg ? 'update.confirmOpenOk' : 'update.confirmOk');
+    const text = isDataInApp
+      ? ui.t('update.confirmDataInAppText', recovery)
+      : isOpenDmg
+        ? ui.t('update.confirmOpenText', recovery)
+        : busyCount > 0
+          ? ui.t('update.confirmBusy', busyCount, ready.version, recovery)
+          : ui.t('update.confirmIdle', ready.version, recovery);
+    ui.dialog({
+      title,
+      text: linesToParts(text),
+      ok,
+      danger: !isOpenDmg && !isDataInApp && busyCount > 0,
+      on() {
+        return ui.request('POST', '/api/host/update/apply', {
+          taskId: ready.taskId,
+          version: ready.version,
+          assetName: ready.assetName,
+          sha256: ready.sha256,
+          confirm: true,
+        }).then(function (result) {
+          if (typeof result?.feedback === 'string') ui.toast(result.feedback);
+        });
+      },
+    });
+  }
+
+  function maybePromptReady(next) {
+    const readyId = next?.phase === 'ready' ? next.ready?.taskId : '';
+    if (!ui.isLocalConsole() || !readyId || readyId === promptedTaskId || !acceptedDownloadTaskIds.has(readyId)) {
+      return;
+    }
+    acceptedDownloadTaskIds.delete(readyId);
+    promptedTaskId = readyId;
+    void openApplyConfirm(readyId);
+  }
+
+  function applyState(next) {
+    if (!next || typeof next !== 'object') return;
+    state = next;
+    ui.render('hostUpdate');
+    maybePromptReady(next);
+  }
+
+  function acceptDownloadTask(result) {
+    const taskId = typeof result?.taskId === 'string' ? result.taskId : '';
+    if (!taskId) return;
+    acceptedDownloadTaskIds.add(taskId);
+    maybePromptReady(state);
+  }
+
+  function onNoticeAction(detail) {
+    if (!detail || detail.method !== 'POST' || detail.path !== '/api/host/update/download') return;
+    acceptDownloadTask(detail.result);
+  }
+  const offNoticeAction = typeof ui.io === 'function' ? ui.io('notice.action', onNoticeAction) : null;
+
+  ui.request('GET', '/api/host/update').then(function (current) {
+    if (seen) return;
+    applyState(current);
+  }).catch(function () {});
+
+  return {
+    models: {
+      hostUpdate() {
+        const s = state;
+        const local = ui.isLocalConsole();
+        if (!s) {
+          return {
+            modeLabel: '—',
+            statusText: ui.t('update.idle'),
+            checkedText: '',
+            progressRows: [],
+            commandRows: [],
+            note: '',
+            checking: false,
+            checkDisabled: !local,
+            actionDisabled: !local,
+            showCheck: local,
+            showDownload: false,
+            showApply: false,
+            showRestart: false,
+            applyLabel: ui.t('update.apply'),
+            releaseUrl: '',
+          };
+        }
+        const modeLabel = s.mode === 'desktop'
+          ? ui.t('update.modeDesktop')
+          : s.mode === 'npm'
+            ? ui.t('update.modeNpm')
+            : ui.t('update.modeSource');
+        const targetVersion = s.ready?.version || s.available?.version || '';
+        let statusText = ui.t('update.idle');
+        if (s.phase === 'checking') statusText = ui.t('update.checking');
+        else if (s.phase === 'up-to-date') statusText = ui.t('update.upToDate', s.currentVersion);
+        else if (s.phase === 'available') statusText = ui.t('update.available', s.currentVersion, targetVersion);
+        else if (s.phase === 'downloading') statusText = ui.t('update.downloading', targetVersion);
+        else if (s.phase === 'verifying') statusText = ui.t('update.verifying');
+        else if (s.phase === 'ready') {
+          statusText = ui.t(
+            s.ready?.installMode === 'macos-data-in-app'
+              ? 'update.readyDataInApp'
+              : s.ready?.installMode === 'macos-open-dmg'
+                ? 'update.readyOpenDmg'
+                : 'update.readyReplace',
+            targetVersion,
+          );
+        } else if (s.phase === 'installing') statusText = ui.t('update.installing', targetVersion);
+        else if (s.phase === 'unsupported') statusText = ui.t('update.unsupported');
+        else if (s.phase === 'error') statusText = ui.t('update.error', s.error || '');
+
+        const progressRows = [];
+        if ((s.phase === 'downloading' || s.phase === 'verifying') && s.progress) {
+          const total = Math.max(0, Number(s.progress.total || 0));
+          const downloaded = Math.max(0, Number(s.progress.downloaded || 0));
+          const pct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+          progressRows.push({
+            key: 'host-update-progress',
+            title: s.phase === 'verifying'
+              ? ui.t('update.verifyingTitle', targetVersion)
+              : ui.t('update.progressTitle', targetVersion, pct),
+            sub: total > 0 ? ui.t('update.progressSub', formatBytes(downloaded), formatBytes(total)) : formatBytes(downloaded),
+            pct,
+            tone: 'plain',
+            canCancel: local && s.phase === 'downloading',
+            actLabel: ui.t('update.cancel'),
+            busy: busyAction,
+          });
+        }
+
+        const commandRows = [];
+        if (s.mode === 'npm' && s.available?.manualCommand) {
+          commandRows.push({
+            k: ui.t('update.commandLabel'),
+            v: s.available.manualCommand,
+            copy: true,
+            mono: true,
+          });
+        }
+
+        const notes = [];
+        if (!local && s.mode !== 'source') notes.push(ui.t('update.remoteHint'));
+        if (s.mode === 'desktop' && (s.installMode === 'macos-data-in-app' || s.ready?.installMode === 'macos-data-in-app')) {
+          notes.push(ui.t('update.dataInAppHint'));
+        }
+        if (s.mode === 'desktop' && s.phase === 'available' && s.available && !s.available.canDownload) {
+          notes.push(ui.t('update.noAssetHint'));
+        }
+        if (s.mode === 'npm' && s.phase === 'available' && s.available?.manualCommand) {
+          notes.push(ui.t('update.npmHint'));
+        }
+        if (s.error && s.phase !== 'error') notes.push(s.error);
+        if (s.lastResult) {
+          if (s.lastResult.status === 'succeeded') {
+            notes.push(ui.t('update.lastSucceeded', s.lastResult.version));
+          } else {
+            notes.push(ui.t('update.lastFailed', s.lastResult.version, s.lastResult.stage || 'failed', s.lastResult.error || ''));
+            if (s.lastResult.recoveryPath) notes.push(ui.t('update.lastRecovery', s.lastResult.recoveryPath));
+          }
+        }
+
+        const checking = s.phase === 'checking';
+        const inFlight = checking || s.phase === 'downloading' || s.phase === 'verifying' || s.phase === 'installing';
+        const isOpenDmg = s.ready?.installMode === 'macos-open-dmg';
+        const isDataInApp = s.ready?.installMode === 'macos-data-in-app';
+        return {
+          modeLabel,
+          statusText,
+          checkedText: formatTime(s.checkedAt),
+          progressRows,
+          commandRows,
+          note: notes.filter(Boolean).join('\n'),
+          checking,
+          checkDisabled: !local || busyAction || inFlight,
+          actionDisabled: !local || busyAction || s.phase === 'installing',
+          showCheck: local && s.phase !== 'downloading' && s.phase !== 'verifying' && s.phase !== 'installing',
+          showDownload: local && s.mode === 'desktop' && (s.phase === 'available' || (s.phase === 'error' && !!s.available?.canDownload)) && !!s.available?.canDownload,
+          showApply: local && s.phase === 'ready' && !!s.ready,
+          showRestart: local && s.mode === 'npm' && s.phase === 'available',
+          applyLabel: ui.t(isDataInApp ? 'update.saveGuide' : isOpenDmg ? 'update.openDmg' : 'update.apply'),
+          releaseUrl: s.available?.releaseUrl || '',
+        };
+      },
+    },
+    actions: {
+      updateCheck() {
+        if (busyAction || !ui.isLocalConsole()) return;
+        busyAction = true;
+        ui.render('hostUpdate');
+        return ui.request('POST', '/api/host/update/check', {}).catch(ui.fail).finally(function () {
+          busyAction = false;
+          ui.render('hostUpdate');
+        });
+      },
+      updateDownload() {
+        if (busyAction || !ui.isLocalConsole()) return;
+        busyAction = true;
+        ui.render('hostUpdate');
+        return ui.request('POST', '/api/host/update/download', {}).then(function (next) {
+          if (typeof next?.feedback === 'string') ui.toast(next.feedback);
+          acceptDownloadTask(next);
+        }, ui.fail).finally(function () {
+          busyAction = false;
+          ui.render('hostUpdate');
+        });
+      },
+      updateCancel() {
+        if (busyAction || !ui.isLocalConsole()) return;
+        busyAction = true;
+        acceptedDownloadTaskIds.clear();
+        ui.render('hostUpdate');
+        return ui.request('POST', '/api/host/update/cancel', {}).catch(ui.fail).finally(function () {
+          busyAction = false;
+          ui.render('hostUpdate');
+        });
+      },
+      updateApply() {
+        return openApplyConfirm();
+      },
+    },
+    events: {
+      'host.update'(change) {
+        if (change?.op !== 'replace' || !change.items?.[0]) return;
+        seen = true;
+        applyState(change.items[0]);
+      },
+    },
+    dispose() {
+      acceptedDownloadTaskIds.clear();
+      if (typeof offNoticeAction === 'function') offNoticeAction();
+    },
+  };
+}
+
 export default function (ui) {
   const restart = restartView(ui);
+  const hostUpdate = hostUpdateView(ui);
   const collection = collectionBus();
   const dashboard = dashboardView(ui), usage = usageView(ui), metrics = metricsView(ui, collection), trace = traceView(ui, collection);
   let loaded = false, collected = '';
@@ -799,6 +1080,7 @@ export default function (ui) {
 
   const actions = {
     ...restart.actions,
+    ...hostUpdate.actions,
     ...dashboard.actions,
     ...usage.actions,
     choose: metrics.actions.choose,
@@ -809,6 +1091,7 @@ export default function (ui) {
   return {
     models: {
       ...restart.models,
+      ...hostUpdate.models,
       dashboard: dashboard.models.dashboard,
       summary: usage.models.summary,
       recent: metrics.models.recent,
@@ -822,7 +1105,7 @@ export default function (ui) {
       traceKind: trace.changes.kind,
       tracePick: trace.changes.trace,
     },
-    events: Object.assign({}, usage.events, restart.events),
+    events: Object.assign({}, usage.events, restart.events, hostUpdate.events),
     update() {
       dashboard.update?.();
       usage.update?.();
@@ -830,6 +1113,7 @@ export default function (ui) {
       trace.update?.();
     },
     dispose() {
+      hostUpdate.dispose?.();
       dashboard.dispose?.();
       usage.dispose?.();
       metrics.dispose?.();

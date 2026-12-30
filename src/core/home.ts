@@ -271,7 +271,7 @@ function parseCliArgs(argv: readonly string[]): { home?: string; checkOnly: bool
   return { home, checkOnly };
 }
 
-function resolveRoots(argv: readonly string[]) {
+export function resolveRoots(argv: readonly string[]) {
   const { home: cliHome, checkOnly } = parseCliArgs(argv);
   const envHome = !cliHome && process.env.HOSTLET_HOME?.trim() ? process.env.HOSTLET_HOME.trim() : undefined;
   const bootstrapRoot = resolve(cliHome ?? envHome ?? join(homedir(), '.hostlet'));
@@ -700,7 +700,26 @@ function reserveDestination(from: string, to: string, allowExistingEnv = false, 
 
 /** Take the source before reading pending work, and both ends before consuming it or moving any files. */
 export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}) {
+  const expectHome = process.env.HOSTLET_DESKTOP_EXPECT_HOME?.trim() || undefined;
+  const expectTopics = process.env.HOSTLET_DESKTOP_EXPECT_TOPICS?.trim() || undefined;
+  delete process.env.HOSTLET_DESKTOP_EXPECT_HOME;
+  delete process.env.HOSTLET_DESKTOP_EXPECT_TOPICS;
   const asked = resolveRoots(argv);
+  const fold = (p: string) => (process.platform === 'darwin' || process.platform === 'win32' ? p.toLowerCase() : p);
+  const sameRoot = (a: string, b: string) => fold(physicalPath(a)) === fold(physicalPath(b));
+  const checkUpgradeRoots = (roots: ReturnType<typeof resolveRoots>, queued: PendingMigration | null) => {
+    if (!expectHome && !expectTopics) return;
+    if ((expectHome && !sameRoot(roots.root, expectHome)) || (expectTopics && !sameRoot(roots.topicsDir, expectTopics))) {
+      throw new Error(`HOSTLET_HOME_MISMATCH: expected home=${expectHome ?? '*'} topics=${expectTopics ?? '*'}, resolved home=${roots.root} topics=${roots.topicsDir}`);
+    }
+    const movesHome = Boolean(queued?.home && !roots.homeLocked && !sameRoot(queued.home, roots.root));
+    const movesTopics = Boolean(queued?.topics && !roots.topicsLocked && !sameRoot(queued.topics, roots.topicsDir));
+    if (movesHome || movesTopics) {
+      const planned = [movesHome ? `home->${queued!.home}` : '', movesTopics ? `topics->${queued!.topics}` : ''].filter(Boolean).join(', ');
+      throw new Error(`HOSTLET_HOME_MISMATCH: pending storage migration (${planned}) cannot run during an upgrade boot; complete the storage migration first before upgrading.`);
+    }
+  };
+  checkUpgradeRoots(asked, asked.checkOnly ? null : readPending(asked.root));
   // `--check` leaves data that waits for its conversion as it found it, down to a lock file no host has made there yet.
   const check = () => {
     const steps = pendingMigrations(asked);
@@ -714,8 +733,10 @@ export async function prepareHome(argv: readonly string[] = process.argv.slice(2
     // A different process may have committed a redirect between reading .env and acquiring the source.
     const initial = resolveRoots(argv);
     if (realpathSync.native(initial.root) !== source.root) throw new Error('Hostlet home changed during startup');
-    if (!initial.checkOnly) ensureHomeMigrationManifest(initial.root, initial.topicsDir);
     const pending = initial.checkOnly ? null : readPending(initial.root);
+    // Re-check under the lock BEFORE ensureHomeMigrationManifest or clearing pending-migration.json.
+    checkUpgradeRoots(initial, pending);
+    if (!initial.checkOnly) ensureHomeMigrationManifest(initial.root, initial.topicsDir);
     const outcomes: MigrationOutcome[] = [];
     if (pending) {
       const to = initial.homeLocked ? undefined : pending.home;

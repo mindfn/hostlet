@@ -34,12 +34,14 @@
 /* 插件嵌入位：插件提供界面，控制台只给一个框 */
 .frame { border-radius: var(--r-l); background: var(--bg-field); min-height: calc(7 * var(--row-h-1)); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--sp-s); color: var(--fg-muted); text-align: center; padding: var(--sp-xl); box-shadow: inset 0 0 0 1px var(--line-strong); }
 .frame.tall, .vw-widget[src].tall, .vw-native-slot.tall { min-height: round(down, 100vh - 5 * var(--row-h-1), var(--row-h-1)); }   /* 插件的整页空间：占位和插件自己的界面同一个高度 */
-.panel-body:has(> .vw-widget[src].tall, > .vw-view > .vw-widget[src].tall, > .vw-native-slot.tall, > .vw-view > .vw-native-slot.tall) { padding: 0; gap: 0; overflow: hidden; }   /* 工作台整页框贴边，内容在框内滚动 */
+.panel-body:has(> .vw-widget[src].tall, > .vw-view > .vw-widget[src].tall, > .vw-native-slot.tall, > .vw-view > .vw-native-slot.tall, > .vw-view > .wpv-tabs) { padding: 0; gap: 0; overflow: hidden; }   /* 工作台整页框贴边，内容在框内滚动 */
 .panel-body > .page:has(> .vw-widget[src].tall, > .vw-native-slot.tall) { flex: 1; min-block-size: 0; padding: 0; }
 :is(.panel-body, .panel-body > .vw-view) > :is(.vw-widget[src].tall, .vw-native-slot.tall) { flex: 1 1 0; min-height: 0; height: 100%; border-radius: 0; }
-:is(.panel-body, .panel-body > .vw-view) > .toolbar:has(~ :is(.vw-widget[src].tall, .vw-native-slot.tall)) { flex: none; padding: var(--sp-xs) var(--gutter-panel); }
-:is(.panel-body, .panel-body > .vw-view) > .toolbar:has(~ :is(.vw-widget[src].tall, .vw-native-slot.tall)) > .input { flex: 1; min-width: 0; }
-:is(.panel-body, .panel-body > .vw-view) > :is(.wpv-tabs, .notice):has(~ .vw-native-slot.tall) { flex: none; }
+:is(.panel-body, .panel-body > .vw-view) > .toolbar:has(~ :is(.vw-widget[src].tall, .vw-native-slot.tall)),
+:is(.panel-body, .panel-body > .vw-view) > .wpv-tabs + .toolbar { flex: none; padding: var(--sp-xs) var(--gutter-panel); }
+:is(.panel-body, .panel-body > .vw-view) > .toolbar:has(~ :is(.vw-widget[src].tall, .vw-native-slot.tall)) > .input,
+:is(.panel-body, .panel-body > .vw-view) > .wpv-tabs + .toolbar > .input { flex: 1; min-width: 0; }
+:is(.panel-body, .panel-body > .vw-view) > :is(.wpv-tabs, .notice):has(~ :is(.vw-native-slot.tall, .empty)) { flex: none; }
 .plugin-float .frame { min-height: calc(6 * var(--row-h-1)); }
 .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--tile-min), 1fr)); gap: var(--sp-s); }   /* 数字块：格宽、数字字号是区域 token（工作台里更紧） */
 .kv > div { background: var(--tile-bg); border-radius: var(--r-l); padding: var(--tile-pad); display: flex; flex-direction: var(--tile-dir); align-items: baseline; gap: var(--tile-gap); }
