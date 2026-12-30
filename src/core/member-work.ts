@@ -51,7 +51,8 @@ export function memberWork(ctx: Ctx, memberId: string, asking: string): TopicWor
     if (turn.topicId === asking) continue;
     const work = rowOf(turn.topicId, turn.startedAt);
     const source = history.get(turn.replyTo ?? turn.delivered[0] ?? '');
-    if (work) work.turn = { startedAt: turn.startedAt, ...about(source), address: address.message(turn.topicId, source?.id ?? turn.messageId) };
+    const targetId = source?.id || turn.messageId;
+    if (work) work.turn = { startedAt: turn.startedAt, ...about(source), address: targetId ? address.message(turn.topicId, targetId) : address.topic(turn.topicId) };
   }
   for (const { topicId, ...job } of ctx.get('instances').work(memberId)) {
     const work = rowOf(topicId, job.startedAt);

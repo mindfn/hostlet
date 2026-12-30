@@ -29594,3 +29594,72 @@ test('EDGE_DRAG touch long-press consumes click before TAP_HOST, sends zero PATC
   assert.equal(esc.defaultPrevented, true);
   assert.deepEqual(events, ['start', 'move', 'end:false']);
 });
+
+test('two concurrent slotless turns key by turnId without colliding and stay out of chat message entries', async () => {
+  const { run } = runPanel();
+  await run(`
+    HL.members = [member('a'), member('b')];
+    reply(topicPath('first', 'participants'), [participant('a'), participant('b')]);
+    reply(topicPath('first', 'state'), {
+      unread: [], queuedRetries: [],
+      live: [
+        { turnId: 't_slot_1', messageId: '', topicId: 'first', memberId: 'a', startedAt: 10, parts: [{ type: 'text', text: 'A0' }] },
+        { turnId: 't_slot_2', messageId: '', topicId: 'first', memberId: 'b', startedAt: 20, parts: [{ type: 'text', text: 'B0' }] },
+      ],
+    });
+    hlOpenTopic('first');
+  `);
+  await settleParticipants();
+  const res = JSON.parse(await run(`(() => {
+    const t = HL.topic;
+    const loadedKeys = Object.keys(t.live).sort();
+    const entriesWhileLoaded = hlChatAllEntries(t).all.map((e) => e.m.id);
+    const liveEntriesWhileLoaded = hlChatAllEntries(t).live.map((e) => e.turnId);
+    const runnersLoaded = VM.hlComposer().runners.map((r) => r.who).sort();
+
+    // Streaming, model, and channel.live updates isolate by turnId when messageId is ''.
+    emit('turn.model', { topicId: 'first', turnId: 't_slot_1', messageId: '', model: 'model-a' });
+    emit('turn.stream', { topicId: 'first', turnId: 't_slot_1', messageId: '', index: 0, offset: 2, delta: '+a' });
+    emit('turn.stream', { topicId: 'first', turnId: 't_slot_2', messageId: '', index: 0, offset: 2, delta: '+b' });
+    emit('channel.live', { op: 'replace', scope: 'first', items: [
+      { turnId: 't_slot_1', messageId: '', delivered: ['d1'], read: [], unclaimed: [] },
+      { turnId: 't_slot_2', messageId: '', delivered: ['d2'], read: [], unclaimed: [] },
+    ] });
+    const midStream = {
+      aModel: t.live.t_slot_1.model,
+      aText: t.live.t_slot_1.parts[0].text,
+      bText: t.live.t_slot_2.parts[0].text,
+      aDelivered: t.live.t_slot_1.delivered,
+      bDelivered: t.live.t_slot_2.delivered,
+      hasEmptyKey: '' in t.live,
+    };
+
+    // Ending turn 1 removes only t_slot_1; t_slot_2 remains live.
+    emit('turn.ended', { turn: { id: 't_slot_1', replyId: '', topicId: 'first', memberId: 'a', startedAt: 10, endedAt: 30, status: 'completed' } });
+    const afterFirstEnd = {
+      liveKeys: Object.keys(t.live).sort(),
+      recorded: !!t.turns.t_slot_1,
+      entries: hlChatAllEntries(t).all.map((e) => e.m.id),
+    };
+
+    // Ending turn 2 clears the last slotless live entry.
+    emit('turn.ended', { turn: { id: 't_slot_2', replyId: '', topicId: 'first', memberId: 'b', startedAt: 20, endedAt: 40, status: 'completed' } });
+    // Starting another slotless turn via SSE also keys by turnId.
+    emit('turn.started', { turn: { turnId: 't_slot_3', messageId: '', topicId: 'first', memberId: 'a', startedAt: 50, parts: [] } });
+    const afterRestart = {
+      liveKeys: Object.keys(t.live).sort(),
+      entries: hlChatAllEntries(t).all.map((e) => e.m.id),
+    };
+
+    return JSON.stringify({ loadedKeys, entriesWhileLoaded, liveEntriesWhileLoaded, runnersLoaded, midStream, afterFirstEnd, afterRestart });
+  })()`));
+  assert.deepEqual(res.loadedKeys, ['t_slot_1', 't_slot_2']);
+  assert.deepEqual(res.entriesWhileLoaded, []);
+  assert.deepEqual(res.liveEntriesWhileLoaded, []);
+  assert.deepEqual(res.runnersLoaded, ['a', 'b']);
+  assert.deepEqual(res.midStream, {
+    aModel: 'model-a', aText: 'A0+a', bText: 'B0+b', aDelivered: ['d1'], bDelivered: ['d2'], hasEmptyKey: false,
+  });
+  assert.deepEqual(res.afterFirstEnd, { liveKeys: ['t_slot_2'], recorded: true, entries: [] });
+  assert.deepEqual(res.afterRestart, { liveKeys: ['t_slot_3'], entries: [] });
+});

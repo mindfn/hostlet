@@ -639,7 +639,7 @@ export function startOutage(
       const settled = [...candidates.values(), ...pending.values()].filter((item) => item.topicId === topicId && !owed(item));
       for (const item of settled) forget(item.replyId, true, true);
     });
-    ctx.on('turn.started', ({ turn }) => forget(turn.messageId, false));
+    ctx.on('turn.started', ({ turn }) => { if (turn.messageId) forget(turn.messageId, false); });
     ctx.on('message.deleted', ({ id: replyId }) => forget(replyId, true, true));
     ctx.on('message.appended', ({ message }) => {
       if (!isFloorProgress(message)) return;

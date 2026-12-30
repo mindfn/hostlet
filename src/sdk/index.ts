@@ -52,11 +52,12 @@ export type { MemoryCorpus, MemoryCorpusChange, MemoryCorpusTarget } from './mem
 export { mountMemoryPlugin } from './memory-plugin.ts';
 export type { MemoryPluginHandle, MemoryPluginOptions } from './memory-plugin.ts';
 
-export type { A2A, LiveTurn, SettledUsage, TurnContinuation, TurnFailureTakeOver, TurnRecord } from '../core/a2a.ts';
+export { channelSendOutput } from '../core/a2a.ts';
+export type { A2A, LiveTurn, PostInput, PostResult, SettledUsage, TurnContinuation, TurnFailureTakeOver, TurnRecord } from '../core/a2a.ts';
 export type { BlockedHandoff } from '../core/blocked-handoffs.ts';
 export type { Config, ProjectedConfigField, ProjectedConfigGroup } from '../core/config.ts';
 export type * from '../core/config-schema.ts';
-export type { ApprovalResult, Caller, DeclaredOp, Entry, Op, PolicyEntry, PolicySource, PreparedOp, RemoteFile, RemoteSaid, RemoteSaying, Resolver, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
+export type { ApprovalResult, Caller, DeclaredOp, Entry, Op, PolicyEntry, PolicySource, PreparedOp, RemoteFile, Resolver, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
 export type { Home } from '../core/home.ts';
 export type { Lang, LText } from '../core/i18n.ts';
 export type { AdapterDetection, AdapterImplementation, ApplyDimension, Instances, KeyProvider, MemberJob, MemberJobs, MemberOptionsProvider, SessionEndInfo, SessionEndReason, StartFingerprints } from '../core/instances.ts';

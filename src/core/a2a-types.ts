@@ -1,6 +1,5 @@
 import type { Disposer } from '../runtime/runtime.ts';
 import { STAMP_OWNER, createPartsList, type PartsList, type PromptPart, type StampableContext } from '../sdk/hooks.ts';
-import type { RemoteSaid } from './entry.ts';
 import type { HandoffConsumer } from './blocked-handoffs.ts';
 import type { PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberReply } from './members.ts';
 import { messageGist } from './messages.ts';
@@ -183,6 +182,8 @@ export type PriorAttempt = { turn: TurnRecord; reply: Message };
 export type PreparedInput = { text: string; parts?: readonly PromptPart[]; attachmentPaths?: string[] };
 export type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
   turnId?: string; client?: string; previous?: PriorAttempt; followUpOf?: string;
+  /** `false` runs the turn without creating a local channel reply slot (`reply_id = ''`). */
+  reply?: false;
   /** What this attempt is handed, and which of it its default reply can settle. */
   inputs?: TurnInputs;
   /** Runs inside the opening transaction so delivery can clear the retried row in the same commit. */
@@ -213,10 +214,17 @@ export type SendInput = Pick<Message, 'visibility' | 'threadable' | 'source'> & 
   requireRecipient?: boolean;
   quote?: boolean; gather?: boolean; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
 };
-export type RemoteSend = Pick<SendInput, 'topicId' | 'content' | 'replyTo' | 'targets' | 'fromTopic' | 'fromThread' | 'summary'> & {
-  /** The owner or an agent, by id. */
+export type PostInput = Pick<SendInput, 'topicId' | 'content' | 'replyTo' | 'targets' | 'gather' | 'fromTopic' | 'fromThread' | 'summary' | 'sourceIds' | 'requireRecipient'> & {
+  /** The owner or a local agent, by id. */
   from: string;
 };
+export interface PostResult {
+  /** Present once recorded in the destination topic; omitted while awaiting approval (`waiting: true`). */
+  message?: Message;
+  targets: string[];
+  /** Present when the destination host requires approval before posting. */
+  waiting?: true;
+}
 export type SendOptions = { recordChange?: (message: Message) => void };
 export type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;
 export type RecipientTopic = Pick<Topic, 'members' | 'routing'> & Partial<Pick<Topic, 'id'>>;
@@ -231,8 +239,8 @@ export interface ParticipantSessionTurns {
   lastAt: number;
 }
 
-/** A turn as the visibility rule reads it: its reply, and (when it has none stored) what it was handed. */
-export interface TurnRef { id: string; replyId: string; inputs?: string[] }
+/** A turn as the visibility rule reads it: its executor, its reply, and (when it has none stored) what it was handed. */
+export interface TurnRef { id: string; memberId: string; replyId: string; inputs?: string[] }
 
 export interface ParticipantTurnHistory {
   memberId: string;
@@ -324,17 +332,17 @@ export interface A2A extends HandoffConsumer {
   /** Interrupt the member's turn; with `force`, end its instance. Without `memberId`, every running turn in the topic. */
   stop(topicId: string, memberId?: string, opts?: { force?: boolean; expectedTurnId?: string; reason?: string }): Promise<void>;
   /**
-   * Have an agent of this host work in a topic that lives on another one. `text` is all it is given, asked for once when
-   * the turn starts; nothing cancels it. What it answers is in the event of the turn's end, for the plugin that answers
-   * for the topic to take there: no conversation is written here. Refused while the agent is at work in that topic or
-   * deliveries are held, so whoever asks keeps the queue.
+   * Run one agent turn in `topicId` without creating a local channel reply slot (`reply_id = ''`).
+   * `text` is requested once when the turn starts; returning empty/undefined cancels before dispatch.
+   * Execution trace and usage are recorded in `a2a_turns` and the result is delivered through `Phase.TURN_ENDED`.
+   * Refused while the member is busy in that topic or delivery is held.
    */
-  runRemote(input: { topicId: string; memberId: string; text: () => Promise<string | undefined> }): { turnId: string };
+  runTurn(input: { topicId: string; memberId: string; text: () => Promise<string | undefined> }): { turnId: string };
   /**
-   * Say something in a topic that lives on another host, as the owner or as an agent named for it. It resolves once that
-   * host has it. Sent on from a topic of this host, it leaves a receipt there, and nothing of that topic goes along.
+   * Speak in any topic (local or externally resolved) as the owner or a local agent.
+   * Enforces sender authorization, restricted-turn isolation, target validation, and local source receipts.
    */
-  sendRemote(input: RemoteSend): Promise<RemoteSaid>;
+  post(input: PostInput): Promise<PostResult>;
   /** Retry a failed or canceled reply in place, waiting if the member is busy here. */
   retry(topicId: string, replyId: string, turnId: string): RetryResult;
   queuedRetries(topicId: string, viewerId: string): QueuedRetry[];
@@ -556,8 +564,7 @@ export const turnInputParts = Symbol('turn input parts');
 export const turnSessionParts = Symbol('turn session prompt parts');
 export type TextMessage = { id: string | undefined; start: number; prefix?: string };
 export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
-  /** `away`: it spoke by itself in a topic on another host. The id it got there names nothing here and is not kept. */
-  [independent]: { posted: TurnReply[]; claimed: Set<string>; outsideRead: Set<string>; away?: true };
+  [independent]: { posted: TurnReply[]; claimed: Set<string>; outsideRead: Set<string> };
   [textMessage]?: TextMessage;
   [processMessages]: Set<string>;
   [configuredModel]?: string;

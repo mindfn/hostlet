@@ -7,7 +7,7 @@ import {
   findMentions, messageGist, requireTopic, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type {
-  Home, McpServer, Member, Message, MountedServer, Op, Plugin, RemoteSaid, Schema, Tool, ToolCaller, ToolResultNote, Tools, ToolSource,
+  Home, McpServer, Member, Message, MountedServer, Op, Plugin, PostResult, Schema, Tool, ToolCaller, ToolResultNote, Tools, ToolSource,
 } from 'hostlet/sdk';
 import { createMcpTokenAuthority, type IssuedMcpToken } from './token.ts';
 
@@ -494,8 +494,7 @@ export function toolsPlugin(home: Home): Plugin {
         },
       });
       const calls = (sent: { targets: readonly string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? members.resolveExternal(id)?.name ?? id).join('、')}` : '');
-      const sentAway = (said: RemoteSaid) => 'waiting' in said
-        ? '已交给对方机主确认，同意后才会送达。' : `已发到另一台机器上的主题（${said.messageId}）${calls(said)}。`;
+      const waitingNotice = '已交给对方机主确认，同意后才会送达。';
       core({
         name: 'post_message', eager: true,
         description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。在本题需要等实际收件的客户端成员全部到终态再由你汇总或继续时，用 post_message(targets, gather: true)（普通行首 @ 与 post_to_topic 不会登记汇聚），确认原交办及其余默认范围项已答、已延后或允许静默后再输出 NO_REPLY；全部处理完后宿主会以一条完成回执统一唤醒你，逐人结果随回合输入送达。单纯知会可直接写在本轮正文。本轮默认回复范围都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，配置了深度上限且超出时返回错误。要发到别的主题，用 post_to_topic。',
@@ -506,23 +505,21 @@ export function toolsPlugin(home: Home): Plugin {
           gather: { type: 'boolean', description: '等所有客户端收件人到终态。完成回执沿用原交单和所在楼的共同可见范围，只唤醒发起人。' },
         }, ['content']),
         async run({ content, replyTo, targets, gather }: { content: string; replyTo?: string; targets?: string[]; gather?: boolean }, { topicId: here, member }) {
-          if (elsewhere(here)) {
-            if (gather) throw new ArgsError('这个主题在另一台机器上，不支持 gather。去掉它再发，对方答复后会再叫你');
-            return `${sentAway(await a2a.sendRemote({ topicId: here, from: member.id, content, replyTo, targets }))}如无补充请直接输出 NO_REPLY。`;
-          }
-          const sent = a2a.send({
-            topicId: here, from: { kind: 'member', id: member.id }, content, replyTo, targets, gather,
+          const sent = await a2a.post({
+            topicId: here, from: member.id, content, replyTo, targets, gather,
             requireRecipient: Boolean(targets?.length),
           });
+          if (sent.waiting || !sent.message) return `${waitingNotice}如无补充请直接输出 NO_REPLY。`;
           const { id, thread, read } = sent.message;
+          if (messages.stored(id)?.topicId !== here) return `已发到另一台机器上的主题（${id}）${calls(sent)}。如无补充请直接输出 NO_REPLY。`;
           const gatherNote = gather ? '已登记汇聚，全部处理完后自动唤醒你。' : '';
           if (!thread) return `已在主线平级发出（${id}）${calls(sent)}。${gatherNote}不影响本轮原楼回复。`;
           const head = messages.forMember(member.id).get(thread);
           const excerpt = head && messageGist(head).replace(/\s+/g, ' ').trim().slice(0, 60);
           const floor = excerpt ? `「${excerpt}」那一楼（${thread}）` : `${thread} 那一楼`;
           const live = a2a.live(here).find((turn) => turn.memberId === member.id);
-          const defaultRemaining = live?.read.length;
-          const outsideRemaining = live ? Math.max(0, live.unclaimed.length - live.read.length) : 0;
+          const defaultRemaining = live?.messageId ? live.read.length : undefined;
+          const outsideRemaining = live?.messageId ? Math.max(0, live.unclaimed.length - live.read.length) : 0;
           const remainingNote = defaultRemaining === undefined ? ''
             : (defaultRemaining === 0
               ? `默认回复范围已清空（0 条）${outsideRemaining > 0 ? `；另有 ${outsideRemaining} 条不回复，会留到下一轮` : ''}。如无补充请直接输出 NO_REPLY。`
@@ -565,12 +562,6 @@ export function toolsPlugin(home: Home): Plugin {
             throw new HttpError(409, '目标仍在来源主题的子树内');
           }
           const memberId = caller.member?.id ?? OWNER_ID;
-          if (elsewhere(topicId)) {
-            // Excerpts and addresses of this host's messages would tell the other one about a topic it does not know.
-            if (messageIds) throw new ArgsError('不能把消息转发到另一台机器上的主题，请把要说的写进正文');
-            const said = await a2a.sendRemote({ topicId, from: memberId, content, targets: named, replyTo, fromTopic, fromThread, summary });
-            return { said, targets: 'waiting' in said ? [] : [...said.targets], open: 'waiting' in said ? address.topic(topicId) : address.message(topicId, said.messageId) };
-          }
           let targets = named;
           if (targets) {
             const rows = members.participants(topicId);
@@ -606,15 +597,16 @@ export function toolsPlugin(home: Home): Plugin {
             content = [content.trim(), ...forwarded].filter(Boolean).join('\n\n');
             summary ??= `转发 ${selected.length} 条消息`;
           }
-          const sent = a2a.send({
-            topicId, from: { kind: 'member', id: memberId }, content, targets, replyTo, fromTopic, fromThread, summary, sourceIds: messageIds,
+          const sent = await a2a.post({
+            topicId, from: memberId, content, targets, replyTo, fromTopic, fromThread, summary, sourceIds: messageIds,
             requireRecipient: Boolean(named?.length),
           });
-          return { ...sent, open: address.message(topicId, sent.message.id) };
+          return { ...sent, open: sent.message ? address.message(topicId, sent.message.id) : address.topic(topicId) };
         },
         approval: ({ topicId, summary }) => ({ title: '投递交接', target: topics.get(topicId)?.title ?? topicId, impact: summary }),
-        text: (sent: { message: Message; targets: string[] } | { said: RemoteSaid }, _args, caller) => {
-          if ('said' in sent) return sentAway(sent.said);
+        text: (sent: PostResult, args, caller) => {
+          if (sent.waiting || !sent.message) return waitingNotice;
+          if (messages.stored(sent.message.id)?.topicId !== args.topicId) return `已发到另一台机器上的主题（${sent.message.id}）${calls(sent)}。`;
           const title = topics.get(sent.message.topicId)?.title ?? sent.message.topicId;
           const wokeAgent = !!caller.member && sent.targets.some((id) => members.get(id)?.kind === 'agent');
           const reminder = wokeAgent ? '已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。' : '';
@@ -628,7 +620,6 @@ export function toolsPlugin(home: Home): Plugin {
           ids: { type: 'array', items: { type: 'string' }, description: '要延后到本轮结束后处理的消息编号（msg_…）' },
         }, ['ids']),
         run({ ids }: { ids: string[] }, { topicId, member }) {
-          if (elsewhere(topicId)) throw new HttpError(409, '这个主题在另一台机器上，一次只交给你一条，不能延后。做不了就在回复里说明');
           if (!ids.length) throw new Error('至少传一条要延后的消息编号（ids）');
           const { deferred, remaining, outside } = a2a.defer(topicId, member.id, ids);
           return `已将 ${deferred.join('、')} 移出本轮默认结清范围并退回普通投递（默认回复会一并结清 ${remaining} 条${outside > 0 ? `；另有 ${outside} 条在默认范围外，不回复将留待后续投递` : ''}）。继续完成当前回合，结束后按普通规则自动续投（取消时跳过本次自动检查）。`;

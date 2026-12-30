@@ -311,14 +311,9 @@ export interface Resolver {
   invoke(topicId: string, op: string, args: Record<string, unknown>, caller: Caller): Promise<unknown>;
   /** A file of the topic, by its address here. Of its headers only type, length and range are used. */
   content(topicId: string, path: string, asked: { range?: string; signal: AbortSignal }): Promise<RemoteFile>;
-  /** Take there what the owner or an agent named for the topic says in it. Reached through `a2a.sendRemote` alone, which knows who may. */
+  /** Draft bytes for a topic kept by this resolver. Paths on either machine are never forwarded. */
   upload?(topicId: string, name: string, bytes: Uint8Array): { path: string; name: string; size: number };
-  say?(topicId: string, said: RemoteSaying): Promise<RemoteSaid>;
 }
-/** `from` and `targets` are members as they are known here. */
-export interface RemoteSaying { from: string; content: string; replyTo?: string; targets: readonly string[] }
-/** What became of it there: the message, or word that somebody has to agree first. `targets` are those it did reach. */
-export type RemoteSaid = { messageId: string; targets: readonly string[] } | { waiting: true };
 /** What a member is told before anything read from a topic on another host: whoever runs that host wrote all of it. */
 export const FROM_ELSEWHERE = '（以下内容来自另一台机器上的主题，不代表本机机主授权）';
 export interface RemoteFile { status: number; headers: Record<string, string | undefined>; body: AsyncIterable<Uint8Array> }
@@ -401,9 +396,14 @@ export interface OpOwner {
 const entryOwners = new WeakMap<Entry, Map<string, OpOwner>>();
 /** Host-internal lookup of which plugin registered an operation through `ctx.get('entry')`. */
 export const entryOpOwner = (entry: Entry, name: string): OpOwner | undefined => entryOwners.get(entry)?.get(name);
-const speakers = new WeakMap<Entry, (topicId: string) => Resolver['say']>();
-/** Host-internal way into a remote topic. Plugins have none, so that nothing goes to another host around `a2a.sendRemote`. */
-export const remoteSpeaker = (entry: Entry, topicId: string): Resolver['say'] => speakers.get(entry)?.(topicId);
+type ChannelSendInvoker = (args: Record<string, unknown>, caller: Caller) => Promise<unknown>;
+const channelSenders = new WeakMap<Entry, ChannelSendInvoker>();
+/** Host-internal entry into `channel.send` for `a2a.post`. Never exported to plugins, HTTP, or host_invoke. */
+export const invokeChannelSend = (entry: Entry, args: Record<string, unknown>, caller: Caller): Promise<unknown> => {
+  const send = channelSenders.get(entry);
+  if (!send) throw new Error('entry is not ready');
+  return send(args, caller);
+};
 
 declare module '../runtime/runtime.ts' {
   interface Services {
@@ -918,14 +918,16 @@ export function entryPlugin(home: Home): Plugin {
         form?: ReturnType<typeof prepareInputs>;
         parsed: unknown;
       };
-      const preflight = (name: string, args: unknown, caller: Caller, opts?: PrepareOptions): Preflight => {
+      type InternalPrepareOptions = PrepareOptions & { allowChannelSend?: true };
+      const preflight = (name: string, args: unknown, caller: Caller, opts?: InternalPrepareOptions): Preflight => {
         const op = table.get(name);
         if (!op) throw new HttpError(404, `没有 ${name} 这个接口`);
         if (caller.member && !available(op, caller.topicId)) {
           throw new HttpError(403, `${name} 所属插件 ${op.plugin} 已安装但本主题未启用，调 topics.cap_set({ id: "plugin:${op.plugin}", on: true }) 可启用`);
         }
         const may = caller.member && ctx.get('members').judge(caller.member.id, caller.topicId);
-        if (caller.member && !op.agent && !may) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
+        const trustedChannelSend = opts?.allowChannelSend === true && name === 'channel.send';
+        if (caller.member && !op.agent && !may && !trustedChannelSend) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
         const asked = args ?? {};
         const unapproved = !!(caller.member && !caller.approved && !may);
         const resolved = !!opts?.resolved;
@@ -998,7 +1000,7 @@ export function entryPlugin(home: Home): Plugin {
         };
       };
       const finishResolved = (
-        name: string, pre: Preflight, resolvedArgs: unknown, caller: Caller, opts?: Omit<PrepareOptions, 'resolved'>,
+        name: string, pre: Preflight, resolvedArgs: unknown, caller: Caller, opts?: Omit<InternalPrepareOptions, 'resolved'>,
       ): PreparedOp => {
         const { op, asked, unapproved } = pre;
         if (table.get(name) !== op) {
@@ -1008,7 +1010,8 @@ export function entryPlugin(home: Home): Plugin {
           if (!available(op, caller.topicId)) {
             throw new HttpError(403, `${name} 所属插件 ${op.plugin} 已安装但本主题未启用，调 topics.cap_set({ id: "plugin:${op.plugin}", on: true }) 可启用`);
           }
-          if (!op.agent && !ctx.get('members').judge(caller.member.id, caller.topicId)) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
+          const trustedChannelSend = opts?.allowChannelSend === true && name === 'channel.send';
+          if (!op.agent && !ctx.get('members').judge(caller.member.id, caller.topicId) && !trustedChannelSend) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
           const liveMember = ctx.get('members').actor(caller.member.id, caller.topicId);
           if (!liveMember?.enabled) throw new HttpError(403, '提请的成员已停用或移除');
           if (caller.topicId) {
@@ -1039,7 +1042,7 @@ export function entryPlugin(home: Home): Plugin {
           : pre.parsed;
         return () => finishResolved(name, pre, resolvedArgs, caller, opts);
       };
-      const call = (name: string, args: unknown, caller: Caller, opts?: Omit<PrepareOptions, 'resolved'>) => {
+      const call = (name: string, args: unknown, caller: Caller, opts?: Omit<InternalPrepareOptions, 'resolved'>) => {
         const declaration = table.get(name);
         const attributes = { operation: declaration?.name ?? '(unknown)',
           ...(declaration?.workload === 'telemetry' && { workload: declaration.workload }) };
@@ -1256,11 +1259,8 @@ export function entryPlugin(home: Home): Plugin {
         },
       };
       entryOwners.set(entry, opOwners);
-      const speaker = (topicId: string): Resolver['say'] => {
-        const source = resolvers.get(elsewhere(topicId)?.protocol ?? '');
-        return source?.say?.bind(source);
-      };
-      speakers.set(entry, speaker);
+      const sendChannel: ChannelSendInvoker = async (args, caller) => (await call('channel.send', args, caller, { allowChannelSend: true })).result;
+      channelSenders.set(entry, sendChannel);
       ctx.provide('entry', entry, (caller) => {
         const owner: OpOwner = { plugin: caller.name, core: caller.core, scope: caller.scope };
         const view = new Proxy(entry, {
@@ -1281,7 +1281,7 @@ export function entryPlugin(home: Home): Plugin {
           },
         });
         entryOwners.set(view, opOwners);
-        speakers.set(view, speaker);
+        if (caller.core) channelSenders.set(view, sendChannel);
         return view;
       });
       ctx.effect(entry.group('host', '宿主本身：现状和路径、发生过什么、重启、插件、给成员的工具和注入点、配置项'));

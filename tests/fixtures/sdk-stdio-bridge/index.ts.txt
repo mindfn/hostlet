@@ -124,6 +124,7 @@ export default {
         }
         const content = payload.elements.map((element) => element.payload.text).join('\n');
         const { message } = await client.channel.send({ id: address.handle, content });
+        if (!message) throw new Error('Message is waiting for confirmation');
         return {
           messageId: message.id, threadId: message.topicId, revision: 1,
           messageHandle: { kind: 'message', token: message.id }, publishSequence: message.seq ?? undefined,

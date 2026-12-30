@@ -2461,7 +2461,7 @@ test('a member reads a topic living on another host as that host gives it, told 
   assert.match(mixed, /另一台机器[^]*msg_one[^]*From over there[^]*Said here/);
   assert.match(mixed, new RegExp(`${secret.id}：没有这条消息`));
   assert.deepEqual((asked.slice(before) as { thread?: string }[]).map(({ thread }) => thread), ['msg_one']);
-  for (const [tool, args, why] of [['defer_message', { ids: ['msg_one'] }, /另一台机器/], ['wake_later', { minutes: 5 }, /没有开放/]] as const) {
+  for (const [tool, args, why] of [['defer_message', { ids: ['msg_one'] }, /不能延后/], ['wake_later', { minutes: 5 }, /没有开放/]] as const) {
     const refused = await inside.tool('hostlet', tool, args);
     assert.ok(refused.isError);
     assert.match(refused.text, why);

@@ -602,7 +602,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
       }
     });
     ctx.on('turn.retryQueued', ({ replyId }) => checkReply(replyId));
-    ctx.on('turn.started', ({ turn }) => checkReply(turn.messageId));
+    ctx.on('turn.started', ({ turn }) => { if (turn.messageId) checkReply(turn.messageId); });
     ctx.on('message.deleted', ({ topicId }) => checkTopics([topicId]));
     ctx.on('topic.updated', ({ topic }) => checkTopics([topic.id]));
     ctx.on('members.changed', () => {

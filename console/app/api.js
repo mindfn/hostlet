@@ -1087,7 +1087,7 @@ hlChannelPush('channel.retries', function (t, items) {
 hlChannelPush('channel.live', function (t, items) {
   let changed = false;
   items.forEach(function (cursor) {
-    const live = t.live?.[cursor.messageId];
+    const live = t.live?.[hlLiveKey(cursor)];
     if (!live || live.turnId !== cursor.turnId) return;
     ['delivered', 'read', 'unclaimed'].forEach(function (field) {
       if (JSON.stringify(live[field]) === JSON.stringify(cursor[field])) return;
@@ -1118,6 +1118,7 @@ function hlRunSessionOpen(topic, participant, key) {
   return S.folds[hlRunSessionFoldKey(topic, participant.memberId, key)] ?? (!!participant.sessionId && key === hlRunSessionKey(participant.sessionId));
 }
 function hlTurnId(turn) { return turn?.id || turn?.turnId || turn?.replyId || turn?.messageId; }
+function hlLiveKey(turn) { return turn?.messageId || turn?.replyId || turn?.turnId || turn?.id || ''; }
 function hlTurnRecords(topic) {
   const records = { ...topic.runTurns, ...topic.traceTurns };
   for (const [id, turn] of Object.entries(topic.turns)) records[id] = { ...records[id], ...turn };
@@ -1131,7 +1132,7 @@ function hlRunTurnsBySession(topic, participant) {
   }
   const records = hlTurnRecords(topic);
   for (const turn of Object.values(records)) {
-    if (turn.memberId !== id || (turn.endedAt == null && hlTurnId(topic.live[turn.replyId]) === hlTurnId(turn))) continue;
+    if (turn.memberId !== id || (turn.endedAt == null && hlTurnId(topic.live[hlLiveKey(turn)]) === hlTurnId(turn))) continue;
     add(turn.sessionId || (turn.status === 'running' ? current : null), turn);
   }
   for (const turn of Object.values(topic.live)) {
@@ -1600,7 +1601,10 @@ function hlReadTopic(id, chatView, signal) {
         const r = current.res;
         const live = {}, messages = hlVisibleMessages(r[0]);
         const finished = new Set(messages.filter(function (m) { return m.status !== 'processing'; }).map(function (m) { return m.turnId; }).filter(Boolean));
-        r[1].live.forEach(function (t) { if (!finished.has(t.turnId) && !HL_DELETED.has(t.messageId)) live[t.messageId] = hlMarkDeletedRefs(t); });
+        r[1].live.forEach(function (t) {
+          const key = hlLiveKey(t);
+          if (key && !finished.has(t.turnId) && (!t.messageId || !HL_DELETED.has(t.messageId))) live[key] = hlMarkDeletedRefs(t);
+        });
         const topic = { id, held: !!current.held, chatView, messages, live, unread: hlVisibleUnread(r[1].unread), stalled: hlVisibleStalled(r[1].stalled),
           queuedRetries: hlQueuedRetries(r[1].queuedRetries, live),
           recentContacts: Array.isArray(r[1].recentContacts) ? r[1].recentContacts : null,
@@ -1673,8 +1677,9 @@ async function hlResyncTopic() {
     const newer = t.messages.filter(function (m) { return m.seq > state.through; });
     const live = {};
     state.live.forEach(function (turn) {
-      if (HL_DELETED.has(turn.messageId)) return;
-      const seen = t.live[turn.messageId];
+      const key = hlLiveKey(turn);
+      if (!key || (turn.messageId && HL_DELETED.has(turn.messageId))) return;
+      const seen = t.live[key];
       if (seen?.turnId === turn.turnId) {
         seen.parts.forEach(function (part, i) {
           if (hlNewerStreamPart(part, turn.parts[i])) turn.parts[i] = part;
@@ -1684,7 +1689,7 @@ async function hlResyncTopic() {
         if (seen._actAt != null) turn._actAt = seen._actAt;
         if (seen._actRank != null) turn._actRank = seen._actRank;
       }
-      live[turn.messageId] = hlMarkDeletedRefs(turn);
+      live[key] = hlMarkDeletedRefs(turn);
     });
     let messages;
     if (view === 'floors') {
@@ -1744,7 +1749,7 @@ async function hlResyncTopic() {
     t.turns = turns;
     for (const records of [t.runTurns, t.traceTurns]) {
       for (const [id, turn] of Object.entries(records || {})) {
-        if (turn.endedAt == null && hlTurnId(live[turn.replyId]) !== id) delete records[id];
+        if (turn.endedAt == null && hlTurnId(live[hlLiveKey(turn)]) !== id) delete records[id];
       }
     }
     // Keep already loaded steps on screen while an open execution view refreshes.
@@ -2055,13 +2060,14 @@ function hlPushHandlers(es) {
   });
   on('turn.started', function (d) {
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
-    const active = t?.live[d.turn.messageId];
-    if (t?.turns[hlTurnId(d.turn)]?.endedAt != null || (active && (active.turnId === d.turn.turnId || active.startedAt > d.turn.startedAt))) return false;
+    const key = hlLiveKey(d.turn);
+    const active = key ? t?.live[key] : null;
+    if (!key || t?.turns[hlTurnId(d.turn)]?.endedAt != null || (active && (active.turnId === d.turn.turnId || active.startedAt > d.turn.startedAt))) return false;
     if (!t) return false;
     hlSyncChanged(t);
     hlLiveStampActivity(t, d.turn, Date.now());
-    t.live[d.turn.messageId] = d.turn;
-    delete t.queuedRetries?.[d.turn.messageId];
+    t.live[key] = d.turn;
+    if (d.turn.messageId) delete t.queuedRetries?.[d.turn.messageId];
     if (d.turn.thread && d.turn.thread !== d.turn.messageId && !d.turn.threadDeleted) hlEnsureFloor(t, d.turn.thread);
     hlRunTouchMember(d.turn.memberId);
     HL_RUN_VER.touch('turns');
@@ -2069,17 +2075,19 @@ function hlPushHandlers(es) {
     hlStreamMarkDirty();
   });
   on('turn.model', function (d) {
-    const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId];
+    const t = HL.topic?.id === d.topicId ? HL.topic : null, key = hlLiveKey(d), turn = key ? t?.live[key] : null;
     if (!turn || turn.turnId !== d.turnId || turn.model === d.model) return false;
     turn.model = d.model;
     const moved = hlLiveTouchActivity(t, turn, Date.now());
     hlRunTouchMember(turn.memberId);
     if ((typeof hlViewShown === 'function' && hlViewShown('run')) || HU.trajFocus) HL_RUN_VER.touch('trace');
-    if (moved) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
-    else hlStreamTouchFast(d.messageId);
+    if (d.messageId) {
+      if (moved) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
+      else hlStreamTouchFast(d.messageId);
+    } else if (moved) hlStreamMarkDirty();
   });
   on('turn.stream', function (d) {
-    const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId];
+    const t = HL.topic?.id === d.topicId ? HL.topic : null, key = hlLiveKey(d), turn = key ? t?.live[key] : null;
     if (!turn || turn.turnId !== d.turnId) return false;
     const part = turn.parts[d.index];
     const offset = d.offset ?? part?.text?.length;
@@ -2102,13 +2110,15 @@ function hlPushHandlers(es) {
     const moved = hlLiveTouchActivity(t, turn, Date.now());
     if (typeof hlViewShown === 'function' && hlViewShown('run')) { hlRunTouchMember(turn.memberId); HL_RUN_VER.touch('trace'); }
     else if (HU.trajFocus) HL_RUN_VER.touch('trace');
-    if (moved || (d.part && !hlIsSimpleStreamPart(d.part))) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
-    else hlStreamTouchFast(d.messageId);
+    if (d.messageId) {
+      if (moved || (d.part && !hlIsSimpleStreamPart(d.part))) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
+      else hlStreamTouchFast(d.messageId);
+    } else if (moved) hlStreamMarkDirty();
   });
   on('turn.ended', function (d) {
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
-    const id = d.turn.replyId, tid = hlTurnId(d.turn), mid = d.discardedReplyId || id;
-    const active = t?.live[mid];
+    const id = d.turn.replyId, tid = hlTurnId(d.turn), mid = d.discardedReplyId || id || tid;
+    const active = mid ? t?.live[mid] : null;
     if (!t) return false;
     hlSyncChanged(t);
     if (d.message) hlUpdateMessage(t, d.message);

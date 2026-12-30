@@ -242,7 +242,7 @@ export default function turnBudgetPlugin(home: Home, plugin: ExternalPluginConte
           const watch = watches.get(turn.id);
           if (!watch) return;
           release(watch);
-          if (turn.status === 'canceled' && turn.error === budgetStop && watch.stop?.cleanupAfter
+          if (turn.replyId && turn.status === 'canceled' && turn.error === budgetStop && watch.stop?.cleanupAfter
             && enabled(turn.topicId) && !a2a.held() && endCtx.followUp(
               cleanupNotice + '\n上一轮回复 ' + written(address.message(turn.topicId, turn.replyId)),
             )) {

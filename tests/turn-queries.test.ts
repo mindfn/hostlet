@@ -10,7 +10,7 @@ const databaseOf = (t: Host) => t.host.runtime.get('store').db;
 
 /** Statements on a2a_turns that may read past an index or sort, each with why that is acceptable. */
 const allowed = [
-  { sql: /^UPDATE a2a_turns SET status = 'failed'.* WHERE status = 'running'$/, why: 'once per start' },
+  { sql: /FROM a2a_turns WHERE status = 'running'$/, why: 'once per start' },
   { sql: /WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC$/, why: 'once per start' },
 ];
 

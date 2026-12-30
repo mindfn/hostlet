@@ -4,12 +4,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import type { Ctx } from '../runtime/runtime.ts';
 import { EMPTY_PARTS, Phase } from '../sdk/hooks.ts';
-import { elsewhere } from './address.ts';
 import { turnAttachments } from './attachments.ts';
 import { HttpError } from './entry.ts';
 import type { StopScope } from './instances.ts';
 import { OWNER_ID } from './members.ts';
-import { messagesOut, visibleTo, withDeletedRefs } from './messages.ts';
+import { messageGist, messagesOut, visibleTo, withDeletedRefs } from './messages.ts';
 import { addStepSummary, dialogueParts, foldEvent, isStepPart, stepSummary, textOf } from './parts.ts';
 import { ensureIndex } from './store.ts';
 import { turnClientsSchema } from './turn-clients.ts';
@@ -228,10 +227,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       ORDER BY started_at DESC, rowid DESC LIMIT 1`),
   });
   const participantQueries = { all: participantStatements(false), seen: participantStatements(true) };
-  const selectTopicTurnReplies = db.prepare('SELECT id, reply_id FROM a2a_turns WHERE topic_id = ?');
+  const selectTopicTurnReplies = db.prepare('SELECT id, member_id, reply_id FROM a2a_turns WHERE topic_id = ?');
   const selectTurnInputs = db.prepare(`SELECT id, json_extract(trace, '$.read') AS read, json_extract(trace, '$.delivered') AS delivered
     FROM a2a_turns WHERE id IN (SELECT value FROM json_each(?))`);
-  const selectTurnPlaces = db.prepare('SELECT id, topic_id, member_id FROM a2a_turns WHERE id IN (SELECT value FROM json_each(?))');
   const selectTurnTiming = db.prepare('SELECT session_id, started_at, ended_at FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id = ?');
   const replyModels = db.prepare(`
     SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
@@ -245,7 +243,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const byTurn = new Map(rows.map((row) => [row.id, row]));
     return items.map((message) => {
       const row = byTurn.get(message.turnId ?? '');
-      if (!row || row.reply_id !== message.id || typeof row.model !== 'string' || !row.model) return message;
+      if (!row || !row.reply_id || row.reply_id !== message.id || typeof row.model !== 'string' || !row.model) return message;
       return { ...message, model: row.model, ...(row.model_mismatch ? { modelMismatch: row.model_mismatch as string } : {}) };
     });
   };
@@ -268,6 +266,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return -1;
   };
   const withReplyDetail: A2A['withReplyDetail'] = (message) => {
+    if (!message.id) return message;
     const rows = replyTurns.all(message.topicId, message.id) as Row[];
     const persisted = messages.turnsOf(message.id);
     const rowByTurn = new Map<string, { active?: RunningTurn; priorParts?: number }>();
@@ -412,7 +411,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     appendTurnParts(live.topicId, live.turnId, parts);
     const publicSteps = addStepSummary(live[priorReply]?.steps, stepSummary(parts));
     store.tx(() => {
-      messages.checkpointReply(live.messageId, publicSteps);
+      if (live.messageId) messages.checkpointReply(live.messageId, publicSteps);
       saveTrace.run(JSON.stringify(savedMetaOf(live, parts)), live.turnId);
     });
   };
@@ -447,12 +446,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         ? addStepSummary(savedMeta?.prior?.steps, stepSummary(settledAttempt))
         : open.steps;
       if (settledAttempt && open.turnId) saveTurnParts(open.topicId, open.turnId, settledAttempt);
-      // The conversation of a remote topic is not here to close the reply in. Its turn is marked below, with the rest.
-      if (elsewhere(open.topicId)) {
-        messages.discardReply(open.id);
-        if (row?.status === 'running') logFailed({ ...readTurn(row, settledAttempt), error: interruptedReason });
-        continue;
-      }
       messages.closeReply(open.id, {
         content: textOf(finalParts), parts: finalParts, steps: finalSteps, status: 'failed', reason: interruptedReason, read: [],
       }, () => {
@@ -474,11 +467,32 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       });
       if (row?.status === 'running') logFailed({ ...readTurn(row, settledAttempt), error: interruptedReason });
     }
-    db.prepare("UPDATE a2a_turns SET status = 'failed', error = ?, ended_at = ? WHERE status = 'running'").run(interruptedReason, Date.now());
+    const failRunning = db.prepare("UPDATE a2a_turns SET status = 'failed', error = ?, ended_at = ?, trace = ? WHERE id = ?");
+    const stillRunning = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE status = 'running'`).all() as Row[];
+    for (const row of stillRunning) {
+      const topicId = row.topic_id as string, turnId = row.id as string;
+      const savedMeta = row.trace ? readMeta(row) : undefined;
+      const savedParts = loadTurnParts(topicId, turnId);
+      const settledAttempt = savedParts ? settleParts(savedParts, false) : undefined;
+      if (settledAttempt) saveTurnParts(topicId, turnId, settledAttempt);
+      const meta: SavedTurnMeta = savedMeta ? {
+        read: savedMeta.read,
+        delivered: savedMeta.delivered,
+        deferred: savedMeta.deferred,
+        replies: savedMeta.replies,
+        preview: settledAttempt
+          ? { content: textOf(settledAttempt).slice(0, 120), steps: stepSummary(settledAttempt) }
+          : savedMeta.preview,
+        ...(savedMeta.prior ? { prior: savedMeta.prior } : {}),
+        ...(savedMeta.followUpOf ? { followUpOf: savedMeta.followUpOf } : {}),
+      } : { read: [], delivered: [], deferred: [] };
+      failRunning.run(interruptedReason, Date.now(), JSON.stringify(meta), turnId);
+      logFailed({ ...readTurn(row, settledAttempt), status: 'failed', error: interruptedReason });
+    }
     const recoverable = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC`);
     const found: { turn: TurnRecord }[] = [];
     for (const row of recoverable.all() as Row[]) {
-      if (messages.stored(row.reply_id as string)?.turnId !== row.id) continue;
+      if (!row.reply_id || messages.stored(row.reply_id as string)?.turnId !== row.id) continue;
       const turn = readTurn(row);
       if (turn.followUpOf) continue;
       if (!found.some((item) => item.turn.topicId === turn.topicId && item.turn.memberId === turn.memberId)) found.push({ turn });
@@ -506,15 +520,17 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const model = members.get(memberId)?.options.model;
     const live = store.tx((): RunningTurn => {
       const { delivered, read } = opts.inputs ?? { delivered: [], read: [] };
-      const reply = previous ? messages.reopenReply(previous.reply.id, turnId)
-        : messages.openReply({ topicId, memberId, turnId, replyTo: thread ? replyTo : undefined, visibility: opts.visibility });
+      const reply = opts.reply === false ? undefined
+        : previous ? messages.reopenReply(previous.reply.id, turnId)
+          : messages.openReply({ topicId, memberId, turnId, replyTo: thread ? replyTo : undefined, visibility: opts.visibility });
+      const messageId = reply?.id ?? '';
       const attempt: RunningTurn = {
-        turnId, topicId, memberId, messageId: reply.id, origin, depth, parts: [], startedAt, replyTo, thread,
+        turnId, topicId, memberId, messageId, origin, depth, parts: [], startedAt, replyTo, thread,
         delivered, read: [...read], unclaimed: [...delivered],
         ...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
-        ...(previous ? { [priorReply]: reply, seq: reply.seq! } : {}),
+        ...(previous && reply ? { [priorReply]: reply, seq: reply.seq! } : {}),
         [configuredModel]: typeof model === 'string' ? model.trim() : undefined,
-        [replyVisibility]: reply.visibility,
+        [replyVisibility]: reply ? reply.visibility : opts.visibility,
         [deferred]: new Set(),
         [processMessages]: new Set(),
         [independent]: { posted: [], claimed: new Set(), outsideRead: new Set() },
@@ -522,7 +538,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         ...(origin === 'self' ? { [turnSessionParts]: instances.sessionPromptParts(topicId, memberId) } : {}),
       };
       db.prepare('INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(turnId, topicId, memberId, 'running', origin, reply.id, depth, startedAt, JSON.stringify(savedMetaOf(attempt)));
+        .run(turnId, topicId, memberId, 'running', origin, messageId, depth, startedAt, JSON.stringify(savedMetaOf(attempt)));
       opts.onOpened?.();
       if (opts.client !== undefined) saveTurnClient.run(turnId, opts.client);
       return attempt;
@@ -548,7 +564,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     } finally {
       settling.delete(k);
     }
-    hooks.onTurnIdle(live.topicId, replyStatus === 'canceled' ? { canceledMemberId: live.memberId } : undefined);
+    hooks.onTurnIdle(live.topicId, live.messageId && replyStatus === 'canceled' ? { canceledMemberId: live.memberId } : undefined);
   };
 
   const processText = (live: RunningTurn): Set<Part> => {
@@ -573,8 +589,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     running.delete(k);
     const last = live[textMessage];
     const completed = outcome === 'completed';
+    const hasSlot = Boolean(live.messageId);
     const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
-    const remote = !!elsewhere(topicId);
     const allClaimed = completed && fullyClaimed;
     const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
       allClaimed) : undefined;
@@ -582,8 +598,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const parts = settleParts(settled, completed);
     // A client that claimed every addressed message speaks with the text of its answer, not with what it wrote in
     // the messages that ran tools. Keep that in the trace; the reply carries only the text of answer messages.
-    // What is asked in a remote topic is not claimed here. One that has spoken there by itself and then closes has answered.
-    const answered = !!controlled && !!live[independent].away;
+    // A slotless turn has no local inputs to claim; once it has posted by itself and closes with NO_REPLY, strip narration.
+    const answered = !hasSlot && !!controlled && live[independent].posted.some((entry) => entry.kind === 'post');
     const narration = answered ? new Set(parts.filter((part) => part.type === 'text')) : allClaimed ? processText(live) : new Set<Part>();
     const spoken = narration.size ? parts.filter((part) => !(part.type === 'text' && narration.has(part))) : parts;
     const text = textOf(spoken);
@@ -596,8 +612,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     // A cross-topic relay receipt never absorbs default settlement. Check only the last non-relay independent post
     // (if it was deleted, settle in place instead of falling back to an earlier post). While unclaimed default-scope
     // reads remain, neither an off-floor post nor an independent post answering another message may absorb them.
-    const lastPost = quiet && !durable ? live[independent].posted.findLast((entry) => entry.kind !== 'relay') : undefined;
-    const candidate = lastPost ? messages.stored(lastPost.messageId) : undefined;
+    const lastPost = hasSlot && quiet && !durable ? live[independent].posted.findLast((entry) => entry.kind !== 'relay') : undefined;
+    const candidate = lastPost?.messageId ? messages.stored(lastPost.messageId) : undefined;
     const target = candidate && (live.read.length === 0
       || (defaultFloor !== undefined && (candidate.thread ?? candidate.id) === defaultFloor && !candidate.read.length
         && (!lastPost!.replyTo || lastPost!.replyTo === live.replyTo)))
@@ -634,17 +650,31 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           read: [...new Set([...target.read, ...live.read])],
         });
       });
-    } else if (remote) {
-      // The turn and its trace stay here. The reply goes to where the conversation is, which decides whom it reaches.
+    } else if (!hasSlot) {
+      // No local reply slot: keep the turn and its trace here, and hand the in-memory result to `turn.ended` listeners.
       saveTurnParts(topicId, turnId, finalTurnParts);
       message = store.tx(() => {
-        const draft = messages.stored(live.messageId)!;
-        messages.discardReply(live.messageId);
-        closeTurn(live.messageId, traceOf(live, finalTurnParts, completed));
+        closeTurn('', traceOf(live, finalTurnParts, completed));
         return {
-          ...draft, content: text, parts: dialogueParts(spoken), steps: stepSummary(spoken), status: outcome,
+          id: '',
+          topicId,
+          seq: null,
+          from: { kind: 'member', id: memberId },
+          to: [],
+          replyTo: null,
+          thread: null,
+          attachments: [],
+          content: text,
+          parts: dialogueParts(spoken),
+          steps: stepSummary(spoken),
+          status: outcome,
+          turnId,
+          retryOf: null,
+          note: null,
+          read: [],
+          createdAt: live.startedAt,
           ...(completed ? {} : { terminal: { status: outcome, reason: error ?? null } }),
-        } as Message;
+        };
       });
     } else {
       // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
@@ -676,15 +706,20 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     if (outcome === 'failed') logFailed(turn);
     const event = {
       turn,
-      message: withReplyModels(messagesOut(messages, [message]))[0]!,
+      message: hasSlot ? withReplyModels(messagesOut(messages, [message]))[0]! : {
+        ...message,
+        gist: messageGist(message),
+        ...(turn.model ? { model: turn.model } : {}),
+        ...(turn.modelMismatch ? { modelMismatch: turn.modelMismatch } : {}),
+      },
       ...(target ? { discardedReplyId: live.messageId } : {}),
     };
-    // A page has no place for a reply that is not in the conversation it shows until it comes back from there.
-    pushTurn(live, 'turn.ended', remote ? { turn } : event);
+    // Without a local message slot, publish only the turn summary to live subscribers.
+    pushTurn(live, 'turn.ended', hasSlot ? event : { turn });
     let nextInput: string | undefined;
     let closed = false;
     const available = () => !stopped && hooks.canFollowUp(topicId, memberId);
-    const canReserve = outcome === 'canceled' && !live.followUpOf;
+    const canReserve = hasSlot && outcome === 'canceled' && !live.followUpOf;
     const systemPromptParts = live[turnSessionParts] ?? instances.sessionPromptParts(topicId, memberId);
     const inputParts = live[turnInputParts];
     ctx.runtime.emitPhase(Phase.TURN_ENDED, {
@@ -986,7 +1021,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; hidden?: (turns: TurnRef[]) => ReadonlySet<string> },
     ) {
       const hiddenIds = opts?.hidden ? [...opts.hidden((selectTopicTurnReplies.all(topicId) as Row[])
-        .map((row) => ({ id: row.id as string, replyId: row.reply_id as string })))] : [];
+        .map((row) => ({ id: row.id as string, memberId: row.member_id as string, replyId: row.reply_id as string })))] : [];
       const q = hiddenIds.length ? participantQueries.seen : participantQueries.all;
       const seen = hiddenIds.length ? [JSON.stringify(hiddenIds)] : [];
       const grouped = new Map<string, Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>>();
@@ -1062,11 +1097,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const list = (raw: unknown) => (typeof raw === 'string' ? JSON.parse(raw) as string[] : []);
       for (const row of selectTurnInputs.iterate(JSON.stringify(ids)) as Iterable<Row>) found.set(row.id as string, [...list(row.read), ...list(row.delivered)]);
       return found;
-    },
-    /** Those of the given turns that were worked for a topic living on another host, each with its member. */
-    remoteTurns(ids: readonly string[]) {
-      const rows = ids.length ? selectTurnPlaces.iterate(JSON.stringify(ids)) as Iterable<{ id: string; topic_id: string; member_id: string }> : [];
-      return new Map([...rows].filter((row) => !!elsewhere(row.topic_id)).map((row) => [row.id, row.member_id]));
     },
     failedAttempt(topicId: string, memberId: string, messageId: string): TurnSummary | undefined {
       const last = lastAttempts(topicId, memberId, [messageId]).get(messageId);
@@ -1149,7 +1179,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     },
     reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]) {
       const live = running.get(key(topicId, memberId));
-      if (!live || live.turnId !== turnId) return;
+      if (!live || live.turnId !== turnId || !live.messageId) return;
       live.parts = revise(live.parts);
       live[revisedReply] = true;
       appendTurnParts(live.topicId, live.turnId, live.parts);
@@ -1206,6 +1236,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     failedInputs,
     latestTurnId: (topicId: string, memberId: string) => latestTurn.get(topicId, memberId)?.id as string | undefined,
     turnForReply: (turnId: string, replyId: string) => {
+      if (!replyId) return undefined;
       const row = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ? AND reply_id = ?`).get(turnId, replyId) as Row | undefined;
       return row ? readTurn(row) : undefined;
     },
@@ -1213,7 +1244,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     dismissedInput(topicId: string, memberId: string, messageId: string): boolean {
       const last = lastAttempts(topicId, memberId, [messageId]).get(messageId);
       if (!last || last.postponed) return false;
-      const reply = messages.stored(last.row.reply_id as string);
+      const replyId = last.row.reply_id as string;
+      if (!replyId) return false;
+      const reply = messages.stored(replyId);
       if (!reply) return true;
       return reply.status === 'completed' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length;
     },
@@ -1222,14 +1255,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     deferredOf: (live: RunningTurn): ReadonlySet<string> => live[deferred],
     hasIndependentClaim: (live: RunningTurn, id: string) => live[independent].claimed.has(id),
     hasOutsideRead: (live: RunningTurn, id: string) => live[independent].outsideRead.has(id),
-    recordIndependentPost: (live: RunningTurn, message: Message, kind: 'post' | 'relay') => {
+    recordIndependentPost: (live: RunningTurn, message: { id: string; replyTo: string | null }, kind: 'post' | 'relay') => {
+      if (running.get(key(live.topicId, live.memberId)) !== live) return;
       live[independent].posted.push({ kind, messageId: message.id, replyTo: message.replyTo });
       db.prepare("UPDATE a2a_turns SET trace = json_set(trace, '$.replies', json(?)) WHERE id = ?")
         .run(JSON.stringify(live[independent].posted), live.turnId);
-    },
-    /** This turn, if it still runs, has spoken by itself where the conversation is. */
-    recordAway: (live: RunningTurn) => {
-      if (running.get(key(live.topicId, live.memberId)) === live) live[independent].away = true;
     },
     /** An exact independent reply of this turn settled `id`. */
     recordIndependentClaim: (live: RunningTurn, id: string) => {

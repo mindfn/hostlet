@@ -103,12 +103,12 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (turn.status === 'completed') {
       const trace = turn.trace;
       if (!trace?.read.includes(t.source)) return;
-      const attached = trace.replies?.find((reply) => reply.messageId === turn.replyId);
+      const attached = turn.replyId ? trace.replies?.find((reply) => reply.messageId === turn.replyId) : undefined;
       const answeredHere = !attached || attached.kind === 'default'
         || (attached.kind === 'post' && attached.replyTo === t.source);
       const output = answeredHere && trace.parts.some((part) => part.type === 'text' ? !!part.text.trim()
         : part.type !== 'thinking' && part.type !== 'tool' && part.type !== 'reference');
-      const result = output && messages.stored(turn.replyId)?.seq != null ? turn.replyId : null;
+      const result = output && turn.replyId && messages.stored(turn.replyId)?.seq != null ? turn.replyId : null;
       return { state: result ? 'replied' as const : 'silent' as const, result };
     }
     // A failure is final for the request. Whoever retries it later, a person or a plugin, starts ordinary work.

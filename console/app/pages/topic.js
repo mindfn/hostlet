@@ -459,7 +459,7 @@ function hlLiveMessage(turn, byId) {
     replyTo: turn.replyTo, thread: turn.thread, replyToDeleted: turn.replyToDeleted, threadDeleted: turn.threadDeleted };
 }
 function hlChatAllEntries(t) {
-  const live = Object.values(t.live).sort(function (a, b) {
+  const live = Object.values(t.live).filter(function (turn) { return !!turn.messageId; }).sort(function (a, b) {
     return hlCompareActivity(hlLiveActivity(t, a), hlLiveActivity(t, b)) || (a.startedAt - b.startedAt);
   });
   const saved = new Set(t.messages.map(function (m) { return m.id; }));

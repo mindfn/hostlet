@@ -332,6 +332,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           return true;
         },
         isContinuing(turn) {
+          if (!turn.replyId) return false;
           const item = recovering.get(turn.replyId);
           return !!item
             && item.turnId === turn.id
@@ -345,6 +346,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       ctx.use({
         phase: Phase.TURN_ENDED,
         handle({ turn, message, discardedReplyId }) {
+          if (!turn.replyId) return;
           if (turn.status === 'completed') {
             outage.onTurnCompleted(turn.replyId);
             failures.onTurnCompleted(turn);
@@ -388,6 +390,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       });
 
       ctx.on('turn.started', ({ turn }) => {
+        if (!turn.messageId) return;
         const cur = recovering.get(turn.messageId);
         if (cur && cur.turnId !== turn.turnId) dropRecovering(cur.replyId, cur.topicId);
       });

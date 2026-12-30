@@ -2,10 +2,10 @@
  * delivery (a2a-delivery.ts) together, owns the public service surface, and declares the operations. */
 import type { Plugin } from '../runtime/runtime.ts';
 import { Phase } from '../sdk/hooks.ts';
-import { address, elsewhere } from './address.ts';
+import { address } from './address.ts';
 import { createDeliveryModule, type DeliveryModule } from './a2a-delivery.ts';
 import { createTurnKernel } from './a2a-kernel.ts';
-import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord, TurnRef } from './a2a-types.ts';
+import type { A2A, LiveCursors, LiveTurn, PostInput, PostResult, TurnKernelHooks, TurnRecord, TurnRef } from './a2a-types.ts';
 import { briefSteps, turnPreview } from './a2a-types.ts';
 import { configOwnership } from './config.ts';
 import { ArgsError, HttpError } from './entry.ts';
@@ -17,7 +17,7 @@ import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { errorText, log } from './util.ts';
 
 export type {
-  A2A, LiveTurn, QueuedRetry, SettledUsage, TurnClue, TurnContext, TurnContinuation, TurnDispatchedContext,
+  A2A, LiveTurn, PostInput, PostResult, QueuedRetry, SettledUsage, TurnClue, TurnContext, TurnContinuation, TurnDispatchedContext,
   TurnEndContext, TurnFailureTakeOver, TurnRecord, TurnSummary, Unread,
 } from './a2a-types.ts';
 
@@ -25,6 +25,10 @@ const stringValue = { type: 'string' } as const;
 const numberValue = { type: 'number' } as const;
 const booleanValue = { type: 'boolean' } as const;
 const strings = array(stringValue);
+export const channelSendOutput = object({
+  message: messageOutput, targets: strings, open: stringValue,
+  draft: draftSchema, waiting: booleanValue,
+}, ['targets']);
 const channelStateOutput = object({
   live: array(object({
     turnId: stringValue, topicId: stringValue, memberId: stringValue, messageId: stringValue,
@@ -90,20 +94,19 @@ export const a2aPlugin: Plugin = {
     delivery.start(interruptedTurns);
     kernel.start();
 
-    /* Which of these turns a member cannot see: one with a stored reply goes by the reply's audience, one without by
-       the audience of everything it was handed (and with nothing handed, nobody's). Routes are read in batches. */
+    /* Which of these turns a member cannot see: one with a stored reply goes by the reply's audience; a slotless turn
+       (empty replyId) or an orphan with nothing handed locally goes to the owner and its executor; an orphan with
+       recorded local inputs goes by the audience of everything it was handed. Routes are read in batches. */
     const hiddenFrom = (memberId: string) => (turns: TurnRef[]): Set<string> => {
       const hidden = new Set<string>();
-      const replies = messages.unseen(turns.map(({ replyId }) => replyId), memberId);
-      const elsewhere = kernel.remoteTurns(turns.filter(({ replyId }) => replies.get(replyId) === 'missing').map(({ id }) => id));
-      const orphans = turns.filter(({ id, replyId }) => {
-        // Its reply is on another host. The work was done here, for the owner and whoever did it to look back on.
-        if (elsewhere.has(id)) {
-          if (memberId !== OWNER_ID && memberId !== elsewhere.get(id)) hidden.add(id);
+      const replies = messages.unseen(turns.flatMap(({ replyId }) => replyId ? [replyId] : []), memberId);
+      const orphans = turns.filter((turn) => {
+        if (!turn.replyId) {
+          if (memberId !== OWNER_ID && memberId !== turn.memberId) hidden.add(turn.id);
           return false;
         }
-        const unseen = replies.get(replyId);
-        if (unseen === 'hidden') hidden.add(id);
+        const unseen = replies.get(turn.replyId);
+        if (unseen === 'hidden') hidden.add(turn.id);
         return unseen === 'missing';
       });
       if (!orphans.length) return hidden;
@@ -112,7 +115,11 @@ export const a2aPlugin: Plugin = {
       const sources = messages.unseen([...new Set(orphans.flatMap(inputsOf))], memberId);
       for (const turn of orphans) {
         const inputs = inputsOf(turn);
-        if (!inputs.length || inputs.some((id) => sources.has(id))) hidden.add(turn.id);
+        if (!inputs.length) {
+          if (memberId !== OWNER_ID && memberId !== turn.memberId) hidden.add(turn.id);
+          continue;
+        }
+        if (inputs.some((id) => sources.has(id))) hidden.add(turn.id);
       }
       return hidden;
     };
@@ -137,7 +144,8 @@ export const a2aPlugin: Plugin = {
         const all = kernel.live(topicId);
         if (opts?.viewer === undefined) return all;
         const history = messages.forMember(opts.viewer);
-        return all.filter(({ messageId }) => history.get(messageId));
+        return all.filter(({ messageId, memberId }) =>
+          messageId ? Boolean(history.get(messageId)) : (opts.viewer === OWNER_ID || opts.viewer === memberId));
       },
       appendNote: (turn, text) => kernel.appendNote(turn, text),
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
@@ -158,14 +166,15 @@ export const a2aPlugin: Plugin = {
       held: delivery.held,
       appendDuringHold: delivery.appendDuringHold,
       readNow: delivery.readNow,
-      runRemote({ topicId, memberId, text }) {
+      runTurn({ topicId, memberId, text }) {
         const topic = topics.get(topicId), member = members.get(memberId);
-        if (!topic || !elsewhere(topicId) || topic.deletedAt !== null) throw new HttpError(404, '没有这个远端主题');
+        if (!topic || topic.deletedAt !== null) throw new HttpError(404, '没有这个主题');
+        if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
         if (!member?.enabled || member.kind !== 'agent') throw new HttpError(409, '这个成员不存在或已停用');
         if (!delivery.worksIn(topicId, memberId)) throw new HttpError(409, '这个成员不在这个主题的成员名单里');
         if (kernel.isStopped() || delivery.held() || kernel.isBusy(topicId, memberId)) throw new HttpError(409, '这个成员现在不能开始新回合');
-        const live = kernel.openTurn(topicId, memberId, 'host', 0);
-        // The kernel prepares the input again once the client is up. It is fetched from the other host only once.
+        const live = kernel.openTurn(topicId, memberId, 'host', 0, { reply: false });
+        // The kernel prepares the input again once the client is up. Fetch it only once.
         let given: Promise<string | undefined> | undefined;
         kernel.sendTurn(live, async () => {
           const input = await (given ??= text());
@@ -173,7 +182,7 @@ export const a2aPlugin: Plugin = {
         });
         return { turnId: live.turnId };
       },
-      sendRemote: delivery.sendRemote,
+      post: delivery.post,
       retry: delivery.retry,
       claimInterrupted: delivery.claimInterrupted,
       markRead: delivery.markRead,
@@ -196,7 +205,9 @@ export const a2aPlugin: Plugin = {
         active.set(topicId, people);
       };
       const owner = messages.forMember(OWNER_ID);
-      for (const turn of kernel.runningValues()) if (owner.get(turn.messageId)) add(turn);
+      for (const turn of kernel.runningValues()) {
+        if (turn.messageId ? owner.get(turn.messageId) : visibleTo(kernel.visibilityOf(turn), OWNER_ID)) add(turn);
+      }
       return new Map([...active].map(([id, people]) => [id, [...people].sort()]));
     }));
     const statusRunning = (id: string) => topics.status.refresh('running', id);
@@ -205,11 +216,11 @@ export const a2aPlugin: Plugin = {
 
     // A turn opens at its reply. A turn that ended before replies were always stored opens at what it read.
     // Only a source that can still be opened is an address; a deleted one leaves the turn without one.
-    const anchorOf = (turn: TurnRecord) => messages.storedRouting(turn.replyId) ? {}
+    const anchorOf = (turn: TurnRecord) => (turn.replyId && messages.storedRouting(turn.replyId)) ? {}
       : { anchor: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []].find((id) => messages.stored(id)) ?? null };
     const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => {
       const hidden = hiddenFrom(memberId)(turns.map((turn) => ({
-        id: turn.id, replyId: turn.replyId, inputs: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []],
+        id: turn.id, memberId: turn.memberId, replyId: turn.replyId, inputs: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []],
       })));
       return turns.filter((turn) => !hidden.has(turn.id)).map((turn) => {
         const anchor = anchorOf(turn);
@@ -233,12 +244,9 @@ export const a2aPlugin: Plugin = {
         draftRevision: { type: 'integer', minimum: 0, description: '本次发送对应的频道草稿修订号' },
         visibility: { type: 'string', enum: ['all', 'local'], description: '这一条谁看得到：all 公开，local 仅本机成员；省略时按回复对象和主题设置决定。仅本机的楼里只能是 local' },
       }, ['id']),
-      output: object({
-        message: messageOutput, targets: strings, open: stringValue,
-        draft: draftSchema,
-      }, ['message', 'targets']), sdk: true,
+      output: channelSendOutput, sdk: true,
       scope: 'topic', http: ['POST', '/api/topics/:id/messages'],
-      run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision, visibility }) {
+      run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision, visibility }, caller) {
         const content = words.trim();
         const found = requireTopic(topics, id);
         if (!content && !attachments.length) throw new Error('消息不能为空');
@@ -254,7 +262,7 @@ export const a2aPlugin: Plugin = {
           if (!saved.conflict) draft = saved;
         };
         const result = a2a.send({
-          topicId: found.id, from: { kind: 'member', id: OWNER_ID },
+          topicId: found.id, from: { kind: 'member', id: caller.member?.id ?? OWNER_ID },
           content, targets, ...(attachments.length ? { attachments } : {}), ...place, ...(visibility ? { visibility } : {}),
         }, { recordChange });
         notifyDraft?.();
@@ -375,7 +383,7 @@ export const a2aPlugin: Plugin = {
           const live = new Map(a2a.live(id).map((item) => [item.turnId, item]));
           return turns.map((turn) => {
             const running = live.get(turn.id);
-            const stored = messages.stored(turn.replyId);
+            const stored = turn.replyId ? messages.stored(turn.replyId) : undefined;
             // A running reply's parts are only in the live turn and its trace until the turn settles.
             const reply = stored && running?.turnId === turn.id ? kernel.withReplyDetail(stored) : stored;
             return { ...(summary ? briefSteps(turnPreview(turn, true)) : turn), ...anchorOf(turn),

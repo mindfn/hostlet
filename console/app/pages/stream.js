@@ -401,7 +401,7 @@ function hlStreamSync(t) {
     unreadByMid.set(u.messageId, prev ? prev + ',' + tok : tok);
   }
   const liveByTurnId = new Map();
-  for (const lt of plan.live) liveByTurnId.set(lt.turnId, lt.messageId);
+  for (const lt of plan.live) if (lt.messageId) liveByTurnId.set(lt.turnId, lt.messageId);
   const seen = new Set();
   for (const entry of plan.entries) {
     seen.add(entry.mid);

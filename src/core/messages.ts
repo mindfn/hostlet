@@ -682,8 +682,7 @@ export const messagesPlugin: Plugin = {
     /** Append records to the topic's own channel. */
     const record = (topicId: string, ...lines: unknown[]) => {
       const topic = topics.get(topicId);
-      // The conversation of a remote topic is kept by its host. A reply being written for it here is a draft.
-      if (topic && !elsewhere(topic.id)) appendFileSync(join(topic.dir, 'channel.jsonl'), lines.map((line) => {
+      if (topic) appendFileSync(join(topic.dir, 'channel.jsonl'), lines.map((line) => {
         // The channel stores the edge only. The floor is an index projection.
         const { thread: _root, ...entry } = line as Partial<Message>;
         return JSON.stringify(entry) + '\n';
@@ -1076,6 +1075,7 @@ export const messagesPlugin: Plugin = {
         });
       },
       openReply({ topicId, memberId, turnId, visibility, replyTo }) {
+        requireHere(topics, topicId);
         const id = newId('msg');
         db.prepare(`INSERT INTO messages (id, topic_id, from_kind, from_id, to_members, reply_to, root, content, status, turn_id, read_ids, created_at)
           VALUES (?, ?, 'member', ?, ?, ?, ?, '', 'processing', ?, ?, ?)`)
@@ -1184,7 +1184,19 @@ export const messagesPlugin: Plugin = {
           if (to.length) yield { id: row.id, to };
         }
       },
-      openReplies: () => (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read),
+      openReplies: () => {
+        const rows = (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read);
+        const local: Message[] = [];
+        for (const row of rows) {
+          // Discard any unpositioned draft left behind by an older host on a topic that does not keep its channel here.
+          if (elsewhere(row.topicId) && row.seq === null) {
+            db.prepare("DELETE FROM messages WHERE id = ? AND seq IS NULL AND status = 'processing'").run(row.id);
+            continue;
+          }
+          local.push(row);
+        }
+        return local;
+      },
       turnsOf(id) {
         return (selectMessageTurnsStmt.all(id) as Row[]).map((row) => ({
           turnId: row.turn_id as string,

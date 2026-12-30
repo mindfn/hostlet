@@ -6,10 +6,12 @@ import { test } from 'node:test';
 import type { Ctx, Events, Plugin } from '../src/runtime/runtime.ts';
 import type { TopicMetric } from '../src/core/topic-status.ts';
 import { object } from '../src/core/ops.ts';
-import { HttpError, type Caller, type Entry, type RemoteFile, type RemoteSaying, type Resolver } from '../src/core/entry.ts';
-import type { RemoteSend, TurnEndContext } from '../src/core/a2a-types.ts';
+import { HttpError, invokeChannelSend, type Caller, type Entry, type RemoteFile, type Resolver } from '../src/core/entry.ts';
+import type { PostInput, TurnEndContext } from '../src/core/a2a-types.ts';
+import { channelSendOutput } from '../src/sdk/index.ts';
 import { Phase } from '../src/sdk/hooks.ts';
 import { elsewhere } from '../src/core/address.ts';
+import { writeTurnTrace } from '../src/core/turn-traces.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { runSessionMcp, testHost, until } from './helpers.ts';
 
@@ -288,10 +290,8 @@ async function answered(allowed: string[] = []) {
     allowed: allowed as string[] | undefined,
     invoke: ((_topicId, op, args, caller) => { calls.push({ op, args, caller }); return Promise.resolve([{ id: 'msg_there' }]); }) as Resolver['invoke'],
     file: { status: 200, headers: { 'content-type': 'text/plain' }, body: Readable.from(['there']) } as RemoteFile,
-    say: undefined as Resolver['say'],
   };
   const source: Resolver = {
-    get say() { return there.say; },
     allowed: () => there.allowed,
     invoke: (...input) => there.invoke(...input),
     content(_topicId, path, { range, signal }) { asked.push({ path, ...(range ? { range } : {}), signal }); return Promise.resolve(there.file); },
@@ -588,12 +588,12 @@ test('nothing said in a remote topic is written or delivered here, and its unrea
 
 /** An agent of this host at work in the remote topic, and what the plugin hears of its end. */
 async function working() {
-  const all = await answered(['channel.messages']);
+  const all = await answered(['channel.messages', 'channel.send']);
   const { t, answering, ann } = all;
   const ended: TurnEndContext[] = [];
   answering.ctx.use({ phase: Phase.TURN_ENDED, handle: (event) => { ended.push(event); }, get: () => ({ title: 'test', when: 'test' }) });
   answering.topics.attach({ id: ID, title: 'Far away', members: [ann.id] });
-  const run = (text: string | undefined, memberId = ann.id) => t.a2a.runRemote({ topicId: ID, memberId, text: () => Promise.resolve(text) });
+  const run = (text: string | undefined, memberId = ann.id) => t.a2a.runTurn({ topicId: ID, memberId, text: () => Promise.resolve(text) });
   return { ...all, ended, run };
 }
 
@@ -603,12 +603,14 @@ test('an agent works in a remote topic, and its answer is handed over instead of
   const pushed: any[] = [];
   t.watchPush('turn.ended', (event) => { pushed.push(event); });
   let asked = 0;
-  const { turnId } = t.a2a.runRemote({ topicId: ID, memberId: ann.id, text: async () => { asked++; return '!say @owner done there'; } });
+  const { turnId } = t.a2a.runTurn({ topicId: ID, memberId: ann.id, text: async () => { asked++; return '!say @owner done there'; } });
   assert.equal(t.a2a.live(ID)[0]!.turnId, turnId);
+  assert.equal(t.a2a.live(ID)[0]!.messageId, '');
+  assert.deepEqual(t.topics.status.values('running').get(ID), [ann.id]);
   await until(() => ended.length === 1, 'the end of the turn');
   assert.equal(asked, 1, 'what it is given is fetched once');
   const [{ turn, message }] = ended as [TurnEndContext];
-  assert.deepEqual([turn.id, turn.status, message!.content, message!.status, message!.seq, message!.terminal], [turnId, 'completed', '@owner done there', 'completed', null, undefined]);
+  assert.deepEqual([turn.id, turn.replyId, turn.status, message!.id, message!.content, message!.status, message!.seq, message!.terminal], [turnId, '', 'completed', '', '@owner done there', 'completed', null, undefined]);
 
   assert.equal(existsSync(join(topic.dir, 'channel.jsonl')), false);
   assert.deepEqual(t.messages.page(ID, { limit: 10 }), []);
@@ -637,15 +639,17 @@ test('what is asked in a remote topic does not bring in the title of a topic her
   assert.doesNotMatch(input, /Kept/);
 });
 
-test('only an agent named for a remote topic is put to work there, one thing at a time', async (ctx) => {
+test('only an agent named for a topic is put to work there, one thing at a time', async (ctx) => {
   const { t, answering, ann, ended, run } = await working();
   ctx.after(() => t.close());
   const other = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const mine = t.topics.create({ title: 'Mine' });
+  t.topics.archive(mine.id);
   assert.throws(() => run('hi', other.id), { status: 409 });
   assert.throws(() => run('hi', 'owner'), { status: 409 });
   assert.throws(() => run('hi', 'mem_nobody'), { status: 409 });
-  assert.throws(() => t.a2a.runRemote({ topicId: mine.id, memberId: ann.id, text: async () => 'hi' }), { status: 404 });
+  assert.throws(() => t.a2a.runTurn({ topicId: mine.id, memberId: ann.id, text: async () => 'hi' }), { status: 409 });
+  assert.throws(() => t.a2a.runTurn({ topicId: 'top_missing', memberId: ann.id, text: async () => 'hi' }), { status: 404 });
 
   run('!slow 300\n!say first');
   assert.throws(() => run('second'), { status: 409 });
@@ -697,29 +701,51 @@ test('a restart in the middle of work for a remote topic leaves a failed turn an
   const again = await testHost(t.home);
   ctx.after(() => again.close());
   const [turn] = again.a2a.turns(ID, { limit: 1 });
-  assert.deepEqual([turn!.id, turn!.status], [turnId, 'failed']);
+  assert.deepEqual([turn!.id, turn!.replyId, turn!.status], [turnId, '', 'failed']);
   assert.equal(existsSync(join(topic.dir, 'channel.jsonl')), false);
   assert.deepEqual(again.messages.openReplies(), []);
   assert.deepEqual(again.a2a.live(ID), []);
 });
 
-/** The same, with somebody over there who can be named, and what reached that host. */
+type CapturedSend = { from: string; content: string; replyTo?: string; targets: string[] };
+const remoteMessage = (id: string, topicId = ID, content = '') => ({
+  id, topicId, seq: 1, from: { kind: 'member' as const, id: 'owner' }, to: [], replyTo: null, thread: null,
+  attachments: [], content, parts: [], status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: Date.now(),
+});
+
+/** The same, with somebody over there who can be named, and what reached that host over channel.send. */
 async function speaking() {
   const all = await working();
   const { t, answering, there } = all;
-  const said: RemoteSaying[] = [];
+  const said: CapturedSend[] = [];
   const far = answering.ctx.get('members').register(answering.ctx, { namespace: 'zoe', name: 'Zoe', handle: 'zoe(far)', persona: true, topics: [ID], receive: () => {} });
-  there.say = async (_topicId, saying) => { said.push(saying); return { messageId: `msg_there${said.length}`, targets: saying.targets }; };
+  let onSend: (topicId: string, args: Record<string, unknown>, caller: Caller) => Promise<unknown> = async (topicId, args, caller) => {
+    const entry: CapturedSend = {
+      from: caller.member?.id ?? 'owner',
+      content: String(args.content ?? ''),
+      ...(args.replyTo === undefined ? {} : { replyTo: String(args.replyTo) }),
+      targets: Array.isArray(args.targets) ? [...args.targets as string[]] : [],
+    };
+    said.push(entry);
+    return { message: remoteMessage(`msg_there${said.length}`, topicId, entry.content), targets: entry.targets };
+  };
+  there.invoke = async (topicId, op, args, caller) => {
+    all.calls.push({ op, args, caller });
+    if (op === 'channel.send') return onSend(topicId, args, caller);
+    return [{ id: 'msg_there' }];
+  };
   const mine = t.topics.create({ title: 'Private plans' });
-  return { ...all, said, far, mine };
+  return { ...all, said, far, mine, setOnSend: (fn: typeof onSend) => { onSend = fn; } };
 }
 
-test('the owner and an agent named for it can speak in a remote topic, and the agent of another topic cannot', async (ctx) => {
-  const { t, ann, said, far, there, mine } = await speaking();
+test('the owner and an agent named for it can speak via a2a.post -> channel.send, and unauthorized callers cannot', async (ctx) => {
+  const { t, ann, said, far, there, mine, entry } = await speaking();
   ctx.after(() => t.close());
-  const send = (more: Partial<RemoteSend>) => t.a2a.sendRemote({ topicId: ID, from: ann.id, content: 'hello', ...more });
-  assert.deepEqual(await send({ content: ' @zoe(far) look ', replyTo: 'msg_x' }), { messageId: 'msg_there1', targets: [far.id] });
-  assert.deepEqual({ ...said.at(-1) }, { from: ann.id, content: '@zoe(far) look', replyTo: 'msg_x', targets: [far.id] });
+  assert.ok(channelSendOutput.properties?.waiting, 'SDK exports channelSendOutput with waiting support');
+  const send = (more: Partial<PostInput>) => t.a2a.post({ topicId: ID, from: ann.id, content: 'hello', ...more });
+  const first = await send({ content: ' @zoe(far) look ', replyTo: 'msg_x' });
+  assert.deepEqual([first.message?.id, first.targets, first.waiting], ['msg_there1', [far.id], undefined]);
+  assert.deepEqual(said.at(-1), { from: ann.id, content: '@zoe(far) look', replyTo: 'msg_x', targets: [far.id] });
   await send({ content: '@zoe(far) look', targets: [] });
   assert.deepEqual(said.at(-1)!.targets, [], 'an empty list calls nobody, whatever the words say');
   await send({ targets: ['@zoe(far)'] });
@@ -727,51 +753,71 @@ test('the owner and an agent named for it can speak in a remote topic, and the a
   await send({ from: 'owner' });
   assert.equal(said.at(-1)!.from, 'owner');
 
+  // Local topics also speak through the same a2a.post entry.
+  const localPost = await t.a2a.post({ topicId: mine.id, from: ann.id, content: 'local via post', targets: [] });
+  assert.equal(localPost.message?.topicId, mine.id);
+  assert.equal(localPost.waiting, undefined);
+
   const count = said.length, bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   await assert.rejects(send({ from: bob.id }), { status: 403 });
   await assert.rejects(send({ from: far.id }), { status: 403 });
   await assert.rejects(send({ content: ' ' }), { status: 400 });
-  await assert.rejects(send({ topicId: mine.id }), { status: 404 });
+  await assert.rejects(send({ topicId: 'top_missing' }), { status: 404 });
   await assert.rejects(send({ targets: [bob.id] }));
+  await assert.rejects(send({ gather: true }), /gather/);
+  await assert.rejects(send({ sourceIds: [localPost.message!.id], fromTopic: mine.id }), /转发/);
   await assert.rejects(send({ fromTopic: mine.id, fromThread: 'msg_none' }), { status: 400 });
+  // Direct entry.invoke by a member and non-core plugin invokeChannelSend are both refused.
+  await assert.rejects(entry().invoke('channel.send', { id: ID, content: 'bypass' }, { member: ann, topicId: ID }), { status: 403 });
+  assert.throws(() => invokeChannelSend(entry(), { id: ID, content: 'bypass' }, { member: ann, topicId: ID }), /not ready/);
   assert.equal(said.length, count, 'nothing of it left this host');
-  there.say = undefined;
+
+  // Disconnected or disallowed remote never falls back to local ledger.
+  there.allowed = ['channel.messages'];
+  await assert.rejects(send({}), { status: 403 });
+  there.allowed = undefined;
   await assert.rejects(send({}), { status: 503 });
+  assert.deepEqual(t.messages.page(ID, { limit: 10 }), []);
 });
 
 test('what an agent sends on to a remote topic leaves a receipt here and says nothing of where it came from', async (ctx) => {
-  const { t, ann, said, far, there, mine } = await speaking();
+  const { t, ann, said, far, setOnSend, mine } = await speaking();
   ctx.after(() => t.close());
   const entry = t.host.runtime.get('entry');
   const secret = t.a2a.send({ topicId: mine.id, from: { kind: 'member', id: 'owner' }, content: 'Private question', targets: [] }).message;
-  const relay = (args: object) => entry.say('channel.relay', { topicId: ID, content: '@zoe(far) please', ...args }, { member: ann, topicId: mine.id });
+  // Opening a new floor via post_to_topic requires explicit targets uniformly (same as local topics).
+  await assert.rejects(entry.say('channel.relay', { topicId: ID, content: '@zoe(far) please' }, { member: ann, topicId: mine.id }), /targets/);
+  const relay = (args: object) => entry.say('channel.relay', { topicId: ID, content: '@zoe(far) please', targets: ['@zoe(far)'], ...args }, { member: ann, topicId: mine.id });
   assert.match(String(await relay({})), /另一台机器/);
   assert.deepEqual(said.map((one) => ({ ...one })), [{ from: ann.id, content: '@zoe(far) please', targets: [far.id] }]);
   const receipts = () => t.messages.page(mine.id, { limit: 20 }).flatMap((message) => message.parts.filter((part) => part.type === 'reference'));
   assert.deepEqual(receipts().map(({ dir, address, title, recipients }) => ({ dir, address, title, recipients })),
     [{ dir: 'out', address: `${ID}/chat/msg_there1`, title: 'Far away', recipients: ['Zoe'] }]);
 
-  // Its owner has to agree first: there is no message yet to point at.
-  there.say = async (_topicId, saying) => { said.push(saying); return { waiting: true }; };
+  // Its owner has to agree first: explicit waiting: true and no message.
+  setOnSend(async (_topicId, args, caller) => {
+    said.push({ from: caller.member?.id ?? 'owner', content: String(args.content ?? ''), targets: [...args.targets as string[]] });
+    return { waiting: true, targets: [] };
+  });
   assert.match(String(await relay({})), /确认/);
   assert.equal(receipts().at(-1)!.address, ID);
   await assert.rejects(relay({ messageIds: [secret.id] }), /转发/);
-  assert.equal(said.length, 2);
+  assert.equal(said.length, 2, 'rejected messageIds never reaches remote channel.send');
   assert.doesNotMatch(JSON.stringify(said), /Private|top_(?!far)/);
 
-  there.say = async () => { throw new HttpError(503, 'gone'); };
+  setOnSend(async () => { throw new HttpError(503, 'gone'); });
   await assert.rejects(relay({}), { status: 503 });
   assert.equal(receipts().length, 2, 'no receipt for what did not arrive');
 });
 
 test('a receipt is not lost when the turn it belongs to ends before the other host has answered', async (ctx) => {
-  const { t, ann, there, mine } = await speaking();
+  const { t, ann, setOnSend, mine } = await speaking();
   ctx.after(() => t.close());
   const arrived = Promise.withResolvers<void>(), sent = Promise.withResolvers<void>();
-  there.say = async () => { sent.resolve(); await arrived.promise; return { messageId: 'msg_late', targets: [] }; };
+  setOnSend(async () => { sent.resolve(); await arrived.promise; return { message: remoteMessage('msg_late'), targets: [] }; });
   t.a2a.send({ topicId: mine.id, from: { kind: 'member', id: 'owner' }, content: '!slow 400\n!say done', targets: [ann.id] });
   await until(() => t.a2a.live(mine.id).length === 1, 'the turn');
-  const going = t.a2a.sendRemote({ topicId: ID, from: ann.id, content: 'late', replyTo: 'msg_x', fromTopic: mine.id });
+  const going = t.a2a.post({ topicId: ID, from: ann.id, content: 'late', replyTo: 'msg_x', fromTopic: mine.id });
   await sent.promise;
   await until(() => !t.a2a.live(mine.id).length, 'the turn to end');
   arrived.resolve();
@@ -782,7 +828,7 @@ test('a receipt is not lost when the turn it belongs to ends before the other ho
 });
 
 test('an agent that answered a remote topic by itself does not answer it a second time', async (ctx) => {
-  const { t, answering, ended, there } = await speaking();
+  const { t, answering, ended, setOnSend } = await speaking();
   ctx.after(() => t.close());
   /** What the client writes, and between two lines of it, what it does. */
   let script: (string | (() => Promise<unknown>))[] = [];
@@ -803,18 +849,18 @@ test('an agent that answered a remote topic by itself does not answer it a secon
   });
   const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'script' });
   answering.topics.attach({ id: ID, title: 'Far away', members: [sam.id] });
-  const answer = () => t.a2a.sendRemote({ topicId: ID, from: sam.id, content: 'the answer' });
+  const answer = () => t.a2a.post({ topicId: ID, from: sam.id, content: 'the answer' });
   const work = async (...steps: typeof script) => {
     const before = ended.length;
     script = steps;
-    t.a2a.runRemote({ topicId: ID, memberId: sam.id, text: async () => 'go' });
+    t.a2a.runTurn({ topicId: ID, memberId: sam.id, text: async () => 'go' });
     await until(() => ended.length > before && !t.a2a.live(ID).length, 'the end');
     return ended.at(-1)!.message!.content;
   };
   assert.equal(await work('looking into it\n', answer, 'NO_REPLY'), '', 'what it wrote on the way is in its trace');
   assert.match(JSON.stringify(t.a2a.turns(ID, { limit: 1 })[0]!.trace!.parts), /looking into it/);
   assert.equal(await work('looking into it\n', answer, 'and one more thing'), 'looking into it\nand one more thing');
-  there.say = async () => ({ waiting: true });
+  setOnSend(async () => ({ waiting: true, targets: [] }));
   assert.equal(await work('looking into it\n', answer, 'NO_REPLY'), '', 'one that somebody has to agree to first is an answer as well');
   assert.equal(await work('nothing was sent\n', 'NO_REPLY'), 'nothing was sent', 'without an answer of its own its words are the answer');
 });
@@ -828,14 +874,14 @@ test('work handed from a remote topic to one of this host points back to the top
 });
 
 test('the id another host gives for what was said there touches nothing of this one', async (ctx) => {
-  const { t, ann, ended, there, mine } = await speaking();
+  const { t, ann, ended, setOnSend, mine } = await speaking();
   ctx.after(() => t.close());
   const secret = t.a2a.send({ topicId: mine.id, from: { kind: 'member', id: 'owner' }, content: 'Private words', targets: [] }).message;
-  there.say = async () => ({ messageId: secret.id, targets: [] });
+  setOnSend(async () => ({ message: remoteMessage(secret.id, ID, 'the answer'), targets: [] }));
   const before = JSON.stringify(t.messages.stored(secret.id));
-  t.a2a.runRemote({ topicId: ID, memberId: ann.id, text: async () => '!slow 200\n!say NO_REPLY' });
+  t.a2a.runTurn({ topicId: ID, memberId: ann.id, text: async () => '!slow 200\n!say NO_REPLY' });
   await until(() => t.a2a.live(ID)[0]?.dispatchedAt !== undefined, 'the client to work');
-  await t.a2a.sendRemote({ topicId: ID, from: ann.id, content: 'the answer' });
+  await t.a2a.post({ topicId: ID, from: ann.id, content: 'the answer' });
   await until(() => ended.length === 1, 'the end');
   assert.equal(ended[0]!.message!.content, '');
   assert.notEqual(ended[0]!.message!.id, secret.id);
@@ -844,7 +890,7 @@ test('the id another host gives for what was said there touches nothing of this 
 });
 
 test('a source topic that is gone by the time the other host answers does not make it look unsent', async (ctx) => {
-  const { t, ann, there, said, mine } = await speaking();
+  const { t, ann, setOnSend, said, mine } = await speaking();
   ctx.after(() => t.close());
   const floor = t.a2a.send({ topicId: mine.id, from: { kind: 'member', id: 'owner' }, content: 'here', targets: [] }).message;
   const later = t.topics.create({ title: 'Later removed' }), closed = t.topics.create({ title: 'Later archived' });
@@ -852,8 +898,13 @@ test('a source topic that is gone by the time the other host answers does not ma
     [later, () => t.topics.remove(later.id), {}], [closed, () => t.topics.archive(closed.id), {}],
     [mine, () => t.messages.remove(floor.id, 'owner'), { fromThread: floor.id }],
   ] as const) {
-    there.say = async (_topicId, saying) => { said.push(saying); meanwhile(); return { messageId: 'msg_done', targets: [] }; };
-    assert.deepEqual(await t.a2a.sendRemote({ topicId: ID, from: ann.id, content: 'on its way', fromTopic: source.id, ...more }), { messageId: 'msg_done', targets: [] });
+    setOnSend(async (_topicId, args, caller) => {
+      said.push({ from: caller.member?.id ?? 'owner', content: String(args.content ?? ''), targets: [...args.targets as string[]] });
+      meanwhile();
+      return { message: remoteMessage('msg_done'), targets: [] };
+    });
+    const res = await t.a2a.post({ topicId: ID, from: ann.id, content: 'on its way', fromTopic: source.id, ...more });
+    assert.deepEqual([res.message?.id, res.targets, res.waiting], ['msg_done', [], undefined]);
   }
   assert.equal(said.length, 3);
   assert.deepEqual([later, closed].map(({ id }) => t.messages.page(id, { limit: 5 }).length), [0, 0]);
@@ -864,6 +915,203 @@ test('a turn that only some may see says nothing to another host', async (ctx) =
   ctx.after(() => t.close());
   t.a2a.send({ topicId: mine.id, from: { kind: 'member', id: 'owner' }, content: '!slow 400\n!say done', targets: [ann.id], visibility: ['owner', ann.id] });
   await until(() => t.a2a.live(mine.id).length === 1, 'the turn');
-  await assert.rejects(t.a2a.sendRemote({ topicId: ID, from: ann.id, content: 'secret', fromTopic: mine.id }), { status: 409 });
+  await assert.rejects(t.a2a.post({ topicId: ID, from: ann.id, content: 'secret', fromTopic: mine.id }), { status: 409 });
   assert.equal(said.length, 0);
+});
+
+test('slotless runTurn on a local topic isolates local unread messages, blocks followUp/appendDuringHold/defer, and wakes queued mail on cancel', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const appends: string[] = [];
+  let finishRun: ((outcome: 'completed' | 'canceled') => void) | undefined;
+  await t.host.runtime.load({
+    name: 'adapter-appendable',
+    start(plugin) {
+      plugin.implement('adapter', {
+        name: 'appendable',
+        adapter: {
+          ...echoAdapter,
+          open: (client) => {
+            let activeTurn = '';
+            return {
+              ...echoAdapter.open(client),
+              canAppend: true,
+              async send({ turnId, text }) {
+                activeTurn = turnId;
+                if (text.includes('HOLD_TURN')) {
+                  await new Promise<void>((resolve) => {
+                    finishRun = (outcome) => {
+                      client.emit({ type: 'turn_end', turn: turnId, outcome });
+                      resolve();
+                    };
+                  });
+                  return;
+                }
+                client.emit({ type: 'text', turn: turnId, delta: `replied:${text.includes('LOCAL_MAIL') ? 'LOCAL_MAIL' : 'other'}` });
+                client.emit({ type: 'turn_end', turn: turnId, outcome: 'completed' });
+              },
+              async append({ text }) {
+                appends.push(text);
+                client.emit({ type: 'text', turn: activeTurn, delta: 'appended' });
+              },
+            };
+          },
+        },
+      });
+    },
+  });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'appendable' });
+  const topic = t.topics.create({ title: 'Local slotless' });
+  let followUpAccepted: boolean | undefined;
+  const ended: TurnEndContext[] = [];
+  t.pluginContext.use({
+    phase: Phase.TURN_ENDED,
+    handle(event) {
+      ended.push(event);
+      if (event.turn.status === 'canceled') followUpAccepted = event.followUp('should not run');
+    },
+    get: () => ({ title: 'followUp-probe', when: 'test' }),
+  });
+
+  const { turnId } = t.a2a.runTurn({ topicId: topic.id, memberId: ann.id, text: async () => 'HOLD_TURN' });
+  await until(() => t.a2a.live(topic.id)[0]?.dispatchedAt !== undefined, 'slotless turn dispatched');
+  assert.equal(t.a2a.live(topic.id)[0]!.messageId, '');
+  assert.throws(() => t.a2a.defer(topic.id, ann.id, ['msg_x']), { status: 409 });
+
+  // While the slotless turn runs, local mail addressed to ann must NOT be appended or settled.
+  const mail = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: 'LOCAL_MAIL' }).message;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(appends, [], 'slotless turn never accepts local unread append');
+  assert.equal(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some((p) => p.messageId === mail.id), true);
+
+  // appendDuringHold also ignores slotless turns.
+  t.a2a.hold(true);
+  assert.equal(t.a2a.appendDuringHold({ topicId: topic.id, memberId: ann.id, turnId }, { from: { kind: 'member', id: 'owner' }, content: 'hold msg' }), undefined);
+  t.a2a.hold(false);
+
+  // Canceling the slotless turn must reject followUp AND wake the queued local mail normally.
+  finishRun!('canceled');
+  await until(() => ended.length >= 2, 'slotless cancel followed by normal local mail reply');
+  assert.equal(followUpAccepted, false, 'slotless canceled turn never reserves a followUp slot');
+  assert.equal(ended[0]!.turn.id, turnId);
+  assert.equal(ended[0]!.turn.replyId, '');
+  assert.equal(ended[1]!.message?.content, 'replied:LOCAL_MAIL');
+  assert.equal(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).length, 0);
+});
+
+test('two concurrent slotless turns in the same topic stay isolated in live, status, and turn history', async (ctx) => {
+  const { t, answering, ann, ended } = await working();
+  ctx.after(() => t.close());
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const charlie = t.members.save({ name: 'Charlie', handle: 'charlie', adapter: 'echo' });
+  answering.topics.attach({ id: ID, title: 'Far away', members: [ann.id, bob.id, charlie.id] });
+
+  const first = t.a2a.runTurn({ topicId: ID, memberId: ann.id, text: async () => '!slow 250\n!say from ann' });
+  const second = t.a2a.runTurn({ topicId: ID, memberId: bob.id, text: async () => '!slow 250\n!say from bob' });
+  await until(() => t.a2a.live(ID).length === 2, 'both slotless turns live');
+
+  assert.deepEqual(t.a2a.live(ID, { viewer: 'owner' }).map((x) => x.turnId).sort(), [first.turnId, second.turnId].sort());
+  assert.deepEqual(t.a2a.live(ID, { viewer: ann.id }).map((x) => x.turnId), [first.turnId]);
+  assert.deepEqual(t.a2a.live(ID, { viewer: bob.id }).map((x) => x.turnId), [second.turnId]);
+  assert.deepEqual(t.a2a.live(ID, { viewer: charlie.id }), []);
+  assert.deepEqual(t.topics.status.values('running').get(ID), [ann.id, bob.id].sort());
+
+  await until(() => ended.length === 2 && !t.a2a.live(ID).length, 'both slotless turns settled');
+  const entry = t.host.runtime.get('entry');
+  const historyIds = async (member?: typeof ann) =>
+    (await entry.invoke('channel.turns', { id: ID }, member ? { member, topicId: ID } : {}) as { id: string }[]).map(({ id }) => id).sort();
+  assert.deepEqual(await historyIds(), [first.turnId, second.turnId].sort());
+  assert.deepEqual(await historyIds(ann), [first.turnId]);
+  assert.deepEqual(await historyIds(bob), [second.turnId]);
+  assert.deepEqual(await historyIds(charlie), []);
+  assert.deepEqual(t.a2a.participantTurnHistory(ID, { viewer: ann.id }).map((p) => p.memberId), [ann.id]);
+  assert.deepEqual(t.a2a.participantTurnHistory(ID, { viewer: bob.id }).map((p) => p.memberId), [bob.id]);
+  assert.deepEqual(t.a2a.participantTurnHistory(ID, { viewer: charlie.id }), []);
+  assert.deepEqual(t.a2a.participantTurnHistory(ID, { viewer: 'owner' }).map((p) => p.memberId).sort(), [ann.id, bob.id].sort());
+});
+
+test('legacy discarded-draft remote turns remain visible to owner/executor and mid-crash legacy drafts reconcile cleanly', async (ctx) => {
+  const { t, topic, ann } = await working();
+  const other = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const db = t.host.runtime.get('store').db;
+  const now = Date.now();
+  // 1) Completed legacy turn from f74d3b50 with non-empty discarded reply_id and no local inputs.
+  db.prepare(`INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
+    VALUES ('turn_legacy_done', ?, ?, 'completed', 'host', 'msg_discarded_legacy', 0, ?, ?, ?)`).run(
+    ID, ann.id, now - 1000, now - 500, JSON.stringify({ read: [], delivered: [], deferred: [], replies: [] }),
+  );
+  // 2) Mid-crash legacy f74d3b50 processing draft row + running turn row.
+  db.prepare(`INSERT INTO messages (id, topic_id, from_kind, from_id, to_members, reply_to, root, content, status, turn_id, read_ids, created_at)
+    VALUES ('msg_legacy_crash', ?, 'member', ?, '[]', NULL, 'msg_legacy_crash', '', 'processing', 'turn_legacy_crash', '[]', ?)`).run(
+    ID, ann.id, now - 200,
+  );
+  db.prepare(`INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace)
+    VALUES ('turn_legacy_crash', ?, ?, 'running', 'host', 'msg_legacy_crash', 0, ?, ?)`).run(
+    ID, ann.id, now - 200, JSON.stringify({ read: [], delivered: [], deferred: [], replies: [] }),
+  );
+  writeTurnTrace(topic.dir, 'turn_legacy_crash', [{ type: 'tool', id: 'tool_1', name: 'read', status: 'running' }]);
+  await t.close(true);
+
+  const again = await testHost(t.home);
+  ctx.after(() => again.close());
+  assert.equal(existsSync(join(topic.dir, 'channel.jsonl')), false, 'reconciling legacy draft never writes local channel.jsonl');
+  assert.deepEqual(again.messages.openReplies(), []);
+  assert.equal(again.messages.stored('msg_legacy_crash'), undefined);
+  const crashed = again.a2a.turns(ID, { turnId: 'turn_legacy_crash' })[0]!;
+  assert.equal(crashed.status, 'failed');
+  assert.equal(crashed.trace?.parts[0]?.type === 'tool' && crashed.trace.parts[0].status, 'failed');
+
+  const entry = again.host.runtime.get('entry');
+  const seen = async (member?: typeof ann) =>
+    (await entry.invoke('channel.turns', { id: ID }, member ? { member, topicId: ID } : {}) as { id: string }[]).map(({ id }) => id).sort();
+  assert.deepEqual(await seen(), ['turn_legacy_crash', 'turn_legacy_done']);
+  assert.deepEqual(await seen(ann), ['turn_legacy_crash', 'turn_legacy_done']);
+  assert.deepEqual(await seen(other), []);
+});
+
+test('MCP post_message and defer_message follow unified a2a.post and slotless turn boundaries in a remote topic', async (ctx) => {
+  const { t, ann, said, setOnSend, mine, ended } = await speaking();
+  ctx.after(() => t.close());
+  const secret = t.a2a.send({ topicId: mine.id, from: { kind: 'member', id: 'owner' }, content: 'Top secret local floor', targets: [] }).message;
+  const [server] = (await runSessionMcp(t.host.runtime, { topicId: ID, member: ann })).filter(({ name }) => name === 'hostlet');
+  const callTool = async (name: string, args: object) => {
+    const res = await (await fetch(server!.url!, {
+      method: 'POST', headers: { ...server!.headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })).json() as { result: { content: { text: string }[]; isError?: boolean } };
+    return { text: res.result.content[0]!.text, isError: res.result.isError === true };
+  };
+
+  // Start a live slotless turn in ID so defer_message exercises the active slotless path.
+  t.a2a.runTurn({ topicId: ID, memberId: ann.id, text: async () => '!slow 400\n!say NO_REPLY' });
+  await until(() => t.a2a.live(ID)[0]?.dispatchedAt !== undefined, 'slotless turn running');
+
+  const deferred = await callTool('defer_message', { ids: ['msg_one'] });
+  assert.equal(deferred.isError, true);
+  assert.match(deferred.text, /不能延后/);
+
+  // gather: true is rejected before reaching remote channel.send.
+  const gathered = await callTool('post_message', { content: 'try gather', gather: true });
+  assert.equal(gathered.isError, true);
+  assert.match(gathered.text, /gather/);
+  assert.equal(said.length, 0);
+
+  // Remote colliding message id never leaks local private message text or floor info.
+  setOnSend(async (_topicId, args, caller) => {
+    said.push({ from: caller.member?.id ?? 'owner', content: String(args.content ?? ''), targets: [...args.targets as string[]] });
+    return { message: remoteMessage(secret.id, ID, 'reply over there'), targets: [] };
+  });
+  const posted = await callTool('post_message', { content: 'reply over there' });
+  assert.equal(posted.isError, false);
+  assert.match(posted.text, /另一台机器/);
+  assert.doesNotMatch(posted.text, /Top secret local floor/);
+
+  // Explicit waiting: true is reported as pending owner confirmation, not delivered.
+  setOnSend(async () => ({ waiting: true, targets: [] }));
+  const waited = await callTool('post_message', { content: 'needs approval' });
+  assert.equal(waited.isError, false);
+  assert.match(waited.text, /确认/);
+
+  await until(() => ended.length === 1 && !t.a2a.live(ID).length, 'slotless turn ended');
+  assert.equal(ended[0]!.message!.content, '', 'NO_REPLY after independent remote post suppresses narration');
 });

@@ -1072,7 +1072,7 @@ A.hlQuoteClear = function () {
 };
 A.hlCopy = function (d) {
   const t = HL.topic, m = t && t.messages.find(function (x) { return x.id === d.mid; });
-  const live = !m && t && t.live[d.mid];
+  const live = !m && t && d.mid ? t.live[d.mid] : null;
   const text = m ? hlStripMentionMarks(m.content) : live ? (live.parts || []).filter(function (p) { return p.type === 'text'; }).map(function (p) { return p.text.trim(); }).filter(Boolean).join('\n\n') : '';
   copyText(text);
 };
@@ -1103,7 +1103,7 @@ function hlClearMessageAddress() {
   delete HL.topic.addressMid;
   navHash();
 }
-function hlMessageIn(t, mid) { return t.messages.find(function (m) { return m.id === mid; }) || t.live[mid]; }
+function hlMessageIn(t, mid) { return mid ? (t.messages.find(function (m) { return m.id === mid; }) || t.live[mid]) : null; }
 function hlJumpUnavailable(job, status) {
   HL_JUMP = null;
   if (job.unavailable) { job.unavailable(); return; }
