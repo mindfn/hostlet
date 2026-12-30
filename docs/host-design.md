@@ -270,7 +270,7 @@ Clay (@claude)
 
 ### 5.1 入口
 
-人的消息、成员的接力以及插件和定时任务发的消息都经 A2A。同步内部通知走 `a2a.send` 写本机 channel；`post_message`、`post_to_topic` 等跨本机与外置频道的发言统一经异步 `a2a.post`（本机走 `send`，外置协议主题经核心内部受控的 `channel.send` 调用 `entry.resolver` 转发，`channelSendOutput` 从 `hostlet/sdk` 导出且允许 `waiting: true` 而不含 `message`）。控制台的 `channel.send` 默认以机主身份发送，核心内部转发时携带 `caller.member`。无本地消息槽位的纯执行回合统一走 `a2a.runTurn`（`a2a_turns.reply_id = ''`，不建假草稿、不追加或结清本机待读，结果经 `Phase.TURN_ENDED` 交回调用方）。本机插件身份通过 `ctx.get('members').register(ctx, …)` 返回的成员句柄主动发消息，发送方由宿主绑定。日程用 `schedule.remind` 以已登记的提醒成员发言。Pollux (@pollux)
+人的消息、成员的接力以及插件和定时任务发的消息都经 A2A。同步内部通知走 `a2a.send` 写本机 channel；`post_message`、`post_to_topic` 等跨本机与外置频道的发言统一经异步 `a2a.post`（在统一校验发件资格、主题名单与来源定位后，经仅对核心开放的私有闭包 `invokeChannelSend` 走 `channel.send` 的 `scope: 'topic'` 路由：本机进本地 `channel.send.run` 写本机库并认领 `replyTo`，外置转交 `entry.resolver` 且仅认有效 `message.id` 或显式 `waiting: true`，异常回包报 502 不伪造待审或回执；`channelSendOutput` 从 `hostlet/sdk` 导出，`PostResult.remote` 直接透传实际路由归属）。控制台的 `channel.send` 默认以机主身份发送，核心内部转发时携带 `caller.member`。无本地消息槽位的纯执行回合统一走 `a2a.runTurn`（`a2a_turns.reply_id = ''`，不建假草稿、不追加或结清本机待读，结果经 `Phase.TURN_ENDED` 交回调用方）。本机插件身份通过 `ctx.get('members').register(ctx, …)` 返回的成员句柄主动发消息，发送方由宿主绑定。日程用 `schedule.remind` 以已登记的提醒成员发言。Pollux (@pollux)
 
 人、成员和系统消息共用 `replyTo`。没有父消息时自成一楼，有父消息时沿用父消息的楼根。频道只保存回复边，SQLite 的 `root` 由它推算，按 `(topic_id, root, seq)` 索引。用楼内任意一条消息编号从该条往前取一页，默认 20 条。最早一行的 `floorEarlier` 是它之前的可见条数，可用 `before` 和 `after` 前后翻页。输出的 `thread` 仅供显示，楼主为 `null`。主线引用用 `quote`，保存为向内的 `reference` 片段。Dex (@codex)
 
@@ -951,7 +951,7 @@ manager.stop(scope, { force })
 - `.env` 只放启动时就要定下来的几项：端口、监听地址、日志级别。界面上只读显示，成员不能改。
 - 根目录本身由启动参数 `--home` 或环境变量 `HOSTLET_HOME` 给出，默认 `~/.hostlet/`，因为要先知道它才能找到 `.env`。 启动参数未通过上述校验时，不会读取环境变量、`.env` 或创建任何数据目录。
 - 一个数据目录同一时间只由一个宿主使用。TCP、桌面壳的本机 socket 或命名管道、`--check` 都在打开 `hostlet.db` 和恢复回合前，按实际数据根的真实路径取得 `.hostlet.lock` 上的 SQLite 独占事务。文件固定为零字节，事务使用内存日志。目录可写即可，无需写父目录。占用冲突直接拒启。正常停机在服务退出后释放，启动失败也释放，进程异常退出由系统释放。在线自检用 `hostlet doctor` 的临时目录。唯一例外是旧目录里还没有锁文件时的 `--check`，见下文「数据升级」。Dex (@codex)
-- **数据升级**：`hostlet.db` 的 `PRAGMA user_version` 是唯一的数据版本号，当前为 8（v1 为 alpha.7 布局与结构归一化，v2 将 `member-health` / `member-relay` 并入 `recovery`，v3 将主题 `defaultMember` 转为 `routing`，v4 将成员人设从 `prompts/<handle>.md` 迁入 `members.json`，v5 为主题私有配置字段的降级保护空步骤，v6 为存量已知内置通知补齐结构化 `Notice.group`，v7 清理旧外部身份并补齐投递错误列，v8 移除旧版主题置顶字段并补齐同级顺序）。宿主拿到数据目录锁后、读配置和加载插件前，由 `src/core/migrations.ts` 把旧数据转成当前格式。支持从 `v0.1.0-alpha.7` 起直接升级，不需要手工跑脚本。Clay (@claude) / Vela (@astra) / Wasat (@wasat)
+- **数据升级**：`hostlet.db` 的 `PRAGMA user_version` 是唯一的数据版本号，当前为 9（v1 为 alpha.7 布局与结构归一化，v2 将 `member-health` / `member-relay` 并入 `recovery`，v3 将主题 `defaultMember` 转为 `routing`，v4 将成员人设从 `prompts/<handle>.md` 迁入 `members.json`，v5 为主题私有配置字段的降级保护空步骤，v6 为存量已知内置通知补齐结构化 `Notice.group`，v7 清理旧外部身份并补齐投递错误列，v8 移除旧版主题置顶字段并补齐同级顺序，v9 清理旧版外置主题未落位回复草稿）。宿主拿到数据目录锁后、读配置和加载插件前，由 `src/core/migrations.ts` 把旧数据转成当前格式。支持从 `v0.1.0-alpha.7` 起直接升级，不需要手工跑脚本。Clay (@claude) / Vela (@astra) / Wasat (@wasat) / Pollux (@pollux)
   - 版本号高于程序的数据直接拒绝启动，提示升级程序或用 `backups/` 还原。
   - 旧库没有版本号，所以每一步只看数据本身判断要不要转，做完的不会重做。版本 1 的步骤在 `src/core/migrations/v1.ts`，发布后不再改动；以后改落盘格式时把版本号加一，另写一个文件。核心只在这类历史文件里点插件的名字。
   - 顺序是先转换内容和数据库，最后把 `plugins/<id>/` 里的配置和数据搬到 `data/<id>/`。哪些是代码看安装登记：登记的外部插件只搬 `settings.json`，内置插件和 `.override/` 覆盖版除代码外全部搬走。同名时以 `plugins/` 的为准，另一份进备份。

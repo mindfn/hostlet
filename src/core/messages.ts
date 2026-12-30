@@ -1184,19 +1184,7 @@ export const messagesPlugin: Plugin = {
           if (to.length) yield { id: row.id, to };
         }
       },
-      openReplies: () => {
-        const rows = (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read);
-        const local: Message[] = [];
-        for (const row of rows) {
-          // Discard any unpositioned draft left behind by an older host on a topic that does not keep its channel here.
-          if (elsewhere(row.topicId) && row.seq === null) {
-            db.prepare("DELETE FROM messages WHERE id = ? AND seq IS NULL AND status = 'processing'").run(row.id);
-            continue;
-          }
-          local.push(row);
-        }
-        return local;
-      },
+      openReplies: () => (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read),
       turnsOf(id) {
         return (selectMessageTurnsStmt.all(id) as Row[]).map((row) => ({
           turnId: row.turn_id as string,

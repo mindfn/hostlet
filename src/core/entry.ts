@@ -396,10 +396,10 @@ export interface OpOwner {
 const entryOwners = new WeakMap<Entry, Map<string, OpOwner>>();
 /** Host-internal lookup of which plugin registered an operation through `ctx.get('entry')`. */
 export const entryOpOwner = (entry: Entry, name: string): OpOwner | undefined => entryOwners.get(entry)?.get(name);
-type ChannelSendInvoker = (args: Record<string, unknown>, caller: Caller) => Promise<unknown>;
+type ChannelSendInvoker = (args: Record<string, unknown>, caller: Caller) => Promise<{ result: unknown; remote: boolean }>;
 const channelSenders = new WeakMap<Entry, ChannelSendInvoker>();
 /** Host-internal entry into `channel.send` for `a2a.post`. Never exported to plugins, HTTP, or host_invoke. */
-export const invokeChannelSend = (entry: Entry, args: Record<string, unknown>, caller: Caller): Promise<unknown> => {
+export const invokeChannelSend = (entry: Entry, args: Record<string, unknown>, caller: Caller): Promise<{ result: unknown; remote: boolean }> => {
   const send = channelSenders.get(entry);
   if (!send) throw new Error('entry is not ready');
   return send(args, caller);
@@ -918,16 +918,15 @@ export function entryPlugin(home: Home): Plugin {
         form?: ReturnType<typeof prepareInputs>;
         parsed: unknown;
       };
-      type InternalPrepareOptions = PrepareOptions & { allowChannelSend?: true };
-      const preflight = (name: string, args: unknown, caller: Caller, opts?: InternalPrepareOptions): Preflight => {
+      const preflight = (name: string, args: unknown, caller: Caller, opts?: PrepareOptions, trustedChannelSend = false): Preflight => {
         const op = table.get(name);
         if (!op) throw new HttpError(404, `没有 ${name} 这个接口`);
         if (caller.member && !available(op, caller.topicId)) {
           throw new HttpError(403, `${name} 所属插件 ${op.plugin} 已安装但本主题未启用，调 topics.cap_set({ id: "plugin:${op.plugin}", on: true }) 可启用`);
         }
         const may = caller.member && ctx.get('members').judge(caller.member.id, caller.topicId);
-        const trustedChannelSend = opts?.allowChannelSend === true && name === 'channel.send';
-        if (caller.member && !op.agent && !may && !trustedChannelSend) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
+        const allowSend = trustedChannelSend && name === 'channel.send';
+        if (caller.member && !op.agent && !may && !allowSend) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
         const asked = args ?? {};
         const unapproved = !!(caller.member && !caller.approved && !may);
         const resolved = !!opts?.resolved;
@@ -1000,7 +999,7 @@ export function entryPlugin(home: Home): Plugin {
         };
       };
       const finishResolved = (
-        name: string, pre: Preflight, resolvedArgs: unknown, caller: Caller, opts?: Omit<InternalPrepareOptions, 'resolved'>,
+        name: string, pre: Preflight, resolvedArgs: unknown, caller: Caller, opts?: Omit<PrepareOptions, 'resolved'>, trustedChannelSend = false,
       ): PreparedOp => {
         const { op, asked, unapproved } = pre;
         if (table.get(name) !== op) {
@@ -1010,8 +1009,8 @@ export function entryPlugin(home: Home): Plugin {
           if (!available(op, caller.topicId)) {
             throw new HttpError(403, `${name} 所属插件 ${op.plugin} 已安装但本主题未启用，调 topics.cap_set({ id: "plugin:${op.plugin}", on: true }) 可启用`);
           }
-          const trustedChannelSend = opts?.allowChannelSend === true && name === 'channel.send';
-          if (!op.agent && !ctx.get('members').judge(caller.member.id, caller.topicId) && !trustedChannelSend) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
+          const allowSend = trustedChannelSend && name === 'channel.send';
+          if (!op.agent && !ctx.get('members').judge(caller.member.id, caller.topicId) && !allowSend) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
           const liveMember = ctx.get('members').actor(caller.member.id, caller.topicId);
           if (!liveMember?.enabled) throw new HttpError(403, '提请的成员已停用或移除');
           if (caller.topicId) {
@@ -1042,7 +1041,7 @@ export function entryPlugin(home: Home): Plugin {
           : pre.parsed;
         return () => finishResolved(name, pre, resolvedArgs, caller, opts);
       };
-      const call = (name: string, args: unknown, caller: Caller, opts?: Omit<InternalPrepareOptions, 'resolved'>) => {
+      const call = (name: string, args: unknown, caller: Caller, opts?: Omit<PrepareOptions, 'resolved'>, trustedChannelSend = false) => {
         const declaration = table.get(name);
         const attributes = { operation: declaration?.name ?? '(unknown)',
           ...(declaration?.workload === 'telemetry' && { workload: declaration.workload }) };
@@ -1050,9 +1049,9 @@ export function entryPlugin(home: Home): Plugin {
           // What members ask for is written down, one line a call: which, who, and how it went.
           const who = caller.member ? `${name} by @${caller.member.handle} in ${caller.topicId}` : undefined;
           try {
-            const pre = preflight(name, args, caller, opts);
+            const pre = preflight(name, args, caller, opts, trustedChannelSend);
             const request = !caller.approved && pre.op.resolve && !remoteAt(pre.op, pre.parsed)
-              ? finishResolved(name, pre, await pre.op.resolve(structuredClone(pre.parsed), caller, pre.form?.inputs), caller, opts)
+              ? finishResolved(name, pre, await pre.op.resolve(structuredClone(pre.parsed), caller, pre.form?.inputs), caller, opts, trustedChannelSend)
               : finishPrepare(pre, caller, opts);
             const { op, args: full, outside, grant } = request;
             const target = outside && `「${outside.title}」（${outside.id}）`;
@@ -1259,7 +1258,10 @@ export function entryPlugin(home: Home): Plugin {
         },
       };
       entryOwners.set(entry, opOwners);
-      const sendChannel: ChannelSendInvoker = async (args, caller) => (await call('channel.send', args, caller, { allowChannelSend: true })).result;
+      const sendChannel: ChannelSendInvoker = async (args, caller) => {
+        const { result, remote } = await call('channel.send', args, caller, undefined, true);
+        return { result, remote: !!remote };
+      };
       channelSenders.set(entry, sendChannel);
       ctx.provide('entry', entry, (caller) => {
         const owner: OpOwner = { plugin: caller.name, core: caller.core, scope: caller.scope };

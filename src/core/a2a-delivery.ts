@@ -1167,61 +1167,104 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     }
   };
 
+  type LocalPostContext = {
+    rawContent: string;
+    gather?: boolean;
+    fromTopic?: string;
+    fromThread?: string;
+    summary?: string;
+    sourceIds?: string[];
+    requireRecipient?: boolean;
+  };
+  const localPosts = new WeakMap<Caller, LocalPostContext>();
+  const consumeLocalPost = (caller: Caller): LocalPostContext | undefined => {
+    const context = localPosts.get(caller);
+    if (context) localPosts.delete(caller);
+    return context;
+  };
+
   const post: A2A['post'] = async ({ topicId, from, content, replyTo, targets, gather, fromTopic, fromThread, summary, sourceIds, requireRecipient }: PostInput): Promise<PostResult> => {
     const topic = topics.get(topicId), sender = { kind: 'member' as const, id: from };
     if (!topic || topic.deletedAt !== null) throw new HttpError(404, '没有这个主题');
+    if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
     const words = content.trim();
     if (!words) throw new HttpError(400, '消息不能为空');
     const speaker = isPerson(from) ? undefined : members.get(from);
     if (!isPerson(from) && !(speaker?.kind === 'agent' && usable(from))) {
       throw new HttpError(403, `没有权限以 ${from} 的身份往「${topic.title}」发消息`);
     }
-    if (!elsewhere(topicId)) {
-      const sent = send({
-        topicId, from: sender, content, replyTo, targets, gather, fromTopic, fromThread, summary, sourceIds, requireRecipient,
-      });
-      return { message: sent.message, targets: sent.targets };
-    }
-    if (!isPerson(from) && !worksIn(topicId)(from)) {
-      throw new HttpError(403, `机主没有让你在「${topic.title}」里工作，不能往那里发消息`);
-    }
-    // Fail fast before any remote dispatch when local-only features are requested.
-    if (gather) throw new ArgsError('这个主题在另一台机器上，不支持 gather。去掉它再发，对方答复后会再叫你');
-    if (sourceIds?.length) throw new ArgsError('不能把消息转发到另一台机器上的主题，请把要说的写进正文');
-    // Whom it names is settled here, by the @ names of this host. An empty list calls nobody.
-    const rows = members.participants(topicId);
-    const to = [...new Set(resolveTargets(rows, targets) ?? namedIn(rows, words, sender))];
-    checkTargets(topicId, to);
-    if (requireRecipient && !to.length) throw new HttpError(409, '没有可见且能接收此消息的成员。请指定可在该主题接手的成员。');
-    // Everything about where it comes from is settled before the other host is asked: the turn may be over by then.
     const { source, live } = outgoingTurn(sender, fromTopic, topicId);
+    if (fromTopic && fromTopic !== topicId && (!source || source.deletedAt !== null)) {
+      throw new HttpError(404, '没有这个来源主题');
+    }
+    const away = Boolean(elsewhere(topicId));
+    if (!isPerson(from)) {
+      if (!source || away) {
+        if (!worksIn(topicId)(from)) throw new HttpError(403, `机主没有让你在「${topic.title}」里工作，不能往那里发消息`);
+      } else if (!worksIn(source.id)(from)) {
+        throw new HttpError(403, `机主没有让你在「${source.title}」里工作，不能从那里发消息`);
+      }
+    }
+    // Everything about where it comes from is settled before dispatch: on an async remote send the turn may end meanwhile.
     const visibility = live ? kernel.visibilityOf(live) : undefined;
-    if (Array.isArray(visibility) || visibility === 'local') throw new HttpError(409, '这一轮的内容只给部分人看，不能发到另一台机器上');
+    if (away) {
+      if (gather) throw new ArgsError('这个主题在另一台机器上，不支持 gather。去掉它再发，对方答复后会再叫你');
+      if (sourceIds?.length) throw new ArgsError('不能把消息转发到另一台机器上的主题，请把要说的写进正文');
+      if (Array.isArray(visibility) || visibility === 'local') throw new HttpError(409, '这一轮的内容只给部分人看，不能发到另一台机器上');
+    }
     if (source && !elsewhere(source.id) && fromThread !== undefined) requireSourceFloor(source, fromThread);
-    const opensSourceFloor = replyTo === undefined && fromThread === undefined;
+    const opensSourceFloor = Boolean(source && replyTo === undefined && fromThread === undefined);
     const carrier = !opensSourceFloor && live && live.messageId && (fromThread === undefined || fromThread === live.thread) ? live : undefined;
     const place = receiptPlace(opensSourceFloor, fromThread, live);
+    const rows = members.participants(topicId);
+    let sendTargets: string[] | undefined = targets;
+    if (away) {
+      // Whom it names is settled here, by the @ names of this host. An empty list calls nobody.
+      sendTargets = [...new Set(resolveTargets(rows, targets) ?? namedIn(rows, words, sender))];
+      checkTargets(topicId, sendTargets);
+      if (requireRecipient && !sendTargets.length) throw new HttpError(409, '没有可见且能接收此消息的成员。请指定可在该主题接手的成员。');
+    }
     const caller: Caller = isPerson(from) ? {} : { member: speaker!, topicId: source?.id ?? topicId };
-    const raw = await invokeChannelSend(ctx.get('entry'), {
-      id: topicId,
-      content: isPerson(from) ? stripMentionMarks(words) : words,
-      ...(replyTo === undefined ? {} : { replyTo }),
-      targets: to,
-    }, caller) as { message?: Message; targets?: string[]; waiting?: boolean } | undefined;
-    const waiting = raw?.waiting === true || !raw?.message;
-    const message = waiting ? undefined : raw!.message;
-    const resultTargets = Array.isArray(raw?.targets) ? [...raw.targets] : to;
-    const result: PostResult = message ? { message, targets: resultTargets } : { targets: resultTargets, waiting: true };
+    localPosts.set(caller, { rawContent: content, gather, fromTopic, fromThread, summary, sourceIds, requireRecipient });
+    let dispatched: { result: unknown; remote: boolean };
+    try {
+      dispatched = await invokeChannelSend(ctx.get('entry'), {
+        id: topicId,
+        content: isPerson(from) ? stripMentionMarks(words) : words,
+        ...(replyTo === undefined ? {} : { replyTo }),
+        ...(sendTargets === undefined ? {} : { targets: sendTargets }),
+      }, caller);
+    } finally {
+      localPosts.delete(caller);
+    }
+    if (!dispatched.remote) {
+      const local = dispatched.result as { message: Message; targets: string[] };
+      return { message: local.message, targets: local.targets };
+    }
+    const raw = dispatched.result && typeof dispatched.result === 'object'
+      ? dispatched.result as { message?: unknown; targets?: unknown; waiting?: unknown } : undefined;
+    const rawMessage = raw?.message;
+    const validMessage = rawMessage && typeof rawMessage === 'object' && typeof (rawMessage as Message).id === 'string' && (rawMessage as Message).id.trim().length > 0
+      ? rawMessage as Message : undefined;
+    const explicitWaiting = raw?.waiting === true && rawMessage === undefined;
+    if (!validMessage && !explicitWaiting) {
+      throw new HttpError(502, '对方宿主返回了无法确认的发送结果，消息状态未确认，请勿重复发送');
+    }
+    const resultTargets = Array.isArray(raw?.targets)
+      ? raw.targets.filter((id): id is string => typeof id === 'string') : (sendTargets ?? []);
+    const result: PostResult = validMessage
+      ? { message: validMessage, targets: resultTargets, remote: true }
+      : { targets: resultTargets, waiting: true, remote: true };
     if (!source) {
-      if (live) kernel.recordIndependentPost(live, { id: message?.id ?? '', replyTo: replyTo ?? null }, 'post');
+      if (live) kernel.recordIndependentPost(live, { id: validMessage?.id ?? '', replyTo: replyTo ?? null }, 'post');
     } else if (!elsewhere(source.id)) {
       // It has arrived over there. Whatever became of the source topic meanwhile, saying that it failed would have it sent twice.
       try {
         const now = topics.get(source.id);
         if (!now || now.deletedAt !== null || now.archivedAt !== null) throw new Error('来源主题已归档或删除');
         leaveReceipt({ topic: now, receiptId: newId('msg'), ...place, from: sender, visibility, current: live, carrier }, {
-          type: 'reference', dir: 'out', address: message ? address.message(topicId, message.id) : address.topic(topicId), title: topic.title,
-          recipients: (message ? resultTargets : to).map((id) => members.get(id)?.name ?? rows.find((p) => p.id === id)?.name ?? id), summary: relayBrief(words, summary),
+          type: 'reference', dir: 'out', address: validMessage ? address.message(topicId, validMessage.id) : address.topic(topicId), title: topic.title,
+          recipients: (validMessage ? resultTargets : (sendTargets ?? [])).map((id) => members.get(id)?.name ?? rows.find((p) => p.id === id)?.name ?? id), summary: relayBrief(words, summary),
         });
       } catch (error) {
         log('a2a', `no receipt in ${source.id} for what was sent on to ${topicId}`, errorText(error));
@@ -1722,6 +1765,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       return changed.length;
     },
     ...methods,
+    consumeLocalPost,
     unreadCounts,
     get handoffs() { return handoffs; },
   };

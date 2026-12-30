@@ -247,10 +247,11 @@ export const a2aPlugin: Plugin = {
       output: channelSendOutput, sdk: true,
       scope: 'topic', http: ['POST', '/api/topics/:id/messages'],
       run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision, visibility }, caller) {
-        const content = words.trim();
+        const localPost = delivery.consumeLocalPost(caller);
+        const content = localPost ? localPost.rawContent : words.trim();
         const found = requireTopic(topics, id);
-        if (!content && !attachments.length) throw new Error('消息不能为空');
-        if (targets) {
+        if (!content.trim() && !attachments.length) throw new Error('消息不能为空');
+        if (targets && !localPost) {
           const rows = members.participants(id);
           targets = targets.map((ref) => members.requireId(ref, rows));
           a2a.checkTargets(id, targets);
@@ -264,6 +265,10 @@ export const a2aPlugin: Plugin = {
         const result = a2a.send({
           topicId: found.id, from: { kind: 'member', id: caller.member?.id ?? OWNER_ID },
           content, targets, ...(attachments.length ? { attachments } : {}), ...place, ...(visibility ? { visibility } : {}),
+          ...(localPost ? {
+            gather: localPost.gather, fromTopic: localPost.fromTopic, fromThread: localPost.fromThread,
+            summary: localPost.summary, sourceIds: localPost.sourceIds, requireRecipient: localPost.requireRecipient,
+          } : {}),
         }, { recordChange });
         notifyDraft?.();
         return { ...result, ...(draft && { draft }), open: address.message(id, result.message.id) };

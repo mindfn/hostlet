@@ -829,3 +829,28 @@ test('v8 strips legacy topic pinned from topic.json and tree-log.jsonl while kee
     await reopened.close();
   }
 });
+
+test('v9 drops legacy unpositioned processing drafts on non-local topics while keeping local open replies', async () => {
+  const t = await testHost();
+  const local = t.topics.create({ title: 'Local' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.home;
+  const db = t.host.runtime.get('store').db;
+  const now = Date.now();
+  db.prepare(`INSERT INTO messages (id, topic_id, from_kind, from_id, to_members, reply_to, root, content, status, turn_id, read_ids, created_at)
+    VALUES ('msg_remote_draft', 'far:0123456789abcdef/topic/top_far0000001', 'member', ?, '[]', NULL, 'msg_remote_draft', '', 'processing', 'turn_r', '[]', ?)`).run(ann.id, now);
+  db.prepare(`INSERT INTO messages (id, topic_id, from_kind, from_id, to_members, reply_to, root, content, status, turn_id, read_ids, created_at)
+    VALUES ('msg_local_draft', ?, 'member', ?, '[]', NULL, 'msg_local_draft', '', 'processing', 'turn_l', '[]', ?)`).run(local.id, ann.id, now);
+  db.exec('PRAGMA user_version = 8');
+  await t.close(true);
+
+  const pending = pendingMigrations(roots(home));
+  assert.equal(pending.length, 1);
+  assert.match(pending[0]!, /清理 1 条旧版外置主题未落位回复草稿/);
+
+  migrate(roots(home));
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+  const remaining = withDb(home, (checkDb) => (checkDb.prepare("SELECT id FROM messages WHERE status = 'processing' ORDER BY id").all() as { id: string }[]).map((r) => r.id));
+  assert.deepEqual(remaining, ['msg_local_draft']);
+});

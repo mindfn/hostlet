@@ -511,7 +511,7 @@ export function toolsPlugin(home: Home): Plugin {
           });
           if (sent.waiting || !sent.message) return `${waitingNotice}如无补充请直接输出 NO_REPLY。`;
           const { id, thread, read } = sent.message;
-          if (messages.stored(id)?.topicId !== here) return `已发到另一台机器上的主题（${id}）${calls(sent)}。如无补充请直接输出 NO_REPLY。`;
+          if (sent.remote) return `已发到另一台机器上的主题（${id}）${calls(sent)}。如无补充请直接输出 NO_REPLY。`;
           const gatherNote = gather ? '已登记汇聚，全部处理完后自动唤醒你。' : '';
           if (!thread) return `已在主线平级发出（${id}）${calls(sent)}。${gatherNote}不影响本轮原楼回复。`;
           const head = messages.forMember(member.id).get(thread);
@@ -604,9 +604,9 @@ export function toolsPlugin(home: Home): Plugin {
           return { ...sent, open: sent.message ? address.message(topicId, sent.message.id) : address.topic(topicId) };
         },
         approval: ({ topicId, summary }) => ({ title: '投递交接', target: topics.get(topicId)?.title ?? topicId, impact: summary }),
-        text: (sent: PostResult, args, caller) => {
+        text: (sent: PostResult, _args, caller) => {
           if (sent.waiting || !sent.message) return waitingNotice;
-          if (messages.stored(sent.message.id)?.topicId !== args.topicId) return `已发到另一台机器上的主题（${sent.message.id}）${calls(sent)}。`;
+          if (sent.remote) return `已发到另一台机器上的主题（${sent.message.id}）${calls(sent)}。`;
           const title = topics.get(sent.message.topicId)?.title ?? sent.message.topicId;
           const wokeAgent = !!caller.member && sent.targets.some((id) => members.get(id)?.kind === 'agent');
           const reminder = wokeAgent ? '已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。' : '';

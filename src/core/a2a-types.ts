@@ -224,6 +224,8 @@ export interface PostResult {
   targets: string[];
   /** Present when the destination host requires approval before posting. */
   waiting?: true;
+  /** Present when `entry` routed the send to an external resolver rather than this host's local channel. */
+  remote?: true;
 }
 export type SendOptions = { recordChange?: (message: Message) => void };
 export type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;

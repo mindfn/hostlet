@@ -11,6 +11,7 @@ import type { PostInput, TurnEndContext } from '../src/core/a2a-types.ts';
 import { channelSendOutput } from '../src/sdk/index.ts';
 import { Phase } from '../src/sdk/hooks.ts';
 import { elsewhere } from '../src/core/address.ts';
+import { pendingMigrations, SCHEMA_VERSION } from '../src/core/migrations.ts';
 import { writeTurnTrace } from '../src/core/turn-traces.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { runSessionMcp, testHost, until } from './helpers.ts';
@@ -753,13 +754,20 @@ test('the owner and an agent named for it can speak via a2a.post -> channel.send
   await send({ from: 'owner' });
   assert.equal(said.at(-1)!.from, 'owner');
 
-  // Local topics also speak through the same a2a.post entry.
+  // Local topics also speak through the same a2a.post -> channel.send entry and honor the destination roster.
   const localPost = await t.a2a.post({ topicId: mine.id, from: ann.id, content: 'local via post', targets: [] });
   assert.equal(localPost.message?.topicId, mine.id);
   assert.equal(localPost.waiting, undefined);
+  assert.equal(localPost.remote, undefined);
+  assert.equal(first.remote, true);
 
   const count = said.length, bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
-  await assert.rejects(send({ from: bob.id }), { status: 403 });
+  t.topics.update(mine.id, { members: [ann.id] });
+  for (const topicId of [ID, mine.id]) {
+    assert.equal(t.a2a.worksIn(topicId, bob.id), false);
+    await assert.rejects(t.a2a.post({ topicId, from: bob.id, content: 'hello', targets: [] }), { status: 403 }, topicId);
+  }
+  t.topics.update(mine.id, { members: [] });
   await assert.rejects(send({ from: far.id }), { status: 403 });
   await assert.rejects(send({ content: ' ' }), { status: 400 });
   await assert.rejects(send({ topicId: 'top_missing' }), { status: 404 });
@@ -767,8 +775,13 @@ test('the owner and an agent named for it can speak via a2a.post -> channel.send
   await assert.rejects(send({ gather: true }), /gather/);
   await assert.rejects(send({ sourceIds: [localPost.message!.id], fromTopic: mine.id }), /转发/);
   await assert.rejects(send({ fromTopic: mine.id, fromThread: 'msg_none' }), { status: 400 });
-  // Direct entry.invoke by a member and non-core plugin invokeChannelSend are both refused.
+  // Direct entry calls by a non-core view (even forging allowChannelSend in opts) and non-core invokeChannelSend are refused.
+  const forged = { allowChannelSend: true } as unknown as Record<string, unknown>;
   await assert.rejects(entry().invoke('channel.send', { id: ID, content: 'bypass' }, { member: ann, topicId: ID }), { status: 403 });
+  await assert.rejects(entry().invoke('channel.send', { id: ID, content: 'bypass' }, { member: ann, topicId: ID }, forged), { status: 403 });
+  await assert.rejects(entry().say('channel.send', { id: ID, content: 'bypass' }, { member: ann, topicId: ID }, forged), { status: 403 });
+  assert.throws(() => entry().prepare('channel.send', { id: ID, content: 'bypass' }, { member: ann, topicId: ID }, forged), { status: 403 });
+  await assert.rejects(entry().resolve('channel.send', { id: ID, content: 'bypass' }, { member: ann, topicId: ID }, forged), { status: 403 });
   assert.throws(() => invokeChannelSend(entry(), { id: ID, content: 'bypass' }, { member: ann, topicId: ID }), /not ready/);
   assert.equal(said.length, count, 'nothing of it left this host');
 
@@ -808,6 +821,15 @@ test('what an agent sends on to a remote topic leaves a receipt here and says no
   setOnSend(async () => { throw new HttpError(503, 'gone'); });
   await assert.rejects(relay({}), { status: 503 });
   assert.equal(receipts().length, 2, 'no receipt for what did not arrive');
+
+  // Ambiguous resolver payloads without a valid message or explicit waiting: true are rejected (502), never faked as waiting or receipted.
+  for (const ambiguous of [{ targets: [] }, { message: {} }, { waiting: false, targets: [] }, { waiting: true, message: {} }]) {
+    let calls = 0;
+    setOnSend(async () => { calls++; return ambiguous; });
+    await assert.rejects(t.a2a.post({ topicId: ID, from: ann.id, fromTopic: mine.id, content: 'ambiguous', targets: [] }), { status: 502 });
+    assert.equal(calls, 1, 'ambiguous result is never retried');
+    assert.equal(receipts().length, 2, 'ambiguous result writes no confirmation receipt');
+  }
 });
 
 test('a receipt is not lost when the turn it belongs to ends before the other host has answered', async (ctx) => {
@@ -870,6 +892,9 @@ test('work handed from a remote topic to one of this host points back to the top
   ctx.after(() => t.close());
   const { message } = t.a2a.send({ topicId: mine.id, from: { kind: 'member', id: ann.id }, content: 'take this', fromTopic: ID, targets: [] });
   assert.deepEqual(message.parts.flatMap((part) => part.type === 'reference' ? [part.address] : []), [ID]);
+  const viaPost = await t.a2a.post({ topicId: mine.id, from: ann.id, content: 'take this too', fromTopic: ID, targets: [] });
+  assert.equal(viaPost.remote, undefined);
+  assert.deepEqual(viaPost.message!.parts.flatMap((part) => part.type === 'reference' ? [part.address] : []), [ID]);
   assert.equal(existsSync(join(topic.dir, 'channel.jsonl')), false);
 });
 
@@ -1030,17 +1055,17 @@ test('two concurrent slotless turns in the same topic stay isolated in live, sta
   assert.deepEqual(t.a2a.participantTurnHistory(ID, { viewer: 'owner' }).map((p) => p.memberId).sort(), [ann.id, bob.id].sort());
 });
 
-test('legacy discarded-draft remote turns remain visible to owner/executor and mid-crash legacy drafts reconcile cleanly', async (ctx) => {
+test('legacy discarded-draft remote turns remain visible to owner/executor and v9 migrates mid-crash legacy drafts cleanly', async (ctx) => {
   const { t, topic, ann } = await working();
   const other = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const db = t.host.runtime.get('store').db;
   const now = Date.now();
-  // 1) Completed legacy turn from f74d3b50 with non-empty discarded reply_id and no local inputs.
+  // 1) Completed legacy turn from f74d3b50 (v8) with non-empty discarded reply_id and no local inputs.
   db.prepare(`INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
     VALUES ('turn_legacy_done', ?, ?, 'completed', 'host', 'msg_discarded_legacy', 0, ?, ?, ?)`).run(
     ID, ann.id, now - 1000, now - 500, JSON.stringify({ read: [], delivered: [], deferred: [], replies: [] }),
   );
-  // 2) Mid-crash legacy f74d3b50 processing draft row + running turn row.
+  // 2) Mid-crash legacy f74d3b50 (v8) processing draft row + running turn row.
   db.prepare(`INSERT INTO messages (id, topic_id, from_kind, from_id, to_members, reply_to, root, content, status, turn_id, read_ids, created_at)
     VALUES ('msg_legacy_crash', ?, 'member', ?, '[]', NULL, 'msg_legacy_crash', '', 'processing', 'turn_legacy_crash', '[]', ?)`).run(
     ID, ann.id, now - 200,
@@ -1050,11 +1075,18 @@ test('legacy discarded-draft remote turns remain visible to owner/executor and m
     ID, ann.id, now - 200, JSON.stringify({ read: [], delivered: [], deferred: [], replies: [] }),
   );
   writeTurnTrace(topic.dir, 'turn_legacy_crash', [{ type: 'tool', id: 'tool_1', name: 'read', status: 'running' }]);
+  db.exec('PRAGMA user_version = 8');
   await t.close(true);
+
+  // --check reports the pending v9 step without mutating disk.
+  const pending = pendingMigrations({ root: t.home, topicsDir: join(t.home, 'topics') });
+  assert.equal(pending.length, 1);
+  assert.match(pending[0]!, /外置主题未落位回复草稿/);
 
   const again = await testHost(t.home);
   ctx.after(() => again.close());
-  assert.equal(existsSync(join(topic.dir, 'channel.jsonl')), false, 'reconciling legacy draft never writes local channel.jsonl');
+  assert.equal((again.host.runtime.get('store').db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
+  assert.equal(existsSync(join(topic.dir, 'channel.jsonl')), false, 'migrating and reconciling legacy draft never writes local channel.jsonl');
   assert.deepEqual(again.messages.openReplies(), []);
   assert.equal(again.messages.stored('msg_legacy_crash'), undefined);
   const crashed = again.a2a.turns(ID, { turnId: 'turn_legacy_crash' })[0]!;
