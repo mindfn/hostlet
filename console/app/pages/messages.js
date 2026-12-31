@@ -536,11 +536,14 @@ function hlItem(x, working, archived, adjacent, savedById) {
   const model = hlTurnModel(turn) || (!live ? hlTurnModel(m) : '');
   const requestedModel = turn?.modelMismatch || m.modelMismatch;
   const modelWarning = model && !live && requestedModel ? tc('hl.msg.actualModel', requestedModel, model) : '';
-  const restricted = typeof hlMsgRestricted === 'function' ? hlMsgRestricted(m) : (m?.visibility === 'local' || Array.isArray(m?.visibility));
+  const restrictedTag = typeof hlMsgVisibilityTag === 'function'
+    ? hlMsgVisibilityTag(m, HL.topic?.id)
+    : (m?.visibility === 'local' && typeof hlTopicHasLocalScope === 'function' && hlTopicHasLocalScope(HL.topic?.id) ? tc('hl.msg.localOnly') : '');
+  const restricted = !!restrictedTag;
   if (x.retried && !HL.topic.expandedRetries.has(m.id)) {
     const result = tc(m.terminal?.status === 'canceled' ? 'hl.common.canceled' : 'hl.msg.unfinished');
     const reason = m.terminal?.reason;
-    return { mid: m.id, kind: 'retried', inFloor: x.inFloor, restricted: restricted, modelWarning, foot: model, summary: tc('hl.msg.retriedSummary', member?.name || m.from.id, result, reason ? tc('hl.common.colon') + hlLine(reason, 64) : '') };
+    return { mid: m.id, kind: 'retried', inFloor: x.inFloor, restricted: restricted, restrictedTag: restrictedTag, modelWarning, foot: model, summary: tc('hl.msg.retriedSummary', member?.name || m.from.id, result, reason ? tc('hl.common.colon') + hlLine(reason, 64) : '') };
   }
   const parts = live ? live.parts : m.parts || [], u = turn && turn.usage, segs = [], trace = [];
   let hidden = live ? 0 : m.steps?.count || 0;
@@ -602,7 +605,7 @@ function hlItem(x, working, archived, adjacent, savedById) {
   }
   return {
     mid: m.id, kind: live ? 'typing' : 'peer', card: card, from: from, who: from, time: hlMsgTime(m.createdAt), via: via,
-    segs: segs, inFloor: x.inFloor, restricted: restricted, text: m.content || '', running: !!live, memberId: m.from.id,
+    segs: segs, inFloor: x.inFloor, restricted: restricted, restrictedTag: restrictedTag, text: m.content || '', running: !!live, memberId: m.from.id,
     actx: {
       mid: m.id, archived: archived, running: !!live, memberId: m.from.id,
       canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!identity?.canReceive || identity?.kind === 'external' || (m.parts || []).some(function (part) { return !!part.answerTo; })),

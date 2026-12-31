@@ -192,7 +192,7 @@ VM.hlTopicSet = function () {
   const routingFix = routingMode === 'fix';
   const routingTarget = routingFix ? (s.routingTarget === 'topic' || defaults.indexOf(s.routingTarget) >= 0 ? s.routingTarget : 'topic') : '';
   const routingMember = routingFix && routingTarget !== 'topic' ? routingTarget : '';
-  const hasExternal = hlTopicHasExternal(t.id) || t.visibility === 'local';
+  const hasExternal = hlTopicHasLocalScope(t.id);
   const visibility = s.visibility === 'local' ? 'local' : 'all';
   return {
     fixed: hlCant(t.id, 'topics.update'), id: t.id, topicId: t.id, open: S.dialog?.kind === 'hlTopicSet',

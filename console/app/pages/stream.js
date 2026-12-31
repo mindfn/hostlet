@@ -371,7 +371,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, working, liveByTurnId) {
     live ? hlObjId(plan.savedById.get(m.id)) : hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted,
     typeof hlMsgPluginVer === 'function' ? hlMsgPluginVer(t.id, m.id) : 0,
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
-    Array.isArray(m.visibility) ? 'v:' + m.visibility.join(',') : (m.visibility || ''),
+    typeof hlMsgVisibilityTag === 'function' ? hlMsgVisibilityTag(m, t.id) : (Array.isArray(m.visibility) ? 'v:' + m.visibility.join(',') : (m.visibility || '')),
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
     !!x.inFloor, !!x.adjacent, !!x.retried, hlObjId(queued), waitingOnMid,

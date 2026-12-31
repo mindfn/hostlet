@@ -1004,12 +1004,15 @@
      "routeNone": "未指定收件人",
      "visPublic": "公开",
      "visLocal": "仅本机",
+     "visRestricted": "仅指定成员",
      "visPublicTip": "外部成员可见",
      "visDefaultLocalTip": "仅发给本机成员，按主题设置仅本机可见",
      "visLockedTip": "本楼仅本机可见，回复锁定为仅本机",
+     "visRestrictedTip": "{0}，回复保持同一可见范围",
      "visToggleLocalTip": "发给本机成员，点击切换为仅本机可见",
      "visTogglePublicTip": "当前仅本机可见，点击恢复公开",
      "localNoExternal": "本楼仅本机可见，不能发给外部成员 {0}",
+     "restrictedNoMember": "当前受限范围不包含 {0}",
      "restrictedTargetDeleted": "原受限消息已删除，已停止发送并保留草稿"
     },
     "topicSet": {
@@ -1213,6 +1216,9 @@
     },
     "msg": {
      "localOnly": "仅本机可见",
+     "onlyVisibleTo": "仅 {0} 可见",
+     "onlyVisibleToCount": "仅 {0} 等 {1} 人可见",
+     "restrictedScope": "仅指定成员可见",
      "tookSec": "{0} 秒",
      "tookMinSec": "{0} 分 {1} 秒",
      "jumpSourceTip": "回看引用出处",
@@ -2554,12 +2560,15 @@
      "routeNone": "No recipient",
      "visPublic": "Public",
      "visLocal": "Local only",
+     "visRestricted": "Restricted",
      "visPublicTip": "Visible to external members",
      "visDefaultLocalTip": "Local recipients only; kept local by topic setting",
      "visLockedTip": "This floor is local only; replies stay local",
+     "visRestrictedTip": "{0}; replies keep this visibility scope",
      "visToggleLocalTip": "Addressing local members only — click to make this message local only",
      "visTogglePublicTip": "This message is local only — click to make it public",
      "localNoExternal": "This floor is local only and cannot send to external member(s): {0}",
+     "restrictedNoMember": "Not in this restricted visibility scope: {0}",
      "restrictedTargetDeleted": "The restricted target message was deleted; sending stopped and your draft was kept"
     },
     "topicSet": {
@@ -2763,6 +2772,9 @@
     },
     "msg": {
      "localOnly": "Local only",
+     "onlyVisibleTo": "Visible only to {0}",
+     "onlyVisibleToCount": "Visible only to {0} ({1} total)",
+     "restrictedScope": "Restricted visibility",
      "tookSec": "{0}s",
      "tookMinSec": "{0}m {1}s",
      "jumpSourceTip": "Jump to quoted source",
@@ -8179,8 +8191,8 @@
     "tags": [
      {
       "icon": "lock",
-      "text": "t:hl.msg.localOnly",
-      "when": "@restricted"
+      "text": "@restrictedTag",
+      "when": "@restrictedTag"
      }
     ],
     "body": [
@@ -8538,8 +8550,8 @@
     "tags": [
      {
       "icon": "lock",
-      "text": "t:hl.msg.localOnly",
-      "when": "@restricted"
+      "text": "@restrictedTag",
+      "when": "@restrictedTag"
      }
     ],
     "body": [
