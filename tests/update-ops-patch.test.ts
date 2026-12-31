@@ -381,29 +381,47 @@ test('keys.list, keys.save and keys.remove support member access, owner-filled a
   assert.equal(answeredCreate.status, 200, JSON.stringify(answeredCreate.body));
   await until(() => (host.messages.stored(createProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.save create outcome');
 
-  // Member can list metadata through keys.list with proxy password masked and no plaintext apiKey.
+  // Member keys.list returns only the non-secret fields needed to choose a credential (never endpoint, proxy, dir, or apiKey).
   const listed = await tool('host_invoke', { name: 'keys.list' });
   assert.equal(listed.isError, false, listed.text);
-  const rows = JSON.parse(listed.text) as { id: string; name: string; protocol: string; endpoint?: string; proxy?: string; apiKey?: string }[];
+  const rows = JSON.parse(listed.text) as Record<string, unknown>[];
   assert.equal(rows.length, 1);
-  const createdId = rows[0]!.id;
-  assert.deepEqual(rows[0], { id: createdId, name: 'Temp OpenAI', protocol: 'openai', endpoint: 'https://temp.example.test/v1' });
+  const createdId = rows[0]!.id as string;
+  assert.deepEqual(rows[0], { id: createdId, name: 'Temp OpenAI', protocol: 'openai' });
   assert.equal(secretsJson()[createdId], createSecret);
 
-  // Set proxy with password and verify keys.list masks it.
-  const proxyPass = 'super-proxy-pass-901';
-  assert.equal((await req(host, 'POST', `/api/keys/${createdId}/proxy`, { proxy: `http://user:${proxyPass}@proxy.example:7890` })).status, 200);
-  const listedWithProxy = await tool('host_invoke', { name: 'keys.list' });
-  assert.equal(listedWithProxy.isError, false);
-  assert.ok(listedWithProxy.text.includes('http://user:****@proxy.example:7890'));
-  assert.ok(!listedWithProxy.text.includes(proxyPass));
+  // Pre-existing credential-bearing endpoints and tricky proxy passwords are never exposed to members, while owner/console HTTP masks proxies completely.
+  const endpointUser = 'gw-user-701';
+  const endpointPass = 'gw-pass-702';
+  const endpointToken = 'url-query-token-703';
+  const trickyProxyPass = 'p@ss:word-901';
+  assert.equal((await req(host, 'POST', '/api/keys', {
+    id: createdId,
+    endpoint: `https://${endpointUser}:${endpointPass}@gateway.example.test/v1?api_key=${endpointToken}`,
+  })).status, 200);
+  assert.equal((await req(host, 'POST', `/api/keys/${createdId}/proxy`, {
+    proxy: `http://puser:${trickyProxyPass}@proxy.example:7890`,
+  })).status, 200);
 
-  // Edit metadata with optional /apiKey fill left empty: updates metadata and preserves existing secret.
+  const listedProjected = await tool('host_invoke', { name: 'keys.list' });
+  assert.equal(listedProjected.isError, false, listedProjected.text);
+  assert.deepEqual(JSON.parse(listedProjected.text), [{ id: createdId, name: 'Temp OpenAI', protocol: 'openai' }]);
+  for (const leaked of [endpointUser, endpointPass, endpointToken, trickyProxyPass, 'word-901', 'proxy.example', 'gateway.example.test']) {
+    assert.ok(!listedProjected.text.includes(leaked), `member keys.list leaked ${leaked}`);
+  }
+
+  const ownerList = await req(host, 'GET', '/api/keys');
+  assert.equal(ownerList.status, 200);
+  const ownerKeyRow = (ownerList.body as Record<string, unknown>[]).find((row) => row.id === createdId)!;
+  assert.equal(ownerKeyRow.endpoint, `https://${endpointUser}:${endpointPass}@gateway.example.test/v1?api_key=${endpointToken}`);
+  assert.equal(ownerKeyRow.proxy, 'http://puser:****@proxy.example:7890');
+
+  // Edit metadata with optional /apiKey fill left empty: updates metadata and preserves existing secret, endpoint, and proxy without exposing them.
   const askedEditKeep = await tool('host_invoke', {
     name: 'keys.save',
-    args: { id: createdId, name: 'Temp Renamed', endpoint: null },
+    args: { id: createdId, name: 'Temp Renamed' },
     fill: [{ path: '/apiKey' }],
-    why: '改名并恢复默认地址，不填则保留原密钥',
+    why: '改名且不改密钥和地址',
   });
   assert.equal(askedEditKeep.isError, false, askedEditKeep.text);
   const [editKeepProposal] = pending();
@@ -412,11 +430,22 @@ test('keys.list, keys.save and keys.remove support member access, owner-filled a
   const editKeepItem = editKeepCard.items![0]!;
   assert.equal(editKeepCard.title, '修改 API 密钥');
   assert.equal(editKeepItem.fields?.find((f) => f.label === '目标')?.value, `Temp OpenAI（${createdId}）`);
-  assert.equal(editKeepItem.fields?.find((f) => f.label === '影响')?.value, '名称 Temp Renamed，清空接口地址');
+  assert.equal(editKeepItem.fields?.find((f) => f.label === '影响')?.value, '名称 Temp Renamed');
   assert.deepEqual(editKeepItem.inputs?.map((i) => [i.path, i.secret, i.required]), [['/apiKey', true, false]]);
   assert.equal((await req(host, 'POST', `/api/cards/${editKeepProposal.id}/answer`, { rev: editKeepCard.rev, approved: true })).status, 200);
   await until(() => (host.messages.stored(editKeepProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.save edit keep outcome');
   assert.equal(secretsJson()[createdId], createSecret);
+  const afterRenameOwner = (await req(host, 'GET', '/api/keys')).body as Record<string, unknown>[];
+  assert.equal(afterRenameOwner.find((row) => row.id === createdId)?.endpoint, `https://${endpointUser}:${endpointPass}@gateway.example.test/v1?api_key=${endpointToken}`);
+
+  // Direct approved member invocation of keys.save also returns the projected member row.
+  const preparedMemberSave = host.host.runtime.get('entry').prepare('keys.save', { id: createdId, endpoint: null }, {
+    member: ann, topicId: topic.id,
+  });
+  const directMemberSave = await host.host.runtime.get('entry').invoke('keys.save', { id: createdId, endpoint: null }, {
+    member: ann, topicId: topic.id, approved: 'owner', grant: preparedMemberSave.binding,
+  });
+  assert.deepEqual(directMemberSave, { id: createdId, name: 'Temp Renamed', protocol: 'openai' });
 
   // Rotate secret via owner fill on existing key.
   const rotatedSecret = 'sk-owner-filled-rotated-secret-9532';
@@ -452,20 +481,43 @@ test('keys.list, keys.save and keys.remove support member access, owner-filled a
   assert.equal(staleOutcome.ok, false);
   assert.match(staleOutcome.text ?? '', /批准的对象已经变了/);
 
-  // Remove API key via owner approval card shows affected members and deletes secret + registration.
+  // Remove API key binds affected member IDs: rebinding another member while pending invalidates the approval card.
   host.members.save({ id: ann.id, key: createdId });
-  const askedRemove = await tool('host_invoke', {
+  const askedStaleRemove = await tool('host_invoke', {
     name: 'keys.remove', args: { id: createdId }, why: '临时密钥用完清理',
+  });
+  assert.equal(askedStaleRemove.isError, false, askedStaleRemove.text);
+  const [staleRemoveProposal] = pending();
+  assert.ok(staleRemoveProposal);
+  const staleRemoveCard = staleRemoveProposal.parts[0] as Card;
+  const staleRemoveItem = staleRemoveCard.items![0]!;
+  assert.equal(staleRemoveCard.title, '删除 API 密钥');
+  assert.equal(staleRemoveItem.fields?.find((f) => f.label === '目标')?.value, `Owner Concurrent Edit（${createdId}）`);
+  assert.match(staleRemoveItem.fields?.find((f) => f.label === '影响')?.value ?? '', /Ann（@ann）/);
+  assert.match(staleRemoveItem.fields?.find((f) => f.label === '风险')?.value ?? '', /永久删除/);
+
+  const bob = host.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo', key: createdId });
+  const removeEvents = await countEvents(host, 'key.changed');
+  assert.equal((await req(host, 'POST', `/api/cards/${staleRemoveProposal.id}/answer`, { rev: staleRemoveCard.rev, approved: true })).status, 200);
+  await until(() => (host.messages.stored(staleRemoveProposal.id)?.parts[0] as Card | undefined)?.outcome !== undefined, 'stale keys.remove outcome');
+  const staleRemoveOutcome = (host.messages.stored(staleRemoveProposal.id)?.parts[0] as Card).outcome!;
+  assert.equal(staleRemoveOutcome.ok, false);
+  assert.match(staleRemoveOutcome.text ?? '', /批准的对象已经变了/);
+  assert.equal(removeEvents.count, 0, 'stale remove must not execute or emit key.changed');
+  assert.equal(createdId in secretsJson(), true);
+  assert.ok(bob.id);
+
+  // Re-submitting keys.remove now lists both affected members and succeeds.
+  const askedRemove = await tool('host_invoke', {
+    name: 'keys.remove', args: { id: createdId }, why: '按最新引用名单清理临时密钥',
   });
   assert.equal(askedRemove.isError, false, askedRemove.text);
   const [removeProposal] = pending();
   assert.ok(removeProposal);
   const removeCard = removeProposal.parts[0] as Card;
   const removeItem = removeCard.items![0]!;
-  assert.equal(removeCard.title, '删除 API 密钥');
-  assert.equal(removeItem.fields?.find((f) => f.label === '目标')?.value, `Owner Concurrent Edit（${createdId}）`);
   assert.match(removeItem.fields?.find((f) => f.label === '影响')?.value ?? '', /Ann（@ann）/);
-  assert.match(removeItem.fields?.find((f) => f.label === '风险')?.value ?? '', /永久删除/);
+  assert.match(removeItem.fields?.find((f) => f.label === '影响')?.value ?? '', /Bob（@bob）/);
   assert.equal((await req(host, 'POST', `/api/cards/${removeProposal.id}/answer`, { rev: removeCard.rev, approved: true })).status, 200);
   await until(() => (host.messages.stored(removeProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.remove outcome');
   assert.equal((await tool('host_invoke', { name: 'keys.list' })).text.trim(), '[]');
@@ -498,9 +550,22 @@ test('keys.list, keys.save and keys.remove support member access, owner-filled a
   const accountId = accountRes.body.id as string;
   const accountDir = accountRes.body.dir as string;
 
+  const socksProxyPass = 's\\ecret-662';
+  assert.equal((await req(host, 'POST', `/api/keys/${accountId}/proxy`, { proxy: `socks5://suser:${socksProxyPass}@socks.example:1080` })).status, 200);
+  assert.equal((await req(host, 'POST', '/api/keys/tiers', { key: accountId, tier: 'Max' })).status, 200);
+
   const listWithAccount = await tool('host_invoke', { name: 'keys.list' });
   assert.equal(listWithAccount.isError, false);
-  assert.ok(listWithAccount.text.includes(accountId) && !listWithAccount.text.includes(accountToken));
+  assert.deepEqual(JSON.parse(listWithAccount.text), [{
+    id: accountId, name: 'Fixture Account', adapter: 'acct-fixture', adapterTitle: 'Acct Fixture',
+    method: 'token', methodName: 'Token', tier: 'Max',
+  }]);
+  for (const hidden of [accountToken, accountDir, socksProxyPass, 'ecret-662', 'socks.example']) {
+    assert.ok(!listWithAccount.text.includes(hidden), `member account keys.list leaked ${hidden}`);
+  }
+  const ownerAcctRow = ((await req(host, 'GET', '/api/keys')).body as Record<string, unknown>[]).find((row) => row.id === accountId)!;
+  assert.equal(ownerAcctRow.dir, accountDir);
+  assert.equal(ownerAcctRow.proxy, 'socks5://suser:****@socks.example:1080');
 
   const editAccountAsKey = await tool('host_invoke', {
     name: 'keys.save', args: { id: accountId, name: 'Wrong' }, why: 'Try editing account via keys.save',
@@ -523,16 +588,17 @@ test('keys.list, keys.save and keys.remove support member access, owner-filled a
   await until(() => (host.messages.stored(acctRemoveProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.remove account outcome');
   assert.equal((await tool('host_invoke', { name: 'keys.list' })).text.trim(), '[]');
 
-  // None of the owner-filled secrets appear in cards, channel log, host log, or keys.list responses.
+  // None of the owner-filled secrets or pre-existing endpoint/proxy credentials appear in cards, channel log, host log, or member keys.list responses.
   const channelLog = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8');
   const hostLog = readFileSync(join(host.home, 'logs', 'host.log'), 'utf8');
   const surfaces = [
-    channelLog, hostLog, listed.text, listedWithProxy.text, listWithAccount.text,
+    channelLog, hostLog, listed.text, listedProjected.text, listWithAccount.text,
     JSON.stringify(host.messages.stored(createProposal.id)),
+    JSON.stringify(host.messages.stored(editKeepProposal.id)),
     JSON.stringify(host.messages.stored(rotateProposal.id)),
   ];
-  for (const secret of [createSecret, rotatedSecret, accountToken]) {
-    for (const surface of surfaces) assert.ok(!surface.includes(secret), 'owner-filled API key leaked');
+  for (const secret of [createSecret, rotatedSecret, accountToken, endpointPass, endpointToken, trickyProxyPass, 'word-901', socksProxyPass, 'ecret-662']) {
+    for (const surface of surfaces) assert.ok(!surface.includes(secret), `sensitive value leaked: ${secret}`);
   }
 });
 

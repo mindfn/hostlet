@@ -36,7 +36,27 @@ function proxyVariables(proxy: string | undefined): NodeJS.ProcessEnv | undefine
 
 /** What lists show of a proxy address: its password masked, the way the console sends it back unchanged. */
 function shownProxy(proxy: string): string {
-  return proxy.replace(/^([a-z][a-z0-9+.-]*:\/\/[^:@/]*:)[^@/]+@/i, '$1****@');
+  let parsed: URL;
+  try {
+    parsed = new URL(proxy);
+  } catch {
+    return proxy;
+  }
+  if (!parsed.password) return proxy;
+  const scheme = proxy.match(/^[a-z][a-z0-9+.-]*:\/\//i)?.[0];
+  if (scheme) {
+    const rest = proxy.slice(scheme.length);
+    const end = rest.search(/^https?:\/\//i.test(scheme) ? /[/?#\\]/ : /[/?#]/);
+    const authority = end < 0 ? rest : rest.slice(0, end);
+    const suffix = end < 0 ? '' : rest.slice(end);
+    const at = authority.lastIndexOf('@');
+    const colon = at >= 0 ? authority.slice(0, at).indexOf(':') : -1;
+    if (at >= 0 && colon >= 0) {
+      return `${scheme}${authority.slice(0, colon + 1)}****@${authority.slice(at + 1)}${suffix}`;
+    }
+  }
+  parsed.password = '****';
+  return parsed.href;
 }
 const shown = <T extends { proxy?: string }>(item: T): T => item.proxy ? { ...item, proxy: shownProxy(item.proxy) } : item;
 const PROXY_URL = /^(https?|socks4a?|socks5h?):\/\/\S+$/i;
@@ -297,9 +317,31 @@ export default function keysPlugin(home: Home): Plugin {
       });
       ctx.effect(entry.group('keys', 'API 密钥、客户端账号与当前额度'));
       const id = { type: 'string' as const, description: '密钥的编号' };
+      /** What members may read from a registered credential: only the non-secret fields needed to pick or reference it. */
+      const memberRow = (item: Listed | Account, tiers = readTiers()) => (
+        'adapter' in item
+          ? {
+              id: item.id,
+              name: item.name,
+              adapter: item.adapter,
+              adapterTitle: item.adapterTitle || item.adapter,
+              ...(item.method ? { method: item.method } : {}),
+              ...(item.methodName ? { methodName: item.methodName } : {}),
+              ...(tiers[item.id] ? { tier: tiers[item.id] } : {}),
+            }
+          : {
+              id: item.id,
+              name: item.name,
+              protocol: item.protocol,
+            }
+      );
       function listRows() {
         const tiers = readTiers();
         return list().map((item) => 'adapter' in item ? accountRecord(item, tiers) : shown(item));
+      }
+      function memberRows() {
+        const tiers = readTiers();
+        return list().map((item) => memberRow(item, tiers));
       }
       const tierRows = () => Object.entries(readTiers()).map(([key, tier]) => ({ key, tier }));
       /* The keys domain, pushed as collections in the shape each query returns. */
@@ -308,9 +350,9 @@ export default function keysPlugin(home: Home): Plugin {
       const pushedLocal = push.collection('keys.local_accounts', { list: () => listLocalAccounts(), key: (group) => group.key });
       for (const event of ['members.changed', 'config.changed', 'plugin.changed', 'adapter.changed'] as const) ctx.on(event, () => pushedLocal.sync());
       ctx.effect(entry.op({
-        name: 'keys.list', about: '列出 API 密钥的协议和地址，以及客户端账号的登记信息（不含明文密钥或 Token）。',
+        name: 'keys.list', about: '列出 API 密钥和客户端账号的登记信息；成员查询只返回选择凭据所需的元数据（编号、名称、协议或适配器等），不返回明文密钥、Token、接口地址、代理地址或账号目录。',
         http: ['GET', '/api/keys'], agent: true, workload: 'local',
-        run: listRows,
+        run: (_args, caller) => (caller.member ? memberRows() : listRows()),
       }));
       /** Each loaded client started by its own command has its local default row, whoever uses it; a member's own launch
        * command or login environment adds a row while that member is enabled. Clients whose plugin is off show nothing. */
@@ -632,14 +674,16 @@ export default function keysPlugin(home: Home): Plugin {
         }),
       }));
       type SaveKeyInput = { id?: string; name?: string; protocol?: ApiKey['protocol']; endpoint?: string | null; apiKey?: string };
-      const snapshotBind = (item: Listed | Account | undefined) => {
+      const snapshotBind = (item: Listed | Account | undefined, affectedMembers?: readonly string[]) => {
         if (!item) return undefined;
-        return 'key:' + createHash('sha256')
+        const hash = createHash('sha256')
           .update(JSON.stringify(item))
           .update('\0')
-          .update(secrets()[item.id] ?? '')
-          .digest('hex')
-          .slice(0, 24);
+          .update(secrets()[item.id] ?? '');
+        if (affectedMembers) {
+          hash.update('\0').update(JSON.stringify([...affectedMembers].sort()));
+        }
+        return 'key:' + hash.digest('hex').slice(0, 24);
       };
       function prepareSave({ id, name: label, protocol, endpoint: address, apiKey: secret }: SaveKeyInput, pendingFillPaths?: Set<string>) {
         const all = list();
@@ -701,14 +745,15 @@ export default function keysPlugin(home: Home): Plugin {
           ];
           return { title: '添加 API 密钥', target: name?.trim() || '新 API 密钥', impact: changes.join('，') };
         },
-        run(args: SaveKeyInput) {
+        run(args: SaveKeyInput, caller) {
           const { all, existing, name, protocol: nextProtocol, endpoint, previousSecret, apiKey } = prepareSave(args);
           const key: Listed = { id: existing?.id ?? newId('key'), name, protocol: nextProtocol!, ...(endpoint ? { endpoint } : {}), ...(existing?.proxy ? { proxy: existing.proxy } : {}) };
-          if (existing && isDeepStrictEqual(existing, key) && apiKey === previousSecret) return shown(existing);
+          const present = (item: Listed) => (caller.member ? memberRow(item) : shown(item));
+          if (existing && isDeepStrictEqual(existing, key) && apiKey === previousSecret) return present(existing);
           writeList(existing ? all.map((k) => (k.id === key.id ? key : k)) : [...all, key]);
           writeSecrets({ ...secrets(), [key.id]: apiKey });
           restart(key.id);
-          return shown(key);
+          return present(key);
         },
       }));
       ctx.effect(entry.op({
@@ -717,7 +762,7 @@ export default function keysPlugin(home: Home): Plugin {
         validate({ id }: { id: string }, caller) {
           if (caller.member && !list().some((key) => key.id === id)) throw new HttpError(404, '没有这条凭据');
         },
-        bind: ({ id }) => snapshotBind(list().find((key) => key.id === id)),
+        bind: ({ id }) => snapshotBind(list().find((key) => key.id === id), users(id).map((member) => member.id)),
         approval({ id }) {
           const item = list().find((key) => key.id === id);
           const using = users(id).map((member) => `${member.name}（@${member.handle}）`);

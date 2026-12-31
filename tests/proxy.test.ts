@@ -174,6 +174,16 @@ test('a credential proxy goes beneath the member env, and direct removes the hos
   await entry.invoke('keys.proxy_set', { id, proxy: shown.proxy });
   const stored = () => (JSON.parse(readFileSync(join(h.home, 'data', 'keys', 'keys.json'), 'utf8')) as { id: string; proxy?: string }[]).find((one) => one.id === id);
   assert.equal(stored()?.proxy, saved, 'the masked address sent back keeps the saved one');
+  for (const [raw, masked] of [
+    ['http://user:p@ss:word@credential.example:2/p@th?q=@1', 'http://user:****@credential.example:2/p@th?q=@1'],
+    ['socks5://user:p\\ss@credential.example:1080', 'socks5://user:****@credential.example:1080'],
+  ] as const) {
+    const res = await entry.invoke('keys.proxy_set', { id, proxy: raw }) as { proxy?: string };
+    assert.equal(res.proxy, masked, `masks password in ${raw}`);
+    await entry.invoke('keys.proxy_set', { id, proxy: res.proxy });
+    assert.equal(stored()?.proxy, raw, `round-trips masked ${raw}`);
+  }
+  await entry.invoke('keys.proxy_set', { id, proxy: saved });
   await assert.rejects(entry.invoke('keys.proxy_set', { id, proxy: 'ftp://nowhere' }), /代理地址/);
 
   await entry.invoke('keys.quota', { name: 'proxy-fixture', key: id, fresh: true });
