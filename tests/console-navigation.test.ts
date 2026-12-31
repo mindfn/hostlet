@@ -28377,46 +28377,107 @@ test('topic settings exposes topicId, oneOf routing (recent / fix member / fix t
   assert.equal(nav.run('VM.hlStream().intro'), nav.run("tc('hl.chat.introPlain')"));
 });
 
-test('restricted messages render lock tag and data-restricted across local, list-scoped, owner, peer, and typing messages', async () => {
+test('restricted messages render lock tag only where meaningful and distinguish local-only from member-subset visibility', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/capsules.js', 'pdl/library/message.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
-  const html = JSON.parse(nav.run(`(() => {
+  const html = JSON.parse(await nav.run(`(async () => {
     globalThis.pdlTools = () => '';
     globalThis.landed = () => false;
     HL.owner = { id: 'owner', kind: 'person', name: 'Me', handle: 'me', enabled: true };
-    HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true }];
-    fixtureTopics([{ id: 't1', title: 'Room', tags: [], members: [], archivedAt: null }]);
+    HL.members = [
+      { id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'ben', name: 'Ben', handle: 'ben', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'cal', name: 'Cal', handle: 'cal', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+    ];
+    let extIds = new Set(['t_ext']);
+    HL_RECIPIENTS.define({ scoped: true, read: (id) => HL.members.concat(extIds.has(id)
+      ? [{ id: 'friend', name: 'Friend', handle: 'friend', kind: 'external', canReceive: true }] : []) });
+    await Promise.all(['t_local', 't_ext', 't_loc_default'].map(id => HL_RECIPIENTS.load(id)));
+    fixtureTopics([
+      { id: 't_local', title: 'Pure Local', tags: [], members: [], archivedAt: null },
+      { id: 't_ext', title: 'Friend Room', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, visibility: 'all', archivedAt: null },
+      { id: 't_loc_default', title: 'Offline Local', tags: [], members: [], visibility: 'local', archivedAt: null },
+    ]);
     const msgs = [
       { id: 'm_pub', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], content: 'public hi', parts: [], createdAt: 1000, thread: null },
       { id: 'm_loc_me', seq: 2, from: { kind: 'member', id: 'owner' }, to: ['ann'], visibility: 'local', content: 'secret q', parts: [], createdAt: 2000, thread: null },
       { id: 'm_loc_ann', seq: 3, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'secret a', parts: [], createdAt: 3000, replyTo: 'm_loc_me', thread: 'm_loc_me' },
       { id: 'm_list', seq: 4, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'scoped', parts: [], createdAt: 4000, thread: null },
+      { id: 'm_handoff', seq: 5, from: { kind: 'system', id: '会话续接' }, to: ['ann'], visibility: ['ann'], content: 'handoff', parts: [], createdAt: 4500, thread: null },
+      { id: 'm_list_many', seq: 6, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann', 'ben', 'cal'], content: 'many', parts: [], createdAt: 4600, thread: null },
     ];
     const liveTurn = { turnId: 'turn_1', messageId: 'm_live', memberId: 'ann', startedAt: 5000, parts: [{ type: 'text', text: 'typing secret' }], replyTo: 'm_loc_me', thread: 'm_loc_me' };
-    HL.topic = { id: 't1', messages: msgs, live: { m_live: liveTurn }, turns: {}, unread: [], stalled: [], openFloors: new Set(['m_loc_me']), closedFloors: new Set(), expandedRetries: new Set() };
     const peerNode = ${JSON.stringify(pdl.nodes['chat.node/peer'])};
     const typingNode = ${JSON.stringify(pdl.nodes['chat.node/typing'])};
-    const plan = hlStreamBuildPlan(HL.topic);
-    const draw = (mid) => {
-      const entry = plan.byMid.get(mid);
-      const item = hlStreamBuildEntry(plan, entry);
-      return pvNode(item.kind === 'typing' ? typingNode : peerNode, item, item);
+    const renderTopic = (topicId) => {
+      HL.topic = { id: topicId, messages: msgs, live: { m_live: liveTurn }, turns: {}, unread: [], stalled: [], openFloors: new Set(['m_loc_me']), closedFloors: new Set(), expandedRetries: new Set() };
+      const plan = hlStreamBuildPlan(HL.topic);
+      const draw = (mid) => {
+        const entry = plan.byMid.get(mid);
+        const item = hlStreamBuildEntry(plan, entry);
+        return pvNode(item.kind === 'typing' ? typingNode : peerNode, item, item);
+      };
+      return {
+        pub: draw('m_pub'),
+        locMe: draw('m_loc_me'),
+        locAnn: draw('m_loc_ann'),
+        list: draw('m_list'),
+        handoff: draw('m_handoff'),
+        listMany: draw('m_list_many'),
+        live: draw('m_live'),
+      };
     };
-    return JSON.stringify({
-      pub: draw('m_pub'),
-      locMe: draw('m_loc_me'),
-      locAnn: draw('m_loc_ann'),
-      list: draw('m_list'),
-      live: draw('m_live'),
-    });
+    const ext = renderTopic('t_ext');
+    const locDefault = renderTopic('t_loc_default');
+    const pureLocal = renderTopic('t_local');
+    // Fingerprint reactivity when topic.visibility flips on offline local-default topic.
+    HL.topic = { id: 't_loc_default', messages: msgs, live: {}, turns: {}, unread: [], stalled: [], openFloors: new Set(['m_loc_me']), closedFloors: new Set(), expandedRetries: new Set() };
+    hlStreamSync(HL.topic);
+    const fpLocal = HL_STREAM_FP.get('m_loc_me');
+    HL.topics.get('t_loc_default').visibility = 'all';
+    hlStreamSync(HL.topic);
+    const fpAfterAll = HL_STREAM_FP.get('m_loc_me');
+    // English rendering check.
+    const prevLang = S.lang;
+    S.lang = 'en';
+    const extEn = renderTopic('t_ext');
+    S.lang = prevLang;
+    return JSON.stringify({ ext, locDefault, pureLocal, fpChanged: fpLocal !== fpAfterAll, extEn });
   })()`) as string);
 
-  assert.doesNotMatch(html.pub, /data-restricted/);
-  assert.doesNotMatch(html.pub, /仅本机可见/);
-  for (const key of ['locMe', 'locAnn', 'list', 'live'] as const) {
-    assert.match(html[key], /data-restricted/, `${key} carries data-restricted`);
-    assert.match(html[key], /class="pdl-meta-tag"[\s\S]*data-i="lock"[\s\S]*仅本机可见/, `${key} renders lock badge`);
+  // External topic & offline topic.visibility==='local': 'local' messages render 仅本机可见 lock tag; array visibility renders member subset tag.
+  for (const bucket of [html.ext, html.locDefault]) {
+    assert.doesNotMatch(bucket.pub, /data-restricted/);
+    assert.doesNotMatch(bucket.pub, /仅本机可见/);
+    for (const key of ['locMe', 'locAnn', 'live'] as const) {
+      assert.match(bucket[key], /data-restricted/, `${key} carries data-restricted`);
+      assert.match(bucket[key], /class="pdl-meta-tag"[\s\S]*data-i="lock"[\s\S]*仅本机可见/, `${key} renders local-only lock badge`);
+    }
+    assert.match(bucket.list, /data-restricted/);
+    assert.match(bucket.list, /class="pdl-meta-tag"[\s\S]*data-i="lock"[\s\S]*仅 Me、Ann 可见/);
+    assert.doesNotMatch(bucket.list, /仅本机可见/, 'array visibility must not be mislabeled as local-only');
+    assert.match(bucket.listMany, /仅 Me、Ann 等 4 人可见/);
   }
+
+  // Pure local topic (no external members & topic.visibility !== 'local'): polluted 'local' messages carry NO local-only badge;
+  // array visibility still renders accurate member-subset label instead of '仅本机可见'.
+  for (const key of ['pub', 'locMe', 'locAnn', 'live'] as const) {
+    assert.doesNotMatch(html.pureLocal[key], /data-restricted/, `pure local ${key} omits data-restricted`);
+    assert.doesNotMatch(html.pureLocal[key], /仅本机可见/, `pure local ${key} omits local-only lock badge`);
+  }
+  assert.doesNotMatch(html.pureLocal.list, /仅本机可见/);
+  assert.match(html.pureLocal.list, /仅 Me、Ann 可见/);
+  assert.doesNotMatch(html.pureLocal.handoff, /仅本机可见/);
+  assert.match(html.pureLocal.handoff, /仅 Ann 可见/);
+
+  // Stream fingerprint invalidates when topic.visibility flips.
+  assert.equal(html.fpChanged, true, 'hlStreamEntryFp changes when topic.visibility flips');
+
+  // English localization parity.
+  assert.match(html.extEn.locMe, /Local only/);
+  assert.match(html.extEn.list, /Visible only to Me, Ann/);
+  assert.doesNotMatch(html.extEn.list, /Local only/);
+  assert.match(html.extEn.listMany, /Visible only to Me, Ann \(4 total\)/);
 
   const messageCss = read('pdl/library/css/message.css');
   assert.match(messageCss, /\.stream-message\[data-restricted\] \.msg-head \.pdl-meta-tag\s*\{/);
@@ -28441,21 +28502,23 @@ test('composer live routing hint, bare-@ guard, one-click local toggle, and loca
     HL_RECIPIENTS.define({ scoped: true, read: (id) => HL.members.concat(
       ['t_group', 't_recent'].includes(id) ? [{ id: 'friend', name: 'Friend', handle: 'friend', kind: 'external', canReceive: true }]
         : id === 't_share' ? [{ id: 'visitor', name: 'Visitor', kind: 'external', canReceive: false }] : []) });
-    await Promise.all(['t_internal', 't_group', 't_share', 't_recent'].map(id => HL_RECIPIENTS.load(id)));
+    await Promise.all(['t_internal', 't_group', 't_share', 't_recent', 't_offline_local'].map(id => HL_RECIPIENTS.load(id)));
     fixtureTopics([
       { id: 't_internal', title: 'Internal', tags: [], members: [], archivedAt: null },
       { id: 't_group', title: 'Cat Group', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, visibility: 'local', archivedAt: null },
       { id: 't_share', title: 'Shared', tags: [], members: [], routing: { mode: 'fix', target: 'topic' }, visibility: 'all', archivedAt: null },
       { id: 't_recent', title: 'Recent Ext', tags: [], members: [], routing: { mode: 'recent' }, visibility: 'all', archivedAt: null },
+      { id: 't_offline_local', title: 'Offline Local', tags: [], members: [], visibility: 'local', archivedAt: null },
     ]);
     HLP.config = { groups: [{ scope: 'settings', fields: [{ key: 'a2a.defaultMember', value: 'ben' }] }], env: {} };
-    for (const id of ['t_internal', 't_group', 't_share', 't_recent']) await fixtureAbout(id, undefined, []);
+    for (const id of ['t_internal', 't_group', 't_share', 't_recent', 't_offline_local']) await fixtureAbout(id, undefined, []);
     globalThis.__toasts = [];
     toast = (msg) => { __toasts.push(msg); };
     globalThis.__sent = [];
     hlFetch = (method, path, body) => {
       __sent.push([method, path, body ?? null]);
       if (method === 'GET' && path.endsWith('/draft')) return Promise.resolve({ revision: 1, text: '' });
+      if (method === 'POST' && path === '/api/members/resolve') return Promise.resolve([{ id: 'share:bob/member/m1', name: 'Bob', kind: 'external', canReceive: false }]);
       if (method === 'POST' && path.endsWith('/messages')) return Promise.resolve({ message: { id: 'msg_new' }, draft: { revision: 2, text: '' } });
       return Promise.resolve({});
     };
@@ -28468,9 +28531,124 @@ test('composer live routing hint, bare-@ guard, one-click local toggle, and loca
     });
   })()`);
 
-  // 1. Pure internal topic: zero hint, zero toggle.
-  nav.run("HL.topic = mkTopic('t_internal'); HU.floor = null; HU.quote = ''; HU.composeLocal = false;");
+  // 1. Pure internal topic: zero hint, zero toggle — even on polluted 'local', array-visibility, or deleted-local-member replies.
+  nav.run(`HL.topic = mkTopic('t_internal', [
+    { id: 'm_polluted', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'polluted receipt', parts: [] },
+    { id: 'm_handoff', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [] },
+    { id: 'm_removed_local', seq: 3, from: { kind: 'member', id: 'mem_deleted_local' }, to: ['owner'], content: 'old local agent', parts: [] },
+    { id: 'm_revoked_ext', seq: 4, from: { kind: 'member', id: 'share:bob/member/m1' }, to: ['owner'], content: 'old external visitor', parts: [] },
+  ]); HU.floor = null; HU.quote = ''; HU.composeLocal = false;`);
   assert.equal(nav.run('VM.hlComposer().routeHint'), null);
+
+  // 1a. Replying to polluted visibility:'local' in a pure local topic hides the UI bar, while send-time binding and local guard stay intact.
+  nav.run("HU.floor = { thread: 'm_polluted', mid: 'm_polluted' }; HL.topic.text = 'normal reply';");
+  assert.equal(nav.run('VM.hlComposer().routeHint'), null, 'polluted local floor in pure local topic shows no local-only bar');
+  await nav.run("__sent.length = 0; hlComposerSend(HL.topic, HU.floor, '', []);");
+  const pollutedPost = JSON.parse(nav.run("JSON.stringify(__sent.find((x) => x[0] === 'POST' && x[1].endsWith('/messages')))") as string);
+  assert.equal(pollutedPost[2].replyTo, 'm_polluted', 'reply stays bound to target floor');
+  assert.equal(pollutedPost[2].visibility, 'local', 'send-time fail-closed local guard stays intact even when UI hint is hidden');
+
+  // 1a-ii. Deleting a visibility:'local' target while queued stops sending and preserves draft in BOTH pure local topics AND before HL_RECIPIENTS finishes loading.
+  await nav.run(`(async () => {
+    const tLocDel = mkTopic('t_internal', [{ id: 'm_loc_q', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'local target', parts: [], thread: null }]);
+    tLocDel.text = 'queued local reply';
+    tLocDel.draft = { revision: 1, text: 'queued local reply', replyTo: 'm_loc_q', quote: null, refs: [] };
+    HL.topic = tLocDel;
+    HU.floor = { thread: 'm_loc_q', mid: 'm_loc_q' };
+    let rel1;
+    const hold1 = new Promise((r) => { rel1 = r; });
+    hlDraftWrite('t_internal', () => hold1);
+    __sent.length = 0;
+    __toasts.length = 0;
+    const job1 = hlComposerSend(tLocDel, HU.floor, '', []);
+    hlMsgRemoved({ id: 'm_loc_q', topicId: 't_internal' });
+    rel1();
+    await job1;
+    globalThis.__pureLocDelPosts = __sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length;
+    globalThis.__pureLocDelDraft = tLocDel.text;
+
+    // Unloaded HL_RECIPIENTS race on a shared topic: target deleted while queued must still abort and keep draft.
+    fixtureTopicAdd({ id: 't_unloaded_ext', title: 'Unloaded Ext', tags: [], members: [], visibility: 'all', archivedAt: null });
+    const tUnloaded = mkTopic('t_unloaded_ext', [{ id: 'm_unloaded_loc', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'local head', parts: [], thread: null }]);
+    tUnloaded.text = 'queued before recipients ready';
+    tUnloaded.draft = { revision: 1, text: 'queued before recipients ready', replyTo: 'm_unloaded_loc', quote: null, refs: [] };
+    HL.topic = tUnloaded;
+    HU.floor = { thread: 'm_unloaded_loc', mid: 'm_unloaded_loc' };
+    globalThis.__unloadedHintBeforeLoad = VM.hlComposer().routeHint;
+    let rel2;
+    const hold2 = new Promise((r) => { rel2 = r; });
+    hlDraftWrite('t_unloaded_ext', () => hold2);
+    __sent.length = 0;
+    const job2 = hlComposerSend(tUnloaded, HU.floor, '', []);
+    hlMsgRemoved({ id: 'm_unloaded_loc', topicId: 't_unloaded_ext' });
+    rel2();
+    await job2;
+    globalThis.__unloadedLocDelPosts = __sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length;
+    globalThis.__unloadedLocDelDraft = tUnloaded.text;
+
+    // Restore t_internal fixture for subsequent 1b/1c assertions.
+    HL.topic = mkTopic('t_internal', [
+      { id: 'm_polluted', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'polluted receipt', parts: [] },
+      { id: 'm_handoff', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [] },
+      { id: 'm_removed_local', seq: 3, from: { kind: 'member', id: 'mem_deleted_local' }, to: ['owner'], content: 'old local agent', parts: [] },
+      { id: 'm_revoked_ext', seq: 4, from: { kind: 'member', id: 'share:bob/member/m1' }, to: ['owner'], content: 'old external visitor', parts: [] },
+    ]);
+  })()`);
+  assert.equal(nav.run('__pureLocDelPosts'), 0, 'deleted local reply target in pure local topic stops sending');
+  assert.equal(nav.run('__pureLocDelDraft'), 'queued local reply', 'draft kept on deleted local target in pure local topic');
+  assert.equal(nav.run('__unloadedHintBeforeLoad'), null);
+  assert.equal(nav.run('__unloadedLocDelPosts'), 0, 'deleted local reply target before HL_RECIPIENTS loads still stops sending');
+  assert.equal(nav.run('__unloadedLocDelDraft'), 'queued before recipients ready');
+
+  // 1b. Replying to array visibility in a pure local topic hides the UI bar, while @ picker, subset send block, and deletion binding stay enforced.
+  nav.run("HU.floor = { thread: 'm_handoff', mid: 'm_handoff' }; HL.topic.text = '';");
+  assert.equal(nav.run('VM.hlComposer().routeHint'), null, 'array visibility floor in pure local topic shows no local-only bar');
+  assert.equal(nav.run("hlMentionItems('').map(m => m.id).join(',')"), 'ann', '@ picker still narrows to subset members');
+  nav.run("HL.topic.text = '@ben\\u2063 out-of-subset in pure local'; __sent.length = 0; __toasts.length = 0;");
+  await nav.run("hlComposerSend(HL.topic, HU.floor, '', []);");
+  assert.equal(nav.run("__sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length"), 0, 'marked recipient outside member-subset blocked pre-send in pure local topic');
+  assert.equal(nav.run('__toasts[0]'), '当前受限范围不包含 Ben');
+  // Deleting a member-subset target while queued in a pure local topic also stops sending and keeps draft.
+  await nav.run(`(async () => {
+    const tSub = mkTopic('t_internal', [{ id: 'm_sub_pure_del', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [], thread: null }]);
+    tSub.text = 'queued subset reply';
+    tSub.draft = { revision: 1, text: 'queued subset reply', replyTo: 'm_sub_pure_del', quote: null, refs: [] };
+    HL.topic = tSub;
+    HU.floor = { thread: 'm_sub_pure_del', mid: 'm_sub_pure_del' };
+    let rel3;
+    const hold3 = new Promise((r) => { rel3 = r; });
+    hlDraftWrite('t_internal', () => hold3);
+    __sent.length = 0;
+    const job3 = hlComposerSend(tSub, HU.floor, '', []);
+    hlMsgRemoved({ id: 'm_sub_pure_del', topicId: 't_internal' });
+    rel3();
+    await job3;
+    globalThis.__pureSubDelPosts = __sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length;
+    globalThis.__pureSubDelDraft = tSub.text;
+    HL.topic = mkTopic('t_internal', [
+      { id: 'm_polluted', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'polluted receipt', parts: [] },
+      { id: 'm_handoff', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [] },
+      { id: 'm_removed_local', seq: 3, from: { kind: 'member', id: 'mem_deleted_local' }, to: ['owner'], content: 'old local agent', parts: [] },
+      { id: 'm_revoked_ext', seq: 4, from: { kind: 'member', id: 'share:bob/member/m1' }, to: ['owner'], content: 'old external visitor', parts: [] },
+    ]);
+  })()`);
+  assert.equal(nav.run('__pureSubDelPosts'), 0, 'deleted member-subset target in pure local topic stops sending');
+  assert.equal(nav.run('__pureSubDelDraft'), 'queued subset reply');
+
+  // 1c. Replying to a deleted local member does NOT trigger outside/local-only bar; a real historical external URI still does.
+  nav.run("HU.floor = { thread: 'm_removed_local', mid: 'm_removed_local' }; HL.topic.text = '';");
+  assert.equal(nav.run('VM.hlComposer().routeHint'), null, 'deleted local member must not be misclassified as outside');
+  nav.run("HU.floor = { thread: 'm_revoked_ext', mid: 'm_revoked_ext' }; HL.topic.text = '';");
+  const revokedHint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.ok(revokedHint, 'historical external URI author still triggers unavailable routing hint');
+  assert.equal(revokedHint.unavailable, 'share:bob/member/m1');
+
+  // 1d. Offline topic with topic.visibility==='local' (plugin temporarily disabled) retains local-only hint.
+  nav.run("HU.floor = null; HL.topic = mkTopic('t_offline_local', []);");
+  const offlineHint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.equal(offlineHint.visibility, 'local');
+  assert.equal(offlineHint.visLabel, '仅本机');
+  assert.equal(offlineHint.canToggle, false);
 
   // 2. Cat group (fix(@friend), visibility: 'local'):
   nav.run("HL.topic = mkTopic('t_group', [{ id: 'm_ann_pub', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], content: 'hi group', parts: [] }]);");
@@ -28541,7 +28719,7 @@ test('composer live routing hint, bare-@ guard, one-click local toggle, and loca
   assert.equal(hint.pressed, true);
   assert.equal(hint.visTone, 'info');
   await nav.run("__sent.length = 0; hlComposerSend(HL.topic, null, '', []);");
-  const sentPost = JSON.parse(nav.run("JSON.stringify(__sent.find((x) => x[0] === 'POST'))") as string);
+  const sentPost = JSON.parse(nav.run("JSON.stringify(__sent.find((x) => x[0] === 'POST' && x[1].endsWith('/messages')))") as string);
   assert.equal(sentPost[1], '/api/topics/t_share/messages');
   assert.equal(sentPost[2].visibility, 'local');
   assert.equal(nav.run('HU.composeLocal'), false, 'toggle resets after sending');
@@ -28570,6 +28748,26 @@ test('composer live routing hint, bare-@ guard, one-click local toggle, and loca
   nav.run("hlComposerSend(HL.topic, HU.floor, '', []);");
   assert.equal(nav.run('__sent.length'), 0, 'blocked before posting to host');
   assert.match(String(nav.run('__toasts[0]')), /Friend/);
+
+  // 4b. Member-subset (string[]) floor in an external topic distinguishes restricted scope from 'local' (no '仅本机' / no '外部成员 Ben').
+  nav.run("HL.topic = mkTopic('t_group', [{ id: 'm_sub', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset head', parts: [] }]);");
+  nav.run("HU.floor = { thread: 'm_sub', mid: 'm_sub' }; HL.topic.text = '';");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.equal(hint.locked, true);
+  assert.equal(hint.listScoped, true);
+  assert.equal(hint.visibility, 'restricted');
+  assert.equal(hint.local, false);
+  assert.equal(hint.visLabel, '仅指定成员');
+  assert.match(hint.visTip, /仅 Me、Ann 可见/);
+  assert.doesNotMatch(hint.visTip, /仅本机/);
+  nav.run("HL.topic.text = '@ben\\u2063 out-of-subset'; __sent.length = 0; __toasts.length = 0;");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.blockedExternal, ['Ben']);
+  assert.equal(hint.toLabel, '当前受限范围不包含 Ben');
+  assert.doesNotMatch(hint.toLabel, /外部成员/);
+  nav.run("hlComposerSend(HL.topic, HU.floor, '', []);");
+  assert.equal(nav.run('__sent.length'), 0, 'local member outside subset blocked before posting');
+  assert.equal(nav.run('__toasts[0]'), '当前受限范围不包含 Ben');
 
   // 5. Recent external topic follows host recentContacts (even past a 50-message page), live channel.recent pushes, and resync.
   nav.run("HU.floor = null; HL.topic = mkTopic('t_recent', []);");

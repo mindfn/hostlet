@@ -128,9 +128,39 @@ function hlFixedMember(topic) { const r = topic && topic.routing; return r && r.
 function hlTopicHasExternal(topicId) {
   return !!topicId && HL_RECIPIENTS.ready(topicId) && HL_RECIPIENTS.list(topicId).some(function (m) { return m.kind === 'external'; });
 }
+function hlTopicHasLocalScope(topicId) {
+  return !!topicId && (hlTopicHasExternal(topicId) || hlTopic(topicId)?.visibility === 'local');
+}
+function hlIsExternalMember(id, topicId) {
+  if (!id || id === HL.owner.id || hlMember(id)) return false;
+  if (id.includes(':')) return true;
+  return !!(topicId && HL_RECIPIENTS.ready(topicId) && HL_RECIPIENTS.get(id, topicId)?.kind === 'external');
+}
 function hlMsgRestricted(m) {
   const v = m?.visibility;
   return v === 'local' || Array.isArray(v);
+}
+function hlMsgListScopeLabel(vis, topicId) {
+  if (!Array.isArray(vis)) return '';
+  const sep = tc('hl.common.sepList');
+  const names = [];
+  const seen = new Set();
+  for (const id of vis) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const who = hlIdentity(id, topicId);
+    names.push(who === HL.owner ? (who.name || tc('hl.common.you')) : (who?.name || tc('hl.common.removedMember')));
+  }
+  if (!names.length) return tc('hl.msg.restrictedScope');
+  return names.length <= 3
+    ? tc('hl.msg.onlyVisibleTo', names.join(sep))
+    : tc('hl.msg.onlyVisibleToCount', names.slice(0, 2).join(sep), names.length);
+}
+function hlMsgVisibilityTag(m, topicId) {
+  const v = m?.visibility;
+  if (v === 'local') return hlTopicHasLocalScope(topicId) ? tc('hl.msg.localOnly') : '';
+  if (Array.isArray(v)) return hlMsgListScopeLabel(v, topicId);
+  return '';
 }
 function hlVisibilityAllowsMember(vis, member) {
   if (!vis || vis === 'all') return true;

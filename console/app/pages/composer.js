@@ -153,15 +153,15 @@ function hlComposerLockedVisibility(t, floor, quote) {
   if (hlMsgRestricted(floorHead)) return floorHead.visibility;
   return null;
 }
-function hlComposerRoutingState(t, floor, quote, rawText) {
+function hlComposerRoutingState(t, floor, quote, rawText, enforce) {
   const topic = t && hlTopic(t.id);
   if (!t || !topic || topic.archivedAt != null || hlTopicViewSpec(t.id)?.composer === false) return null;
-  const hasExternal = hlTopicHasExternal(topic.id);
+  const hasLocalScope = hlTopicHasLocalScope(topic.id);
   const lockedVis = hlComposerLockedVisibility(t, floor, quote);
   const { target, quoted } = hlComposerTargetMessages(t, floor, quote);
   const author = target?.from?.kind === 'member' ? target.from.id : null;
-  const outside = author && author !== HL.owner.id && !hlMember(author);
-  if (!hasExternal && !outside && !lockedVis && topic.visibility !== 'local') return null;
+  const outside = hlIsExternalMember(author, topic.id);
+  if (!hasLocalScope && !outside && !(enforce && lockedVis)) return null;
   const text = rawText !== undefined ? rawText : (t.text || '');
   const availList = hlRecipients(topic.id);
   const availIds = new Set(availList.map(function (m) { return m.id; }));
@@ -215,11 +215,12 @@ function hlComposerRoutingState(t, floor, quote, rawText) {
       }
     }
   }
+  const isListLocked = Array.isArray(lockedVis);
   const blockedIds = lockedVis ? to.filter(function (id) { return !hlVisibilityAllowsMember(lockedVis, hlIdentity(id, topic.id)); }) : [];
   const blockedExternal = blockedIds.map(function (id) { return hlIdentity(id, topic.id)?.name || id; });
   let visibility = 'all', locked = false, canToggle = false;
   if (lockedVis) {
-    visibility = 'local';
+    visibility = isListLocked ? 'restricted' : 'local';
     locked = true;
   } else if (to.some(function (id) { return !hlMember(id); }) || (channel && !to.length)) {
     visibility = 'all';
@@ -234,7 +235,7 @@ function hlComposerRoutingState(t, floor, quote, rawText) {
   const sep = tc('hl.common.sepList');
   const local = visibility === 'local';
   const baseToLabel = blockedExternal.length
-    ? tc('hl.composer.localNoExternal', blockedExternal.join(sep))
+    ? tc(isListLocked ? 'hl.composer.restrictedNoMember' : 'hl.composer.localNoExternal', blockedExternal.join(sep))
     : to.length
       ? tc('hl.composer.routeTo', to.map(function (id) { return hlIdentity(id, topic.id)?.name || id; }).join(sep))
       : channel
@@ -245,24 +246,27 @@ function hlComposerRoutingState(t, floor, quote, rawText) {
   const toLabel = canToggle && !local ? tc('hl.composer.routePublic', baseToLabel) : baseToLabel;
   const visTip = blockedExternal.length
     ? baseToLabel
-    : locked
-      ? tc('hl.composer.visLockedTip')
-      : canToggle
-        ? tc(local ? 'hl.composer.visTogglePublicTip' : 'hl.composer.visToggleLocalTip')
-        : local
-          ? tc('hl.composer.visDefaultLocalTip')
-          : tc('hl.composer.visPublicTip');
+    : isListLocked
+      ? tc('hl.composer.visRestrictedTip', hlMsgListScopeLabel(lockedVis, topic.id))
+      : locked
+        ? tc('hl.composer.visLockedTip')
+        : canToggle
+          ? tc(local ? 'hl.composer.visTogglePublicTip' : 'hl.composer.visToggleLocalTip')
+          : local
+            ? tc('hl.composer.visDefaultLocalTip')
+            : tc('hl.composer.visPublicTip');
   const sig = [
     to.join(','), channel ? 1 : 0, unavailable, blockedIds.join(','),
-    visibility, locked ? 1 : 0, canToggle ? 1 : 0, S.lang || ''
+    visibility, locked ? 1 : 0, canToggle ? 1 : 0,
+    isListLocked ? lockedVis.join(',') : '', S.lang || ''
   ].join('|');
   return {
     to: to, channel: channel, unavailable: unavailable, blockedExternal: blockedExternal,
-    visibility: visibility, local: local, locked: locked, listScoped: Array.isArray(lockedVis), canToggle: canToggle,
+    visibility: visibility, local: local, locked: locked, listScoped: isListLocked, canToggle: canToggle,
     toLabel: toLabel, toTone: blockedExternal.length ? 'danger' : '',
-    icon: canToggle || local ? 'lock' : 'globe',
-    visLabel: tc(canToggle || local ? 'hl.composer.visLocal' : 'hl.composer.visPublic'),
-    visTone: blockedExternal.length ? 'danger' : local ? 'info' : '',
+    icon: canToggle || local || locked ? 'lock' : 'globe',
+    visLabel: tc(isListLocked ? 'hl.composer.visRestricted' : canToggle || local ? 'hl.composer.visLocal' : 'hl.composer.visPublic'),
+    visTone: blockedExternal.length ? 'danger' : (local || locked) ? 'info' : '',
     visTip: visTip,
     visAct: canToggle ? 'hlComposerToggleLocal' : '',
     pressed: canToggle ? local : null,
@@ -455,9 +459,9 @@ function hlComposerSend(t, floor, quote, refs, source) {
   const boundThread = initialFloor?.thread || boundReplyTo;
   const boundQuote = !boundReplyTo && initialQuote ? initialQuote : '';
   const initialTargets = hlComposerTargetMessages(t, initialFloor, initialQuote);
-  const checkHint = hlComposerRoutingState(t, initialFloor, initialQuote, checkContent);
+  const checkHint = hlComposerRoutingState(t, initialFloor, initialQuote, checkContent, true);
   if (checkHint?.blockedExternal?.length) {
-    toast(tc('hl.composer.localNoExternal', checkHint.blockedExternal.join(tc('hl.common.sepList'))));
+    toast(checkHint.toLabel);
     return;
   }
   // Bind any restricted (or not-yet-loaded) reply/quote target at click time so deleting that message while queued or
@@ -505,11 +509,11 @@ function hlComposerSend(t, floor, quote, refs, source) {
           if (files.length) body.attachments = files;
           if (sendFloor) body.replyTo = sendFloor.mid || sendFloor.thread;
           else if (sendQuote) body.quote = sendQuote;
-          const sendHint = hlComposerRoutingState(t, sendFloor, sendQuote, content);
+          const sendHint = hlComposerRoutingState(t, sendFloor, sendQuote, content, true);
           if (sendHint?.blockedExternal?.length) {
             if (scheduled && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
             if (HL.topic === t) shouldLoad = true;
-            toast(tc('hl.composer.localNoExternal', sendHint.blockedExternal.join(tc('hl.common.sepList'))));
+            toast(sendHint.toLabel);
             return;
           }
           if (requestedLocal) {
