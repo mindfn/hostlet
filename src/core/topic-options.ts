@@ -6,6 +6,7 @@ import { array, check, object } from './ops.ts';
 import { configField, validateConfigFields } from './plugins/plugin-manifest.ts';
 
 type Values = Record<string, Setting>;
+const visible = (field: ConfigField) => !field.hidden;
 
 /** Private siblings of the public fields in topic.json. Neither belongs in a tree change. */
 export interface StoredOptions {
@@ -58,6 +59,7 @@ export function makeTopicOptions(host: {
       return {
         ...field, options: extra.options ?? field.options, error: extra.error ?? field.error,
         description: extra.description ?? field.description, readonly: field.readonly || extra.readonly,
+        hidden: field.hidden || extra.hidden,
       };
     });
   };
@@ -98,7 +100,8 @@ export function makeTopicOptions(host: {
           values[key] = structuredClone(value) as Setting;
         }
       }
-      if (!reset) validateBatchEffective({ fields }, existing, {}, updates);
+      // An absent control cannot be required or activate requiredWhen through a stored value.
+      if (!reset) validateBatchEffective({ fields: fields.filter(visible) }, existing, {}, updates);
       if (Object.keys(values).length) next.options[plugin] = values;
       else delete next.options[plugin];
       next.optionVersions[plugin] = version + 1;
@@ -138,7 +141,7 @@ export function makeTopicOptions(host: {
     return [...groups].flatMap(([plugin, group]) => {
       if (!applies(plugin, group, topic)) return [];
       const values = valuesOf(topic.id, plugin);
-      const fields = fieldsFor(plugin, group, topic).filter((f) => !f.hidden).map((field) => ({
+      const fields = fieldsFor(plugin, group, topic).filter(visible).map((field) => ({
         ...localizedField(field, language), value: values[field.key] ?? field.default ?? null,
       }));
       return fields.length ? [{

@@ -45,6 +45,7 @@
 
 插件启动时用 `ext.topicOptions({ title?, fields, when?, resolve? })` 注册一组普通 `ConfigField`。宿主从调用上下文取得插件身份，默认沿用 `topics.pluginEnabled`。后端 `when(topic)` 可进一步限定适用范围。`resolve(topic, values)` 按目标主题草稿和已存值返回各键的动态选项、说明、禁用原因或只读状态。有解析函数时，下拉框可只提供动态选项。记录列表整项保存，权限声明在外层字段。控制台、HTTP 与成员写入共用后端判定。插件无需添加前端或路由。复杂非表单面板仍使用 `topic.config.sections`。— Vela (@astra)
 
+- `resolve` 还可为顶层字段返回 `hidden: true`。动态显隐和只读只能收紧静态声明。隐藏项和空组不进表单，机主与成员不能写入或清空隐藏项。批量必填和 `requiredWhen` 只看可见字段。隐藏保留已存值，所属插件仍可按版本读写。刷新时移除同版本下消失的字段草稿，保留仍可见的改动。已编辑的组消失或版本变化时，控制台隐藏整个冲突组，重新载入冲突项后才能保存。— Vela (@astra)
 - 设置弹窗按需调用 `POST /api/topics/:id/options` 取得本机表单，基础项和选项共用草稿。取消不写。保存只把改过的选项作为 `options[pluginId][key]` 连同 `optionVersions[pluginId]` 放进同一次 `PATCH /api/topics/:id`。省略保留，单键 `null` 删除。按更新后的主题校验，整笔通过才原子替换 `topic.json`。成员写入或清除 `ownerOnly` 字段返回 403，过期版本返回 409。
 - 注册返回的句柄以插件身份访问自己的配置。`read(topicId)` 返回 `{ values, version }`，`patch(topicId, updates, version)` 条件写入，`refresh(topicId)` 通知打开的表单重新解析。业务校验和审批归插件。重置空键也递增版本。归档或回收期间只允许插件清理失效值。
 - 选项与分组版本随主题保存，单独更新也会通知 `topic.updated`。公开的 `Topic`、列表、推送和树撤销记录均不含两者。停用或卸载撤回声明并保留值，永久删除随主题清理。

@@ -28921,6 +28921,74 @@ test('topic settings guard edited drafts, not controls added by option previews 
   assert.equal(nav.run('CF_STATES.has(group)'), false, 'discard clears the group draft');
 });
 
+test('topic options drop hidden edits, keep visible ones and never remount a withdrawn group during a conflict', async () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js');
+  nav.run(`
+    fixtureTopics([{id:'top_a',title:'A',tags:[]}]);
+    HL.topic = {id:'top_a',messages:[],live:{}};
+    HL_TOPIC_CATALOG = new Set(['top_a']);
+    HL_TOPIC_CAPS.load = async () => [];
+    const common = {key:'common',kind:'number',value:1};
+    const extra = {key:'extra',kind:'number',value:2};
+    const map = {key:'pairs', kind:'map', value:{}};
+    let fields = [common, extra, map], version = 0, saved;
+    hlFetch = async () => fields.length ? [{plugin:'sample',title:'Options',version,fields}] : [];
+    hlPatch = async (id, body) => { saved = body; };
+    A.hlTopicSet({id:'top_a'});
+    const refresh = () => hlTsOptionsRead(HU.topicSet);
+    const rows = () => VM.hlTopicSet().optionGroups.flatMap(g => g.form.rows.map(r => r.value));
+    const scope = 'topic-edit:top_a:sample';
+    const edit = (key, value) => pcfSet(CF_STATES.get(scope), key, value);
+  `);
+  await nav.run('refresh()');
+  nav.run(`
+    rows();
+    edit('extra','4');
+    const state = CF_STATES.get(scope);
+    pcfMapRowsMut(state, 'pairs').push({k:'key',v:'value'});
+    state.errors = { common:'keep', extra:'drop', 'extra#0#sub':'drop' };
+  `);
+  await nav.run('fields = [common]; refresh()');
+  assert.equal(nav.run('cfDirty(scope)'), false, 'dirty check works before the next render');
+  assert.equal(nav.run("state.mapRows.has('pairs')"), false);
+  assert.equal(nav.run('Object.keys(state.errors).join()'), 'common');
+  await nav.run('fields = [common,extra]; refresh()');
+  assert.equal(nav.run('rows().join()'), '1,2', 'showing a field again uses the saved value');
+  nav.run("edit('common','3'); edit('extra','5')");
+  await nav.run('fields = [common]; refresh()');
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(saved.options)') as string), { sample: { common: 3 } });
+  assert.equal(nav.run('rows().join()'), '3');
+  await nav.run('version++; fields = [extra]; refresh()');
+  assert.equal(nav.run('rows().length'), 0, 'no draft is displayed with the new binding');
+  await nav.run('refresh()');
+  assert.equal(nav.run('rows().length'), 0);
+  assert.throws(() => nav.run('S.dialog.on()'));
+  await nav.run('fields = []; refresh()');
+  assert.equal(nav.run('VM.hlTopicSet().optionGroups.length'), 0);
+  assert.equal(nav.run('VM.hlTopicSet().optionsChanged'), true);
+  nav.run("HU.topicSet.tab = 'caps'; dialogSubmit()");
+  assert.equal(nav.run('HU.topicSet.tab'), 'basic');
+  assert.ok(nav.run('S.dialog.error'));
+  nav.run("const read = hlFetch; hlFetch = async () => { throw Error('offline') }; hlFail = () => {}");
+  await nav.run('A.hlTsReload()');
+  assert.equal(nav.run('VM.hlTopicSet().optionsChanged && cfDirty(scope)'), true, 'reload failed, draft still protected');
+  nav.run('hlFetch = read');
+  await nav.run('A.hlTsReload()');
+  assert.equal(nav.run('S.dialog.error'), '');
+  assert.equal(nav.run('VM.hlTopicSet().optionsChanged'), false);
+  assert.equal(nav.run('CF_STATES.has(scope)'), false);
+  await nav.run('fields = [common]; refresh()');
+  nav.run("rows(); edit('common','9')");
+  await nav.run('fields = []; refresh()');
+  await nav.run('fields = [common]; refresh()');
+  assert.equal(nav.run('rows().length'), 0, 'returning to the same version still needs a reload');
+  assert.throws(() => nav.run('S.dialog.on()'));
+  nav.run("DIRTY.find(d => d.form === 'hlTopicSet').drop()");
+  assert.equal(nav.run('CF_STATES.has(scope)'), false, 'discard also releases the absent group');
+});
+
 test('topic options use the sidebar target, keep pending choices and block a stale group until reloaded', async () => {
   const nav = consoleNav(true);
   nav.load('app/config-form.js');
@@ -28974,6 +29042,7 @@ test('topic options use the sidebar target, keep pending choices and block a sta
   assert.equal(nav.run('calls.at(-1)[2].title'), 'Draft title');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls.at(-1)[2].tags)') as string), ['red','blue']);
   assert.equal(nav.run('VM.hlTopicSet().optionsChanged'), true);
+  assert.equal(nav.run('VM.hlTopicSet().optionGroups.length'), 0);
   assert.throws(() => nav.run('S.dialog.on()'));
   await nav.run('A.hlTsReload()');
   assert.equal(nav.run('VM.hlTopicSet().optionsChanged'), false);

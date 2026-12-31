@@ -79,6 +79,56 @@ test('topic options resolve a draft and commit once without leaking into the pub
   assert.equal(t.topics.get(id)?.title, 'Before');
 });
 
+test('topic options use the same visible fields for previews, user writes and required checks', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const { id, dir } = t.topics.create({ title: 'Options' });
+  const member = t.members.save({ name: 'One', handle: 'one', adapter: 'echo' });
+  const entry = t.host.runtime.get('entry');
+  const { access } = topicOwnership(t.topics).declareOptions('sample', {
+    fields: [
+      { key: 'common', kind: 'string' },
+      { key: 'extra', kind: 'boolean', required: true },
+      { key: 'reason', kind: 'string', requiredWhen: { key: 'extra', value: true } },
+      { key: 'internal', kind: 'string', hidden: true },
+    ],
+    resolve: topic => ({
+      common: { hidden: topic.tags.includes('off') },
+      extra: { hidden: !topic.tags.includes('extended') },
+      reason: { hidden: topic.tags.includes('off') },
+      internal: { hidden: false },
+    }),
+  });
+  const preview = async (tags: string[]) => {
+    const groups = await entry.invoke('topics.options', { id, tags }) as { fields: { key: string }[] }[];
+    return groups.map(group => group.fields.map(field => field.key));
+  };
+  const edit = (values: object, version: number, tags: string[] = []) =>
+    ({ id, tags, options: { sample: values }, optionVersions: { sample: version } });
+  assert.deepEqual(await preview([]), [['common', 'reason']]);
+  assert.deepEqual(await preview(['extended']), [['common', 'extra', 'reason']]);
+  assert.deepEqual(await preview(['off']), []);
+  await entry.invoke('topics.update', edit({ common: 'A' }, 0));
+  await assert.rejects(entry.invoke('topics.update', edit({ common: 'B' }, 1, ['extended'])), /extra 必填/);
+  await assert.rejects(entry.invoke('topics.update', edit({ extra: true }, 1, ['extended'])), /reason 必填/);
+  await entry.invoke('topics.update', edit({ extra: true, reason: 'yes' }, 1, ['extended']));
+  const disk = () => readFileSync(join(dir, 'topic.json'), 'utf8');
+  const before = disk();
+  for (const caller of [undefined, { member, topicId: id }]) {
+    for (const hidden of [{ extra: false }, { extra: null }, { internal: 'unhide' }]) {
+      await assert.rejects(entry.invoke('topics.update', edit({ common: 'B', ...hidden }, 2), caller), { status: 400 });
+    }
+  }
+  assert.equal(disk(), before, 'a hidden write rejects the whole edit including the tag change');
+  await entry.invoke('topics.update', edit({ reason: null }, 2));
+  assert.deepEqual(access.read(id), { values: { common: 'A', extra: true }, version: 3 });
+  access.patch(id, { common: 'B', extra: null }, 3);
+  access.patch(id, { extra: true }, 4);
+  access.patch(id, { extra: null }, 5);
+  assert.deepEqual(access.read(id), { values: { common: 'B' }, version: 6 });
+  assert.throws(() => access.patch(id, { extra: null }, 5), { status: 409 });
+});
+
 test('group isolation, withdrawal, trash cleanup and persisted invalidation of stale drafts', async (suite) => {
   const t = await testHost();
   suite.after(() => t.close());

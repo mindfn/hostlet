@@ -72,7 +72,8 @@ export interface TopicOptionGroup {
   title?: LocalizedText;
   fields: ConfigField[];
   when?(topic: Readonly<Topic>): boolean;
-  resolve?(topic: Readonly<Topic>, values: Readonly<Record<string, Setting>>): Record<string, Pick<ConfigField, 'options' | 'description' | 'error' | 'readonly'>>;
+  /** Top-level fields can become hidden or read-only, but static restrictions cannot be lifted. */
+  resolve?(topic: Readonly<Topic>, values: Readonly<Record<string, Setting>>): Record<string, Pick<ConfigField, 'options' | 'description' | 'error' | 'readonly' | 'hidden'>>;
 }
 
 export interface TopicOptions {

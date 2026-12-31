@@ -121,7 +121,7 @@ function hlTsDraft(s) {
 }
 /* The dialog can edit another topic from the sidebar. Its own draft and request generation
    identify the result, even if that same topic has since been reopened. */
-function hlTsOptionsRead(s) {
+function hlTsOptionsRead(s, reload) {
   if (!s || S.dialog?.kind !== 'hlTopicSet' || HU.topicSet !== s || !hlTopic(s.id)) return;
   const request = ++s.request;
   const current = function () { return s === HU.topicSet && s.request === request && S.dialog?.kind === 'hlTopicSet'; };
@@ -134,19 +134,21 @@ function hlTsOptionsRead(s) {
       const key = 'topic-edit:' + s.id + ':' + group.plugin;
       return Object.assign({}, group, { scope: key, stateKey: key, commitMode: 'external', strictChoices: true });
     });
-    const conflicts = [];
+    // Keep conflicts until an explicit reload, even if the group disappears across several previews.
+    if (reload) {
+      s.conflicts.forEach(cfReset);
+      S.dialog.error = '';
+    }
+    const conflicts = reload ? [] : s.conflicts.slice();
     s.groups.forEach(function (old) {
-      const index = next.findIndex(function (one) { return one.plugin === old.plugin; });
-      if (index >= 0 && next[index].version === old.version) return;
-      if (!cfDirty(old.stateKey)) { cfReset(old.stateKey); return; }
-      // Never silently rebase a dirty form on a new authorization or discard its version.
-      conflicts.push(old.stateKey);
-      if (index >= 0) next[index] = old;
-      else next.push(old);
+      const group = next.find(function (one) { return one.plugin === old.plugin; });
+      if (group && group.version === old.version) return cfRetainFields(group);
+      if (cfDirty(old.stateKey)) conflicts.push(old.stateKey);
+      else cfReset(old.stateKey);
     });
     hlTsKeep();
     s.conflicts = conflicts;
-    s.groups = next;
+    s.groups = next.filter(function (group) { return !conflicts.includes(group.stateKey); });
     s.optionsError = '';
     render(true);
   }).catch(function (error) {
@@ -158,8 +160,7 @@ function hlTsOptionsRead(s) {
 A.hlTsReload = function () {
   const s = hlTsKeep();
   if (!s) return;
-  s.conflicts.forEach(cfReset);
-  return hlTsOptionsRead(s);
+  return hlTsOptionsRead(s, true);
 };
 // A push can repaint the dialog before blur. Keep raw text locally and resolve choices on change.
 INPUTS.hlTsBasic = hlTsKeep;
@@ -229,15 +230,19 @@ function hlTsKeep() {
 function hlTsBasicValues(s) {
   return JSON.stringify([s.title, s.parentId, s.tags, s.members, s.routingMode === 'fix' ? s.routingTarget : null, s.visibility]);
 }
+function hlTsResetForms() {
+  for (const group of HU.topicSet?.groups || []) cfReset(group.stateKey);
+  for (const key of HU.topicSet?.conflicts || []) cfReset(key);
+}
 FORMS.hlTopicSet = dialogSubmit;
 formDraft('hlTopicSet', {
   dirty: function () {
     const s = HU.topicSet;
-    return S.dialog?.form === 'hlTopicSet' && !!s && (hlTsBasicValues(s) !== s.original ||
+    return S.dialog?.form === 'hlTopicSet' && !!s && (hlTsBasicValues(s) !== s.original || s.conflicts.length > 0 ||
       s.groups.some(function (group) { return cfDirty(group.stateKey); }));
   },
   drop: function () {
-    HU.topicSet?.groups.forEach(function (group) { cfReset(group.stateKey); });
+    hlTsResetForms();
     HU.topicSet = null;
   }
 });
@@ -252,7 +257,7 @@ A.hlTopicSet = function (d) {
   const cachedCaps = isOpen ? hlTopicCaps(id) : null;
   const members = (t.members || []).slice();
   const initialFix = t.routing?.mode === 'fix' && hlTsTargetFits(id, t.routing.target, members);
-  if (HU.topicSet?.groups?.length) cfResetPrefix('topic-edit:');
+  hlTsResetForms();
   HU.topicSet = {
     groups: [], request: 0, conflicts: [],
     id: id, tab: d && d.tab === 'caps' ? 'caps' : 'basic', title: t.title, parentId: t.parentId || '', tags: t.tags.join(' '),
@@ -267,7 +272,10 @@ A.hlTopicSet = function (d) {
     const s = hlTsKeep(), title = s.title.trim();
     if (!title) { s.tab = 'basic'; render(true); return false; }
     const patch = hlTsDraft(s);
-    if (s.conflicts.length) throw new Error(tc('hl.topicSet.changed'));
+    if (s.conflicts.length) {
+      s.tab = 'basic';
+      throw new Error(tc('hl.topicSet.changed'));
+    }
     s.groups.forEach(function (group) {
       const updates = cfChanges(group);
       if (!Object.keys(updates).length) return;

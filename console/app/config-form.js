@@ -73,6 +73,20 @@ function pcfDirty(name) {
   return !!state && Object.keys(pcfUpdates(state)).length > 0;
 }
 function pcfReset(name) { if (CF_STATES.delete(name)) cfTouch(); }
+// A new external schema can arrive before the form renders again. Retire only removed fields.
+function cfRetainFields(group) {
+  const state = CF_STATES.get(group.stateKey);
+  if (!state) return;
+  const keys = new Set(group.fields.map(function (field) { return field.key; }));
+  for (const key of state.fields.keys()) {
+    if (keys.has(key)) continue;
+    delete state.draft[key];
+    state.mapRows.delete(key);
+  }
+  for (const path of Object.keys(state.errors)) {
+    if (!keys.has(path.split('#')[0])) delete state.errors[path];
+  }
+}
 function pcfResetPrefix(prefix) {
   let dropped = false;
   CF_STATES.forEach(function (_state, key) { if (key.startsWith(prefix)) { CF_STATES.delete(key); dropped = true; } });
