@@ -470,17 +470,26 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       title: floorExcerpt(head.deletedAt === undefined ? head : undefined),
     };
   };
-  const requireSourceFloor = (source: Topic, id: string) => {
-    const head = messages.stored(id);
+  const requireSourceFloor = (source: Topic, id: string, sender: string) => {
+    const head = messages.forMember(sender).get(id);
     if (head?.topicId !== source.id || head.thread !== null) throw new HttpError(400, `来源主题里没有这栋楼：${id}`);
+    return head.visibility;
   };
   /** Where in the source topic it is told that something was sent on: in the floor it came from, or in a new one that points back to it. */
-  const receiptPlace = (opensFloor: boolean, fromThread: string | undefined, live: RunningTurn | undefined) => ({
-    thread: opensFloor ? undefined : fromThread ?? live?.thread, sourceFloor: opensFloor ? live?.thread : undefined,
-  });
+  const receiptPlace = (topic: Topic, { replyTo, fromThread }: Pick<SendInput, 'replyTo' | 'fromThread'>,
+    live: RunningTurn | undefined, scope: Message['visibility'], sourceFloorScope: Message['visibility']) => {
+    const opensFloor = replyTo === undefined && fromThread === undefined;
+    const thread = opensFloor ? undefined : fromThread ?? live?.thread;
+    const liveScope = live && kernel.visibilityOf(live);
+    const floorScope = thread && fromThread === undefined ? messages.storedRouting(thread)?.visibility : sourceFloorScope;
+    const visibility = narrowVisibility([scope, liveScope, floorScope], members.isLocal);
+    const current = live && sameVisibility(visibility, liveScope) ? live : undefined;
+    const carrier = !opensFloor && current?.messageId && thread === current.thread ? current : undefined;
+    return { topic, thread, sourceFloor: opensFloor ? live?.thread : undefined, visibility, current, carrier };
+  };
   /** Tell it on the running turn's reply when it goes with that, or as a message of its own, also when that turn is over by now. */
   const leaveReceipt = ({ topic, receiptId, thread, sourceFloor, from, visibility, current, carrier }: ReturnType<typeof receiptPlace> & {
-    topic: Topic; receiptId: string; from: Sender; visibility: Message['visibility']; current?: RunningTurn; carrier?: RunningTurn;
+    receiptId: string; from: Sender;
   }, ref: Extract<Part, { type: 'reference' }>) => {
     if (carrier && kernel.reviseReply(carrier.topicId, carrier.memberId, carrier.turnId, (parts) => [...parts, ref])) return;
     const parts: Part[] = [ref];
@@ -997,7 +1006,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     }
     const incoming = plugin && sender?.needsHandling === true;
     const { agent, source, live } = outgoingTurn(from, fromTopic, topicId);
-    if (source && fromThread !== undefined) requireSourceFloor(source, fromThread);
+    const sourceFloorScope = source && fromThread !== undefined ? requireSourceFloor(source, fromThread, from.id) : undefined;
     const sameTopicSourceRef = !source && fromThread !== undefined ? sourceFloorRef(topicId, fromThread, parts, true) : undefined;
     const liveScope = live ? kernel.visibilityOf(live) : undefined;
     const answered = returning?.source ?? (replyTo === undefined ? undefined
@@ -1021,10 +1030,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (localFloor && requested !== undefined && (visibleTo(requested) || (Array.isArray(requested) && !requested.every(members.isLocal)))) {
       throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
     }
-    const boundaryScope = (source || plugin) && !visibleTo(boundary?.visibility) ? boundary?.visibility : undefined;
-    let scoped = from.kind === 'system' && answered
-      ? narrowVisibility([audience, answered.visibility, floorScope], members.isLocal)
-      : boundaryScope !== undefined ? narrowVisibility([boundaryScope, audience], members.isLocal) : audience;
+    let scoped = (source || from.kind === 'system') && answered
+      ? narrowVisibility([audience, answered.visibility, source ? boundary?.visibility : floorScope], members.isLocal)
+      : plugin && !visibleTo(boundary?.visibility) ? narrowVisibility([boundary?.visibility, audience], members.isLocal) : audience;
     // A local floor stays local: nothing said on it may be public or reach an external member.
     if (localFloor) {
       if (visibleTo(scoped)) throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
@@ -1068,6 +1076,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     }
     // A relay may quote several sources. The forward and its receipt must stay inside every audience,
     // including the originating turn. A depth rejection above already records these bounds on its own fact.
+    let inherited = scoped;
     if (input.sourceIds?.length) {
       const history = messages.forMember(from.id);
       const scopes = input.sourceIds.map((id) => {
@@ -1075,7 +1084,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         if (!source || m?.topicId !== source.id) throw new HttpError(404, '来源主题里找不到这条消息');
         return m.visibility;
       });
-      visibility = narrowVisibility([visibility, liveScope, ...scopes], members.isLocal);
+      inherited = narrowVisibility([scoped, liveScope, ...scopes], members.isLocal);
+      visibility = narrowVisibility([visibility, inherited], members.isLocal);
       if (to.some((id) => !visibleTo(visibility, id, members.isLocal)))
         throw new HttpError(409, '转发目标不可见来源消息');
     }
@@ -1085,15 +1095,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const called = stripMentionMarks(line.replace(/^(?:@[^\s\u2063]+\u2063\s*)+/, '')).slice(0, 40);
       if (called) topicOwnership(topics).autoTitle(topicId, called);
     }
-    const current = live && sameVisibility(visibility, liveScope) ? live : undefined;
-    // A new cross-topic task (omitting replyTo without an explicit fromThread) opens its own main-line floor in the
-    // source topic and links back to the originating floor; replying to a destination message keeps the receipt on the
-    // running turn's reply.
-    const opensSourceFloor = Boolean(source && replyTo === undefined && fromThread === undefined);
-    const carrier = !opensSourceFloor && current && current.messageId && (fromThread === undefined || fromThread === current.thread) ? current : undefined;
-    const relay = source && {
-      topic: source, receiptId: carrier?.messageId || newId('msg'), ...receiptPlace(opensSourceFloor, fromThread, live),
-    };
+    const current = !source && live && sameVisibility(visibility, liveScope) ? live : undefined;
+    // Only the destination's *default* is specific to that topic. An actual restriction on a
+    // reply, a forwarded original or the sending turn still protects both ends.
+    let receiptScope = visibility;
+    if (source && !elsewhere(source.id) && requested === undefined && visibleTo(inherited)) {
+      receiptScope = startingVisibility(source, from.id, explicitTo, inherited);
+      // Even a read-only visitor must not see a summary of a local delivery.
+      if (visibility === 'local' && visibleTo(receiptScope) && !members.onlyLocalParticipants(source.id)) receiptScope = 'local';
+    }
+    const place = source && receiptPlace(source, input, live, receiptScope, sourceFloorScope);
+    const relay = place && { ...place, receiptId: place.carrier?.messageId || newId('msg') };
     const canClaimLocal = !live || Boolean(live.messageId);
     const settleUnread = !!(agent && canClaimLocal && !relay && !quote && replyTo && answered && sameVisibility(answered.visibility, visibility)
       && isUnreadAddressed.get(topicId, from.id, replyTo) !== undefined);
@@ -1109,7 +1121,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (input.gather) waits.register(published);
       if (claim) waits.recordClaim(published);
       recordChange?.(published);
-      if (current && !relay) kernel.recordIndependentPost(current, published, 'post');
+      if (current) kernel.recordIndependentPost(current, published, 'post');
       if (current && claim) kernel.recordIndependentClaim(current, claim);
     };
     const written: string[] = [];
@@ -1140,7 +1152,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       throw error;
     }
     if (relay && !elsewhere(relay.topic.id)) {
-      leaveReceipt({ ...relay, from, visibility, current, carrier }, {
+      leaveReceipt({ ...relay, from }, {
         type: 'reference', dir: 'out', address: address.message(topicId, message.id), title: topic.title,
         recipients: to.map((id) => rows.find((p) => p.id === id)?.name ?? id), summary: relayBrief(content, summary),
       });
@@ -1212,10 +1224,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (sourceIds?.length) throw new ArgsError('不能把消息转发到另一台机器上的主题，请把要说的写进正文');
       if (Array.isArray(visibility) || visibility === 'local') throw new HttpError(409, '这一轮的内容只给部分人看，不能发到另一台机器上');
     }
-    if (source && !elsewhere(source.id) && fromThread !== undefined) requireSourceFloor(source, fromThread);
-    const opensSourceFloor = Boolean(source && replyTo === undefined && fromThread === undefined);
-    const carrier = !opensSourceFloor && live && live.messageId && (fromThread === undefined || fromThread === live.thread) ? live : undefined;
-    const place = receiptPlace(opensSourceFloor, fromThread, live);
+    const sourceFloorScope = away && source && !elsewhere(source.id) && fromThread !== undefined ? requireSourceFloor(source, fromThread, from) : undefined;
+    const place = away && source && receiptPlace(source, { replyTo, fromThread }, live, visibility, sourceFloorScope);
     const rows = members.participants(topicId);
     let sendTargets: string[] | undefined = targets;
     if (away) {
@@ -1257,12 +1267,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       : { targets: resultTargets, waiting: true, remote: true };
     if (!source) {
       if (live) kernel.recordIndependentPost(live, { id: validMessage?.id ?? '', replyTo: replyTo ?? null }, 'post');
-    } else if (!elsewhere(source.id)) {
+    } else if (place && !elsewhere(source.id)) {
       // It has arrived over there. Whatever became of the source topic meanwhile, saying that it failed would have it sent twice.
       try {
         const now = topics.get(source.id);
         if (!now || now.deletedAt !== null || now.archivedAt !== null) throw new Error('来源主题已归档或删除');
-        leaveReceipt({ topic: now, receiptId: newId('msg'), ...place, from: sender, visibility, current: live, carrier }, {
+        leaveReceipt({ ...place, topic: now, receiptId: newId('msg'), from: sender }, {
           type: 'reference', dir: 'out', address: validMessage ? address.message(topicId, validMessage.id) : address.topic(topicId), title: topic.title,
           recipients: (validMessage ? resultTargets : (sendTargets ?? [])).map((id) => members.get(id)?.name ?? rows.find((p) => p.id === id)?.name ?? id), summary: relayBrief(words, summary),
         });

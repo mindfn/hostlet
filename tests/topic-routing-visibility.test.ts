@@ -420,6 +420,142 @@ test('post_to_topic: a new floor names its recipients, a reply goes back to who 
   assert.deepEqual(t.messages.page(there.id).at(-1)!.to, [bob.id]);
 });
 
+test('cross-topic receipts do not copy the destination default into an ordinary source floor', async (suite) => {
+  const { t, topic, ann, friend } = await room();
+  suite.after(() => t.close());
+  t.a2a.hold(true);
+  const here = t.topics.create({ title: 'Ordinary' });
+  const origin = t.messages.publish({ topicId: here.id, from: owner, content: 'work' });
+  const relay = (extra: { fromThread?: string; messageIds?: string[] } = {}) => t.host.runtime.get('entry').invoke('channel.relay', {
+    topicId: topic.id, targets: [owner.id], content: 'new work', ...extra,
+  }, { member: ann, topicId: here.id });
+  await relay();
+  const task = t.messages.forMember(owner.id).page(topic.id).at(-1)!;
+  const receipt = t.messages.forMember(owner.id).page(here.id).at(-1)!;
+  assert.equal(task.visibility, 'local');
+  assert.equal(t.messages.forMember(friend.id).get(task.id), undefined);
+  assert.equal(receipt.visibility, undefined);
+  assert.equal(receipt.thread, null);
+  assert.ok(task.parts.some((p) => p.type === 'reference' && p.address === `chat-${here.id}/${receipt.id}`));
+  assert.equal(t.a2a.send({ topicId: here.id, from: owner, replyTo: receipt.id, content: 'follow up', targets: [] }).message.visibility, undefined);
+
+  await relay({ fromThread: origin.id, messageIds: [origin.id] });
+  const placed = t.messages.forMember(owner.id).page(here.id).at(-1)!;
+  assert.equal(placed.thread, origin.id);
+  assert.equal(placed.visibility, undefined);
+  assert.equal(t.messages.forMember(owner.id).page(topic.id).at(-1)!.visibility, 'local');
+});
+
+test('cross-topic receipts respect the source floor, offline local setting and read-only external participants', async (suite) => {
+  const { t, topic, ann } = await room();
+  suite.after(() => t.close());
+  t.a2a.hold(true);
+  const here = t.topics.create({ title: 'Here' });
+  const plain = t.topics.create({ title: 'Plain' });
+  const post = async (topicId: string, fromThread?: string) => {
+    await t.a2a.post({ topicId, fromTopic: here.id, from: ann.id, targets: [owner.id], content: 'work', fromThread });
+    return t.messages.forMember(owner.id).page(here.id).at(-1)!;
+  };
+  const restricted = [owner.id, ann.id];
+  const hiddenFloor = t.messages.publish({ topicId: here.id, from: owner, content: 'owner only', visibility: [owner.id] });
+  const before = [here.id, plain.id].map((id) => t.messages.lastSeq(id));
+  await assert.rejects(post(plain.id, hiddenFloor.id), /来源主题里没有这栋楼/);
+  assert.deepEqual([here.id, plain.id].map((id) => t.messages.lastSeq(id)), before);
+  for (const visibility of ['local', restricted] as const) {
+    const head = t.messages.publish({ topicId: here.id, from: owner, content: 'floor', visibility });
+    const receipt = await post(plain.id, head.id);
+    assert.equal(receipt.thread, head.id);
+    assert.deepEqual(receipt.visibility, visibility);
+  }
+  t.topics.update(here.id, { visibility: 'local' });
+  assert.equal((await post(topic.id)).visibility, 'local');
+  assert.equal((await post(plain.id)).visibility, 'local', 'local-only handoffs follow the source default here');
+  assert.equal(t.messages.forMember(owner.id).page(plain.id).at(-1)!.visibility, undefined);
+  t.topics.update(here.id, { visibility: 'all' });
+  const visitor = { kind: 'external' as const, name: 'Guest', id: 'adapter-plain:guest', canReceive: false };
+  let available = true;
+  t.members.registerChannel(t.pluginContext, {
+    members(id) {
+      if (id !== here.id) return [];
+      if (!available) throw new Error('roster unavailable');
+      return [visitor];
+    },
+    async invoke() {},
+  });
+  const hidden = await post(topic.id);
+  assert.equal(hidden.visibility, 'local');
+  assert.equal(t.messages.forMember(visitor.id).get(hidden.id), undefined);
+  assert.equal((await post(plain.id)).visibility, undefined);
+  available = false;
+  assert.equal((await post(topic.id)).visibility, 'local', 'a partial roster cannot prove the room is private');
+});
+
+test('cross-topic receipts keep actual restrictions on forwarded originals, explicit audiences and destination replies', async (suite) => {
+  const { t, topic, ann } = await room();
+  suite.after(() => t.close());
+  t.a2a.hold(true);
+  const here = t.topics.create({ title: 'Here' });
+  const send = { fromTopic: here.id, topicId: topic.id, from: { kind: 'member' as const, id: ann.id }, targets: [owner.id], content: 'result' };
+  const receipt = () => t.messages.forMember(owner.id).page(here.id).at(-1)!;
+  const open = t.messages.publish({ topicId: here.id, from: owner, content: 'open' });
+  const restricted = [owner.id, ann.id];
+  for (const visibility of ['local', restricted] as const) {
+    const original = t.messages.publish({ topicId: here.id, from: owner, content: 'private', visibility });
+    const quoted = t.a2a.send({ ...send, sourceIds: [open.id, original.id] });
+    assert.deepEqual(quoted.message.visibility, visibility);
+    assert.deepEqual(receipt().visibility, visibility);
+    t.a2a.send({ ...send, visibility });
+    assert.deepEqual(receipt().visibility, visibility);
+    const answer = t.a2a.send({ ...send, replyTo: quoted.message.id });
+    assert.deepEqual(answer.message.visibility, visibility);
+    assert.deepEqual(receipt().visibility, visibility);
+  }
+});
+
+test('cross-topic live receipts use the matching reply slot and a private turn never exports its context', async (suite) => {
+  const { t, topic, ann, friend, got } = await room();
+  suite.after(() => t.close());
+  t.config.set('settings', 'a2a.autoAllow', false);
+  const plain = t.topics.create({ title: 'Office' });
+  const question = t.messages.publish({ topicId: topic.id, from: owner, content: 'open question' });
+  const start = async (topicId: string) => {
+    t.a2a.send({ topicId, from: owner, targets: [ann.id], content: 'work\n!ask' });
+    await until(() => !!t.a2a.live(topicId)[0]?.dispatchedAt, 'Ann to start');
+    return t.a2a.live(topicId)[0]!.messageId;
+  };
+  const slot = await start(plain.id);
+  const answer = await t.a2a.post({ topicId: topic.id, fromTopic: plain.id, from: ann.id, replyTo: question.id, content: 'answer' });
+  assert.equal(answer.message!.visibility, 'local');
+  assert.ok(answer.message!.parts.some((p) => p.type === 'reference' && p.address === `chat-${plain.id}/${slot}`));
+  assert.ok(t.messages.stored(slot)!.parts.some((p) => p.type === 'reference' && p.dir === 'out'));
+  assert.equal(t.messages.stored(slot)!.visibility, undefined);
+  await start(topic.id);
+  const reverse = { from: ann.id, fromTopic: topic.id, topicId: plain.id, content: 'from a private turn' };
+  const task = await t.a2a.post({ ...reverse, targets: [owner.id] });
+  assert.equal(task.message!.visibility, 'local');
+  const receipt = t.messages.forMember(owner.id).page(topic.id).at(-1)!;
+  assert.equal(receipt.visibility, 'local');
+  assert.equal(t.messages.forMember(friend.id).get(receipt.id), undefined);
+  const list = [owner.id, ann.id];
+  const head = t.messages.publish({ topicId: plain.id, from: owner, content: 'open' });
+  const child = t.messages.publish({ topicId: plain.id, from: owner, replyTo: head.id, content: 'narrower', visibility: list });
+  const limited = await t.a2a.post({ ...reverse, replyTo: child.id });
+  assert.deepEqual(limited.message!.visibility, list);
+  assert.deepEqual(t.messages.forMember(owner.id).page(topic.id).at(-1)!.visibility, list);
+  const shared = t.topics.create({ title: 'Shared', visibility: 'all' });
+  const visitor = { kind: 'external' as const, name: 'Guest', id: 'adapter-plain:guest', canReceive: true };
+  t.members.registerChannel(t.pluginContext, {
+    members: (id) => id === shared.id ? [visitor] : [],
+    async invoke({ message }) { got.push(message); },
+  });
+  const kept = await t.a2a.post({ ...reverse, topicId: shared.id, targets: [owner.id] });
+  assert.equal(t.messages.forMember(visitor.id).get(kept.message!.id), undefined);
+  const before = [topic.id, shared.id].map((id) => t.messages.lastSeq(id));
+  await assert.rejects(t.a2a.post({ ...reverse, topicId: shared.id, targets: [visitor.id] }), /不能发给外部成员/);
+  assert.deepEqual([topic.id, shared.id].map((id) => t.messages.lastSeq(id)), before);
+  assert.deepEqual(got, []);
+});
+
 test('cross-topic replyTo never falls back to handoffRecipient (fix external group) when original sender is unavailable', async (suite) => {
   const { t, ann, topic: groupTopic, friend, got } = await room();
   suite.after(() => t.close());

@@ -231,6 +231,8 @@ export interface Members {
   /** Whether this identity may receive a message now. */
   canReceive(id: string): boolean;
   isLocal(id: string): boolean;
+  /** True only when every registered channel confirms it has no participants here. */
+  onlyLocalParticipants(topicId: string): boolean;
   participants(topicId: string): Participant[];
   resolveExternal(id: string): ExternalParticipant | undefined;
   registerChannel(ctx: Ctx, handler: ExternalChannelHandler): ExternalChannel;
@@ -559,6 +561,18 @@ export function membersPlugin(home: Home): Plugin {
       },
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
       isLocal: (id) => id === OWNER_ID || !!find(id) || registered.get(id)?.plugin.active === true,
+      onlyLocalParticipants(topicId) {
+        // A partial roster is fine for display, but cannot establish absence for a privacy decision.
+        for (const [owner, handler] of channels) {
+          try {
+            if (handler.members(topicId).length !== 0) return false;
+          } catch (error) {
+            ctx.runtime.onError(owner + '.members', error);
+            return false;
+          }
+        }
+        return true;
+      },
       participants,
       channelFor,
       actor(id, topicId) {

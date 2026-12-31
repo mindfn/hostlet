@@ -914,6 +914,22 @@ test('the id another host gives for what was said there touches nothing of this 
   assert.equal(JSON.stringify(t.messages.stored(secret.id)), before);
 });
 
+test('a remote post checks its local receipt floor before dispatch and respects its audience', async (ctx) => {
+  const { t, ann, said, mine } = await speaking();
+  ctx.after(() => t.close());
+  const floor = (visibility: 'local' | string[]) => t.messages.publish({
+    topicId: mine.id, from: { kind: 'member', id: 'owner' }, content: 'source', visibility,
+  });
+  const post = (fromThread: string) => t.a2a.post({ topicId: ID, from: ann.id, fromTopic: mine.id, fromThread, content: 'result' });
+  await assert.rejects(post(floor(['owner']).id), /来源主题里没有这栋楼/);
+  assert.equal(said.length, 0);
+  const local = floor('local');
+  await post(local.id);
+  assert.equal(said.length, 1);
+  const receipt = t.messages.forMember('owner').page(mine.id).at(-1)!;
+  assert.deepEqual([receipt.thread, receipt.visibility], [local.id, 'local']);
+});
+
 test('a source topic that is gone by the time the other host answers does not make it look unsent', async (ctx) => {
   const { t, ann, setOnSend, said, mine } = await speaking();
   ctx.after(() => t.close());
