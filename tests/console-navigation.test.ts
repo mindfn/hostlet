@@ -28540,17 +28540,100 @@ test('composer live routing hint, bare-@ guard, one-click local toggle, and loca
   ]); HU.floor = null; HU.quote = ''; HU.composeLocal = false;`);
   assert.equal(nav.run('VM.hlComposer().routeHint'), null);
 
-  // 1a. Replying to polluted visibility:'local' in a pure local topic stays quiet and omits explicit visibility on send.
+  // 1a. Replying to polluted visibility:'local' in a pure local topic hides the UI bar, while send-time binding and local guard stay intact.
   nav.run("HU.floor = { thread: 'm_polluted', mid: 'm_polluted' }; HL.topic.text = 'normal reply';");
   assert.equal(nav.run('VM.hlComposer().routeHint'), null, 'polluted local floor in pure local topic shows no local-only bar');
   await nav.run("__sent.length = 0; hlComposerSend(HL.topic, HU.floor, '', []);");
-  const pollutedPost = JSON.parse(nav.run("JSON.stringify(__sent.find((x) => x[0] === 'POST'))") as string);
-  assert.equal(pollutedPost[2].visibility, undefined, 'replying on polluted local floor in pure local topic does not force visibility:local');
+  const pollutedPost = JSON.parse(nav.run("JSON.stringify(__sent.find((x) => x[0] === 'POST' && x[1].endsWith('/messages')))") as string);
+  assert.equal(pollutedPost[2].replyTo, 'm_polluted', 'reply stays bound to target floor');
+  assert.equal(pollutedPost[2].visibility, 'local', 'send-time fail-closed local guard stays intact even when UI hint is hidden');
 
-  // 1b. Replying to array visibility in a pure local topic shows no local-only bar, while @ picker still respects the subset.
+  // 1a-ii. Deleting a visibility:'local' target while queued stops sending and preserves draft in BOTH pure local topics AND before HL_RECIPIENTS finishes loading.
+  await nav.run(`(async () => {
+    const tLocDel = mkTopic('t_internal', [{ id: 'm_loc_q', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'local target', parts: [], thread: null }]);
+    tLocDel.text = 'queued local reply';
+    tLocDel.draft = { revision: 1, text: 'queued local reply', replyTo: 'm_loc_q', quote: null, refs: [] };
+    HL.topic = tLocDel;
+    HU.floor = { thread: 'm_loc_q', mid: 'm_loc_q' };
+    let rel1;
+    const hold1 = new Promise((r) => { rel1 = r; });
+    hlDraftWrite('t_internal', () => hold1);
+    __sent.length = 0;
+    __toasts.length = 0;
+    const job1 = hlComposerSend(tLocDel, HU.floor, '', []);
+    hlMsgRemoved({ id: 'm_loc_q', topicId: 't_internal' });
+    rel1();
+    await job1;
+    globalThis.__pureLocDelPosts = __sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length;
+    globalThis.__pureLocDelDraft = tLocDel.text;
+
+    // Unloaded HL_RECIPIENTS race on a shared topic: target deleted while queued must still abort and keep draft.
+    fixtureTopicAdd({ id: 't_unloaded_ext', title: 'Unloaded Ext', tags: [], members: [], visibility: 'all', archivedAt: null });
+    const tUnloaded = mkTopic('t_unloaded_ext', [{ id: 'm_unloaded_loc', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'local head', parts: [], thread: null }]);
+    tUnloaded.text = 'queued before recipients ready';
+    tUnloaded.draft = { revision: 1, text: 'queued before recipients ready', replyTo: 'm_unloaded_loc', quote: null, refs: [] };
+    HL.topic = tUnloaded;
+    HU.floor = { thread: 'm_unloaded_loc', mid: 'm_unloaded_loc' };
+    globalThis.__unloadedHintBeforeLoad = VM.hlComposer().routeHint;
+    let rel2;
+    const hold2 = new Promise((r) => { rel2 = r; });
+    hlDraftWrite('t_unloaded_ext', () => hold2);
+    __sent.length = 0;
+    const job2 = hlComposerSend(tUnloaded, HU.floor, '', []);
+    hlMsgRemoved({ id: 'm_unloaded_loc', topicId: 't_unloaded_ext' });
+    rel2();
+    await job2;
+    globalThis.__unloadedLocDelPosts = __sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length;
+    globalThis.__unloadedLocDelDraft = tUnloaded.text;
+
+    // Restore t_internal fixture for subsequent 1b/1c assertions.
+    HL.topic = mkTopic('t_internal', [
+      { id: 'm_polluted', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'polluted receipt', parts: [] },
+      { id: 'm_handoff', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [] },
+      { id: 'm_removed_local', seq: 3, from: { kind: 'member', id: 'mem_deleted_local' }, to: ['owner'], content: 'old local agent', parts: [] },
+      { id: 'm_revoked_ext', seq: 4, from: { kind: 'member', id: 'share:bob/member/m1' }, to: ['owner'], content: 'old external visitor', parts: [] },
+    ]);
+  })()`);
+  assert.equal(nav.run('__pureLocDelPosts'), 0, 'deleted local reply target in pure local topic stops sending');
+  assert.equal(nav.run('__pureLocDelDraft'), 'queued local reply', 'draft kept on deleted local target in pure local topic');
+  assert.equal(nav.run('__unloadedHintBeforeLoad'), null);
+  assert.equal(nav.run('__unloadedLocDelPosts'), 0, 'deleted local reply target before HL_RECIPIENTS loads still stops sending');
+  assert.equal(nav.run('__unloadedLocDelDraft'), 'queued before recipients ready');
+
+  // 1b. Replying to array visibility in a pure local topic hides the UI bar, while @ picker, subset send block, and deletion binding stay enforced.
   nav.run("HU.floor = { thread: 'm_handoff', mid: 'm_handoff' }; HL.topic.text = '';");
   assert.equal(nav.run('VM.hlComposer().routeHint'), null, 'array visibility floor in pure local topic shows no local-only bar');
   assert.equal(nav.run("hlMentionItems('').map(m => m.id).join(',')"), 'ann', '@ picker still narrows to subset members');
+  nav.run("HL.topic.text = '@ben\\u2063 out-of-subset in pure local'; __sent.length = 0; __toasts.length = 0;");
+  await nav.run("hlComposerSend(HL.topic, HU.floor, '', []);");
+  assert.equal(nav.run("__sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length"), 0, 'marked recipient outside member-subset blocked pre-send in pure local topic');
+  assert.equal(nav.run('__toasts[0]'), '当前受限范围不包含 Ben');
+  // Deleting a member-subset target while queued in a pure local topic also stops sending and keeps draft.
+  await nav.run(`(async () => {
+    const tSub = mkTopic('t_internal', [{ id: 'm_sub_pure_del', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [], thread: null }]);
+    tSub.text = 'queued subset reply';
+    tSub.draft = { revision: 1, text: 'queued subset reply', replyTo: 'm_sub_pure_del', quote: null, refs: [] };
+    HL.topic = tSub;
+    HU.floor = { thread: 'm_sub_pure_del', mid: 'm_sub_pure_del' };
+    let rel3;
+    const hold3 = new Promise((r) => { rel3 = r; });
+    hlDraftWrite('t_internal', () => hold3);
+    __sent.length = 0;
+    const job3 = hlComposerSend(tSub, HU.floor, '', []);
+    hlMsgRemoved({ id: 'm_sub_pure_del', topicId: 't_internal' });
+    rel3();
+    await job3;
+    globalThis.__pureSubDelPosts = __sent.filter((x) => x[0] === 'POST' && x[1].endsWith('/messages')).length;
+    globalThis.__pureSubDelDraft = tSub.text;
+    HL.topic = mkTopic('t_internal', [
+      { id: 'm_polluted', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'polluted receipt', parts: [] },
+      { id: 'm_handoff', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [] },
+      { id: 'm_removed_local', seq: 3, from: { kind: 'member', id: 'mem_deleted_local' }, to: ['owner'], content: 'old local agent', parts: [] },
+      { id: 'm_revoked_ext', seq: 4, from: { kind: 'member', id: 'share:bob/member/m1' }, to: ['owner'], content: 'old external visitor', parts: [] },
+    ]);
+  })()`);
+  assert.equal(nav.run('__pureSubDelPosts'), 0, 'deleted member-subset target in pure local topic stops sending');
+  assert.equal(nav.run('__pureSubDelDraft'), 'queued subset reply');
 
   // 1c. Replying to a deleted local member does NOT trigger outside/local-only bar; a real historical external URI still does.
   nav.run("HU.floor = { thread: 'm_removed_local', mid: 'm_removed_local' }; HL.topic.text = '';");

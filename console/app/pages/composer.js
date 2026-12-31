@@ -153,7 +153,7 @@ function hlComposerLockedVisibility(t, floor, quote) {
   if (hlMsgRestricted(floorHead)) return floorHead.visibility;
   return null;
 }
-function hlComposerRoutingState(t, floor, quote, rawText) {
+function hlComposerRoutingState(t, floor, quote, rawText, enforce) {
   const topic = t && hlTopic(t.id);
   if (!t || !topic || topic.archivedAt != null || hlTopicViewSpec(t.id)?.composer === false) return null;
   const hasLocalScope = hlTopicHasLocalScope(topic.id);
@@ -161,7 +161,7 @@ function hlComposerRoutingState(t, floor, quote, rawText) {
   const { target, quoted } = hlComposerTargetMessages(t, floor, quote);
   const author = target?.from?.kind === 'member' ? target.from.id : null;
   const outside = hlIsExternalMember(author, topic.id);
-  if (!hasLocalScope && !outside) return null;
+  if (!hasLocalScope && !outside && !(enforce && lockedVis)) return null;
   const text = rawText !== undefined ? rawText : (t.text || '');
   const availList = hlRecipients(topic.id);
   const availIds = new Set(availList.map(function (m) { return m.id; }));
@@ -459,17 +459,14 @@ function hlComposerSend(t, floor, quote, refs, source) {
   const boundThread = initialFloor?.thread || boundReplyTo;
   const boundQuote = !boundReplyTo && initialQuote ? initialQuote : '';
   const initialTargets = hlComposerTargetMessages(t, initialFloor, initialQuote);
-  const lockedVis = hlComposerLockedVisibility(t, initialFloor, initialQuote);
-  const checkHint = hlComposerRoutingState(t, initialFloor, initialQuote, checkContent);
+  const checkHint = hlComposerRoutingState(t, initialFloor, initialQuote, checkContent, true);
   if (checkHint?.blockedExternal?.length) {
     toast(checkHint.toLabel);
     return;
   }
   // Bind any restricted (or not-yet-loaded) reply/quote target at click time so deleting that message while queued or
   // in flight stops the send instead of dropping replyTo/quote and turning a restricted message into a public floor.
-  const hasLocalScope = hlTopicHasLocalScope(t.id);
-  const hasRestrictedTarget = Boolean(Array.isArray(lockedVis) || (lockedVis === 'local' && hasLocalScope));
-  const boundRestricted = Boolean((boundReplyTo || boundQuote) && (hasRestrictedTarget || (hasLocalScope && !initialTargets.target && !initialTargets.floorHead)));
+  const boundRestricted = Boolean((boundReplyTo || boundQuote) && (checkHint?.locked || (!initialTargets.target && !initialTargets.floorHead)));
   // Preserve any local-only guarantee already shown at click time (manual toggle, topic default 'local', or 'local'
   // floor) through draft queuing and HTTP flight so concurrent routing changes cannot silently widen it to 'all'.
   // Leave member-list (string[]) floors to host inheritance so we never widen a narrower member subset to 'local'.
@@ -512,7 +509,7 @@ function hlComposerSend(t, floor, quote, refs, source) {
           if (files.length) body.attachments = files;
           if (sendFloor) body.replyTo = sendFloor.mid || sendFloor.thread;
           else if (sendQuote) body.quote = sendQuote;
-          const sendHint = hlComposerRoutingState(t, sendFloor, sendQuote, content);
+          const sendHint = hlComposerRoutingState(t, sendFloor, sendQuote, content, true);
           if (sendHint?.blockedExternal?.length) {
             if (scheduled && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
             if (HL.topic === t) shouldLoad = true;
