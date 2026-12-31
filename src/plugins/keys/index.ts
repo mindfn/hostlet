@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, errorText, HttpError, layerEnv, newId, object, readJson, removePathSync, runCommand, writeDocuments, writeJson } from 'hostlet/sdk';
+import { address, ArgsError, errorText, HttpError, layerEnv, newId, object, readJson, removePathSync, runCommand, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, Plugin, ResolvedKey } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -307,7 +308,8 @@ export default function keysPlugin(home: Home): Plugin {
       const pushedLocal = push.collection('keys.local_accounts', { list: () => listLocalAccounts(), key: (group) => group.key });
       for (const event of ['members.changed', 'config.changed', 'plugin.changed', 'adapter.changed'] as const) ctx.on(event, () => pushedLocal.sync());
       ctx.effect(entry.op({
-        name: 'keys.list', about: '列出 API 密钥的协议和地址，以及客户端账号的登记信息。', http: ['GET', '/api/keys'],
+        name: 'keys.list', about: '列出 API 密钥的协议和地址，以及客户端账号的登记信息（不含明文密钥或 Token）。',
+        http: ['GET', '/api/keys'], agent: true, workload: 'local',
         run: listRows,
       }));
       /** Each loaded client started by its own command has its local default row, whoever uses it; a member's own launch
@@ -629,34 +631,79 @@ export default function keysPlugin(home: Home): Plugin {
           return warning ? { ...accountState(account, false), warning } : accountState(account, false);
         }),
       }));
+      type SaveKeyInput = { id?: string; name?: string; protocol?: ApiKey['protocol']; endpoint?: string | null; apiKey?: string };
+      const snapshotBind = (item: Listed | Account | undefined) => {
+        if (!item) return undefined;
+        return 'key:' + createHash('sha256')
+          .update(JSON.stringify(item))
+          .update('\0')
+          .update(secrets()[item.id] ?? '')
+          .digest('hex')
+          .slice(0, 24);
+      };
+      function prepareSave({ id, name: label, protocol, endpoint: address, apiKey: secret }: SaveKeyInput, pendingFillPaths?: Set<string>) {
+        const all = list();
+        const existing = id === undefined ? undefined : all.find((key) => key.id === id);
+        if (id !== undefined && !existing) throw new HttpError(404, '没有这条密钥');
+        if (existing && 'adapter' in existing) throw new HttpError(400, '该编号属于客户端账号');
+        const name = label !== undefined ? label.trim() : existing?.name ?? '';
+        const nextProtocol = protocol ?? existing?.protocol;
+        const endpoint = address === undefined ? (existing?.endpoint ?? '') : address === null ? '' : address.trim();
+        const previousSecret = existing ? secrets()[existing.id] : '';
+        const apiKey = secret?.trim() || previousSecret;
+        if (!name && !pendingFillPaths?.has('/name')) throw new HttpError(400, '给它起个名字');
+        if (!nextProtocol && !pendingFillPaths?.has('/protocol')) throw new HttpError(400, '请选择接口协议');
+        if (endpoint && !/^https?:\/\//.test(endpoint)) throw new HttpError(400, '地址要以 http:// 或 https:// 开头；用这个协议通常的地址就留空');
+        if (!apiKey && !pendingFillPaths?.has('/apiKey')) throw new HttpError(400, '填上 API key');
+        return { all, existing, name, protocol: nextProtocol, endpoint, previousSecret, apiKey };
+      }
       ctx.effect(entry.op({
-        name: 'keys.save', about: '添加 API 密钥，或指定 id 增量修改已有密钥（省略的字段保留原值；endpoint 传 null 清空；无变更则直接返回原记录）。',
+        name: 'keys.save', about: '添加 API 密钥，或指定 id 增量修改已有密钥（省略的字段保留原值；endpoint 传 null 清空；无变更则直接返回原记录）。成员不可直传 apiKey，新增须用 fill: [{ path: "/apiKey", required: true }] 请机主在审批卡填写，修改更换时可用 fill: [{ path: "/apiKey" }]。',
         input: {
           ...object({
             id: { ...id, description: '要修改的密钥编号，新增时省略' },
             name: { type: 'string', description: '密钥的显示名（新增时必填；修改时省略保留原值）' },
             protocol: { type: 'string', enum: PROTOCOLS, description: '接口协议（新增时必填；修改时省略保留原值）' },
             endpoint: { type: ['string', 'null'], description: '接口地址；null 或空字符串清除并回退协议默认地址，修改时省略保留原值' },
-            apiKey: { type: 'string', description: 'API key（新增时必填；修改时省略沿用已存的值）' },
+            apiKey: { type: 'string', secret: true, title: 'API key', description: 'API key（新增时必填，成员须用 fill: [{ path: "/apiKey", required: true }] 请机主在审批卡填写；修改时省略沿用已存的值）' },
           }),
           anyOf: [{ required: ['id'] }, { required: ['name', 'protocol', 'apiKey'] }],
         },
-        http: ['POST', '/api/keys'],
-        run({ id, name: label, protocol, endpoint: address, apiKey: secret }: { id?: string; name?: string; protocol?: ApiKey['protocol']; endpoint?: string | null; apiKey?: string }) {
-          const all = list();
-          const existing = id === undefined ? undefined : all.find((key) => key.id === id);
-          if (id !== undefined && !existing) throw new HttpError(404, '没有这条密钥');
-          if (existing && 'adapter' in existing) throw new HttpError(400, '该编号属于客户端账号');
-          const name = label !== undefined ? label.trim() : existing?.name ?? '';
-          const nextProtocol = protocol ?? existing?.protocol;
-          const endpoint = address === undefined ? (existing?.endpoint ?? '') : address === null ? '' : address.trim();
-          const previousSecret = existing ? secrets()[existing.id] : '';
-          const apiKey = secret?.trim() || previousSecret;
-          if (!name) throw new Error('给它起个名字');
-          if (!nextProtocol) throw new Error('请选择接口协议');
-          if (endpoint && !/^https?:\/\//.test(endpoint)) throw new Error('地址要以 http:// 或 https:// 开头；用这个协议通常的地址就留空');
-          if (!apiKey) throw new Error('填上 API key');
-          const key: Listed = { id: existing?.id ?? newId('key'), name, protocol: nextProtocol, ...(endpoint ? { endpoint } : {}), ...(existing?.proxy ? { proxy: existing.proxy } : {}) };
+        http: ['POST', '/api/keys'], agent: 'approve', loosen: 'owner',
+        validate(args: SaveKeyInput, caller, form) {
+          const pending = form && !form.submitted ? new Set(form.inputs.map((one) => one.path)) : undefined;
+          const prepared = prepareSave(args, pending);
+          if (caller.member && !prepared.existing && form && !form.submitted) {
+            const apiKeyInput = form.inputs.find((one) => one.path === '/apiKey');
+            if (apiKeyInput && !apiKeyInput.required) {
+              throw new ArgsError('新增 API 密钥时，fill 里的 /apiKey 须设 required: true');
+            }
+          }
+        },
+        bind: ({ id }) => snapshotBind(id ? list().find((key) => key.id === id) : undefined),
+        approval({ id, name, protocol, endpoint }) {
+          const existing = id ? list().find((key) => key.id === id) : undefined;
+          if (id) {
+            const changes = [
+              ...(name !== undefined ? [`名称 ${name.trim()}`] : []),
+              ...(protocol !== undefined ? [`协议 ${protocol}`] : []),
+              ...(endpoint !== undefined ? [endpoint === null || !endpoint.trim() ? '清空接口地址' : `接口地址 ${endpoint.trim()}`] : []),
+            ];
+            return {
+              title: '修改 API 密钥',
+              target: existing ? `${existing.name}（${existing.id}）` : id,
+              ...(changes.length ? { impact: changes.join('，') } : {}),
+            };
+          }
+          const changes = [
+            ...(protocol ? [`协议 ${protocol}`] : []),
+            endpoint?.trim() ? `接口地址 ${endpoint.trim()}` : '使用协议默认地址',
+          ];
+          return { title: '添加 API 密钥', target: name?.trim() || '新 API 密钥', impact: changes.join('，') };
+        },
+        run(args: SaveKeyInput) {
+          const { all, existing, name, protocol: nextProtocol, endpoint, previousSecret, apiKey } = prepareSave(args);
+          const key: Listed = { id: existing?.id ?? newId('key'), name, protocol: nextProtocol!, ...(endpoint ? { endpoint } : {}), ...(existing?.proxy ? { proxy: existing.proxy } : {}) };
           if (existing && isDeepStrictEqual(existing, key) && apiKey === previousSecret) return shown(existing);
           writeList(existing ? all.map((k) => (k.id === key.id ? key : k)) : [...all, key]);
           writeSecrets({ ...secrets(), [key.id]: apiKey });
@@ -666,7 +713,30 @@ export default function keysPlugin(home: Home): Plugin {
       }));
       ctx.effect(entry.op({
         name: 'keys.remove', about: '删除凭据并停止在用实例，不改写成员引用。客户端账号尽力执行原生注销后删除其独立目录与登记。',
-        input: object({ id }, ['id']), http: ['DELETE', '/api/keys/:id'],
+        input: object({ id }, ['id']), http: ['DELETE', '/api/keys/:id'], agent: 'approve', loosen: 'owner',
+        validate({ id }: { id: string }, caller) {
+          if (caller.member && !list().some((key) => key.id === id)) throw new HttpError(404, '没有这条凭据');
+        },
+        bind: ({ id }) => snapshotBind(list().find((key) => key.id === id)),
+        approval({ id }) {
+          const item = list().find((key) => key.id === id);
+          const using = users(id).map((member) => `${member.name}（@${member.handle}）`);
+          const usage = using.length ? `受影响成员：${using.join('、')}（将停止在用实例，不改写成员引用）` : '无成员引用';
+          if (item && 'adapter' in item) {
+            return {
+              title: '删除客户端账号',
+              target: `${item.name}（${item.id}）`,
+              impact: `${usage}；目录：${dir(item)}`,
+              risk: `将停止在用实例、尽力执行注销并永久删除账号目录：${dir(item)}`,
+            };
+          }
+          return {
+            title: '删除 API 密钥',
+            target: item ? `${item.name}（${item.id}）` : id,
+            impact: usage,
+            risk: '将永久删除已保存的 API 密钥明文与登记',
+          };
+        },
         async run({ id }: { id: string }) {
           const item = list().find((key) => key.id === id);
           if (item && 'adapter' in item) {

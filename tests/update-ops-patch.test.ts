@@ -291,6 +291,251 @@ test('keys.save patches existing keys by id without wiping endpoint and rejects 
   assert.deepEqual(clearedEndpoint.body, { id: keyId, name: 'Gateway Renamed', protocol: 'openai' });
 });
 
+test('keys.list, keys.save and keys.remove support member access, owner-filled apiKey secrets, bind protection and redaction', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = host.topics.create({ title: 'Keys approval flow' });
+  const tool = await hostlet(host, topic.id, ann.id);
+  const pending = () => host.host.runtime.get('cards').pending({ topicId: topic.id });
+  const secretsJson = () => JSON.parse(readFileSync(join(host.home, 'secrets', 'keys.json'), 'utf8')) as Record<string, string>;
+
+  // host_api_info hides apiKey from regular properties and advertises fill for /apiKey.
+  const saveInfo = await tool('host_api_info', { name: 'keys.save' });
+  assert.equal(saveInfo.isError, false, saveInfo.text);
+  assert.match(saveInfo.text, /可用 fill 请机主补填密钥：\/apiKey/);
+  assert.doesNotMatch(saveInfo.text, /"apiKey":\s*\{/);
+
+  // Direct plaintext apiKey, missing fill, optional fill on create, bad endpoint, and unknown id are rejected before creating cards.
+  const directSecret = 'sk-member-must-never-pass-directly-777';
+  const direct = await tool('host_invoke', {
+    name: 'keys.save', args: { name: 'Direct', protocol: 'openai', apiKey: directSecret }, why: 'Try direct secret',
+  });
+  assert.equal(direct.isError, true);
+  assert.match(direct.text, /apiKey 是密钥/);
+
+  const noFill = await tool('host_invoke', {
+    name: 'keys.save', args: { name: 'NoFill', protocol: 'openai' }, why: 'Try missing fill',
+  });
+  assert.equal(noFill.isError, true);
+  assert.match(noFill.text, /缺少 id，或同时提供 name、protocol、apiKey/);
+
+  const optionalOnCreate = await tool('host_invoke', {
+    name: 'keys.save', args: { name: 'OptCreate', protocol: 'openai' }, fill: [{ path: '/apiKey' }], why: 'Try non-required fill on create',
+  });
+  assert.equal(optionalOnCreate.isError, true);
+  assert.match(optionalOnCreate.text, /required: true/);
+
+  const badEndpoint = await tool('host_invoke', {
+    name: 'keys.save',
+    args: { name: 'BadUrl', protocol: 'openai', endpoint: 'ftp://bad.example' },
+    fill: [{ path: '/apiKey', required: true }],
+    why: 'Try bad endpoint',
+  });
+  assert.equal(badEndpoint.isError, true);
+  assert.match(badEndpoint.text, /http:\/\/ 或 https:\/\//);
+
+  const missingKeyEdit = await tool('host_invoke', {
+    name: 'keys.save', args: { id: 'key_missing', name: 'Ghost' }, why: 'Try edit missing key',
+  });
+  assert.equal(missingKeyEdit.isError, true);
+  assert.match(missingKeyEdit.text, /没有这条密钥/);
+
+  const missingKeyRemove = await tool('host_invoke', {
+    name: 'keys.remove', args: { id: 'key_missing' }, why: 'Try remove missing key',
+  });
+  assert.equal(missingKeyRemove.isError, true);
+  assert.match(missingKeyRemove.text, /没有这条凭据/);
+  assert.deepEqual(pending(), [], 'rejected proposals never create approval cards');
+
+  // Create API key via approval card with owner-filled /apiKey secret.
+  const createSecret = 'sk-owner-filled-create-secret-8421';
+  const askedCreate = await tool('host_invoke', {
+    name: 'keys.save',
+    args: { name: 'Temp OpenAI', protocol: 'openai', endpoint: 'https://temp.example.test/v1' },
+    fill: [{ path: '/apiKey', required: true }],
+    why: '接入临时 OpenAI 兼容端点',
+  });
+  assert.equal(askedCreate.isError, false, askedCreate.text);
+  const [createProposal] = pending();
+  assert.ok(createProposal);
+  const createCard = createProposal.parts[0] as Card;
+  const createItem = createCard.items![0]!;
+  assert.equal(createCard.title, '添加 API 密钥');
+  assert.equal(createItem.fields?.find((f) => f.label === '目标')?.value, 'Temp OpenAI');
+  assert.equal(createItem.fields?.find((f) => f.label === '影响')?.value, '协议 openai，接口地址 https://temp.example.test/v1');
+  assert.deepEqual(createItem.inputs?.map((i) => [i.path, i.secret, i.required]), [['/apiKey', true, true]]);
+
+  // Blank or missing owner fill on create is refused and leaves the card pending.
+  const blankSubmit = await req(host, 'POST', `/api/cards/${createProposal.id}/answer`, {
+    rev: createCard.rev, approved: true, inputs: { [createItem.id]: { '/apiKey': '   ' } },
+  });
+  assert.equal(blankSubmit.status, 400);
+  assert.equal((host.messages.stored(createProposal.id)?.parts[0] as Card).state, 'pending');
+
+  // Owner fills secret and approves.
+  const answeredCreate = await req(host, 'POST', `/api/cards/${createProposal.id}/answer`, {
+    rev: createCard.rev, approved: true, inputs: { [createItem.id]: { '/apiKey': createSecret } },
+  });
+  assert.equal(answeredCreate.status, 200, JSON.stringify(answeredCreate.body));
+  await until(() => (host.messages.stored(createProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.save create outcome');
+
+  // Member can list metadata through keys.list with proxy password masked and no plaintext apiKey.
+  const listed = await tool('host_invoke', { name: 'keys.list' });
+  assert.equal(listed.isError, false, listed.text);
+  const rows = JSON.parse(listed.text) as { id: string; name: string; protocol: string; endpoint?: string; proxy?: string; apiKey?: string }[];
+  assert.equal(rows.length, 1);
+  const createdId = rows[0]!.id;
+  assert.deepEqual(rows[0], { id: createdId, name: 'Temp OpenAI', protocol: 'openai', endpoint: 'https://temp.example.test/v1' });
+  assert.equal(secretsJson()[createdId], createSecret);
+
+  // Set proxy with password and verify keys.list masks it.
+  const proxyPass = 'super-proxy-pass-901';
+  assert.equal((await req(host, 'POST', `/api/keys/${createdId}/proxy`, { proxy: `http://user:${proxyPass}@proxy.example:7890` })).status, 200);
+  const listedWithProxy = await tool('host_invoke', { name: 'keys.list' });
+  assert.equal(listedWithProxy.isError, false);
+  assert.ok(listedWithProxy.text.includes('http://user:****@proxy.example:7890'));
+  assert.ok(!listedWithProxy.text.includes(proxyPass));
+
+  // Edit metadata with optional /apiKey fill left empty: updates metadata and preserves existing secret.
+  const askedEditKeep = await tool('host_invoke', {
+    name: 'keys.save',
+    args: { id: createdId, name: 'Temp Renamed', endpoint: null },
+    fill: [{ path: '/apiKey' }],
+    why: '改名并恢复默认地址，不填则保留原密钥',
+  });
+  assert.equal(askedEditKeep.isError, false, askedEditKeep.text);
+  const [editKeepProposal] = pending();
+  assert.ok(editKeepProposal);
+  const editKeepCard = editKeepProposal.parts[0] as Card;
+  const editKeepItem = editKeepCard.items![0]!;
+  assert.equal(editKeepCard.title, '修改 API 密钥');
+  assert.equal(editKeepItem.fields?.find((f) => f.label === '目标')?.value, `Temp OpenAI（${createdId}）`);
+  assert.equal(editKeepItem.fields?.find((f) => f.label === '影响')?.value, '名称 Temp Renamed，清空接口地址');
+  assert.deepEqual(editKeepItem.inputs?.map((i) => [i.path, i.secret, i.required]), [['/apiKey', true, false]]);
+  assert.equal((await req(host, 'POST', `/api/cards/${editKeepProposal.id}/answer`, { rev: editKeepCard.rev, approved: true })).status, 200);
+  await until(() => (host.messages.stored(editKeepProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.save edit keep outcome');
+  assert.equal(secretsJson()[createdId], createSecret);
+
+  // Rotate secret via owner fill on existing key.
+  const rotatedSecret = 'sk-owner-filled-rotated-secret-9532';
+  const askedRotate = await tool('host_invoke', {
+    name: 'keys.save',
+    args: { id: createdId },
+    fill: [{ path: '/apiKey', required: true }],
+    why: '轮换临时 API key',
+  });
+  assert.equal(askedRotate.isError, false, askedRotate.text);
+  const [rotateProposal] = pending();
+  assert.ok(rotateProposal);
+  const rotateCard = rotateProposal.parts[0] as Card;
+  const rotateItem = rotateCard.items![0]!;
+  assert.equal((await req(host, 'POST', `/api/cards/${rotateProposal.id}/answer`, {
+    rev: rotateCard.rev, approved: true, inputs: { [rotateItem.id]: { '/apiKey': rotatedSecret } },
+  })).status, 200);
+  await until(() => (host.messages.stored(rotateProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.save rotate outcome');
+  assert.equal(secretsJson()[createdId], rotatedSecret);
+
+  // Bind snapshot rejects stale approval after a concurrent edit.
+  const askedStale = await tool('host_invoke', {
+    name: 'keys.save', args: { id: createdId, name: 'Stale Name' }, why: 'Try stale edit',
+  });
+  assert.equal(askedStale.isError, false, askedStale.text);
+  const [staleProposal] = pending();
+  assert.ok(staleProposal);
+  const staleCard = staleProposal.parts[0] as Card;
+  assert.equal((await req(host, 'POST', '/api/keys', { id: createdId, name: 'Owner Concurrent Edit' })).status, 200);
+  assert.equal((await req(host, 'POST', `/api/cards/${staleProposal.id}/answer`, { rev: staleCard.rev, approved: true })).status, 200);
+  await until(() => (host.messages.stored(staleProposal.id)?.parts[0] as Card | undefined)?.outcome !== undefined, 'stale keys.save outcome');
+  const staleOutcome = (host.messages.stored(staleProposal.id)?.parts[0] as Card).outcome!;
+  assert.equal(staleOutcome.ok, false);
+  assert.match(staleOutcome.text ?? '', /批准的对象已经变了/);
+
+  // Remove API key via owner approval card shows affected members and deletes secret + registration.
+  host.members.save({ id: ann.id, key: createdId });
+  const askedRemove = await tool('host_invoke', {
+    name: 'keys.remove', args: { id: createdId }, why: '临时密钥用完清理',
+  });
+  assert.equal(askedRemove.isError, false, askedRemove.text);
+  const [removeProposal] = pending();
+  assert.ok(removeProposal);
+  const removeCard = removeProposal.parts[0] as Card;
+  const removeItem = removeCard.items![0]!;
+  assert.equal(removeCard.title, '删除 API 密钥');
+  assert.equal(removeItem.fields?.find((f) => f.label === '目标')?.value, `Owner Concurrent Edit（${createdId}）`);
+  assert.match(removeItem.fields?.find((f) => f.label === '影响')?.value ?? '', /Ann（@ann）/);
+  assert.match(removeItem.fields?.find((f) => f.label === '风险')?.value ?? '', /永久删除/);
+  assert.equal((await req(host, 'POST', `/api/cards/${removeProposal.id}/answer`, { rev: removeCard.rev, approved: true })).status, 200);
+  await until(() => (host.messages.stored(removeProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.remove outcome');
+  assert.equal((await tool('host_invoke', { name: 'keys.list' })).text.trim(), '[]');
+  assert.equal(createdId in secretsJson(), false);
+
+  // Client accounts cannot be edited via keys.save, and keys.remove cards warn with the full directory path.
+  const acctAdapter: import('hostlet/sdk').Plugin = {
+    name: 'acct-approval-fixture',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'acct-fixture',
+        adapter: {
+          title: 'Acct Fixture',
+          applies: { prompt: 'restart', tools: 'restart', model: 'restart', options: 'restart' },
+          account: {
+            env: (dir) => ({ ACCT_DIR: dir }),
+            methods: [{ id: 'token', name: 'Token', token: { label: 'Token', env: (dir, secret) => ({ ACCT_DIR: dir, ACCT_TOKEN: secret }) } }],
+          },
+          open() { throw new Error('unused'); },
+        },
+      });
+    },
+  };
+  await host.host.runtime.load(acctAdapter);
+  const accountToken = 'sk-account-token-never-shown-661';
+  const accountRes = await req(host, 'POST', '/api/keys/accounts', {
+    adapter: 'acct-fixture', name: 'Fixture Account', method: 'token', token: accountToken,
+  });
+  assert.equal(accountRes.status, 200);
+  const accountId = accountRes.body.id as string;
+  const accountDir = accountRes.body.dir as string;
+
+  const listWithAccount = await tool('host_invoke', { name: 'keys.list' });
+  assert.equal(listWithAccount.isError, false);
+  assert.ok(listWithAccount.text.includes(accountId) && !listWithAccount.text.includes(accountToken));
+
+  const editAccountAsKey = await tool('host_invoke', {
+    name: 'keys.save', args: { id: accountId, name: 'Wrong' }, why: 'Try editing account via keys.save',
+  });
+  assert.equal(editAccountAsKey.isError, true);
+  assert.match(editAccountAsKey.text, /客户端账号/);
+  assert.deepEqual(pending(), []);
+
+  const askedRemoveAcct = await tool('host_invoke', {
+    name: 'keys.remove', args: { id: accountId }, why: '移除测试账号',
+  });
+  assert.equal(askedRemoveAcct.isError, false, askedRemoveAcct.text);
+  const [acctRemoveProposal] = pending();
+  assert.ok(acctRemoveProposal);
+  const acctRemoveCard = acctRemoveProposal.parts[0] as Card;
+  const acctRemoveItem = acctRemoveCard.items![0]!;
+  assert.equal(acctRemoveCard.title, '删除客户端账号');
+  assert.ok((acctRemoveItem.fields?.find((f) => f.label === '风险')?.value ?? '').includes(accountDir));
+  assert.equal((await req(host, 'POST', `/api/cards/${acctRemoveProposal.id}/answer`, { rev: acctRemoveCard.rev, approved: true })).status, 200);
+  await until(() => (host.messages.stored(acctRemoveProposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'keys.remove account outcome');
+  assert.equal((await tool('host_invoke', { name: 'keys.list' })).text.trim(), '[]');
+
+  // None of the owner-filled secrets appear in cards, channel log, host log, or keys.list responses.
+  const channelLog = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8');
+  const hostLog = readFileSync(join(host.home, 'logs', 'host.log'), 'utf8');
+  const surfaces = [
+    channelLog, hostLog, listed.text, listedWithProxy.text, listWithAccount.text,
+    JSON.stringify(host.messages.stored(createProposal.id)),
+    JSON.stringify(host.messages.stored(rotateProposal.id)),
+  ];
+  for (const secret of [createSecret, rotatedSecret, accountToken]) {
+    for (const surface of surfaces) assert.ok(!surface.includes(secret), 'owner-filled API key leaked');
+  }
+});
+
 test('mcp.save and mcp.topic_save patch existing servers without target and validate before approval', async (t) => {
   const host = await testHost();
   let active = host;

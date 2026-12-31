@@ -252,7 +252,7 @@ test('plugin operations bind their standing permission to the installation, acti
   assert.match(enable.key, /^signals\|builtin:0:0\|enable\|[0-9a-f]{16}$/);
   assert.equal(disable.key, 'signals|builtin:0:0|disable');
   assert.equal(op('topics.restore').loosen, undefined);
-  for (const name of ['host.config_set', 'members.save', 'members.remove']) {
+  for (const name of ['host.config_set', 'members.save', 'members.remove', 'keys.save', 'keys.remove']) {
     assert.equal(op(name)?.loosen, 'owner', name);
   }
   for (const name of ['host.plugin_install', 'host.plugin_update', 'mcp.save', 'schedule.create']) {

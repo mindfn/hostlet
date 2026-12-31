@@ -448,19 +448,19 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     'GET /api/adapters/{name}/quota/state': ['keys.quota_state', true],
     'GET /api/prompts/persona': ['members.persona', true],
     'PUT /api/prompts/file': ['members.prompt_set', 'approve'],
-    'GET /api/keys': ['keys.list', null],
+    'GET /api/keys': ['keys.list', true],
     'GET /api/keys/accounts/local': ['keys.local_accounts', null],
     'GET /api/keys/{id}/status': ['keys.credential_status', null],
     'GET /api/keys/tiers': ['keys.tiers', true],
     'POST /api/keys/tiers': ['keys.tier_set', null],
     'POST /api/keys/{id}/proxy': ['keys.proxy_set', null],
-    'POST /api/keys': ['keys.save', null],
+    'POST /api/keys': ['keys.save', 'approve'],
     'POST /api/keys/accounts': ['keys.account_add', null],
     'POST /api/keys/accounts/draft': ['keys.account_draft', null],
     'POST /api/keys/{id}/token': ['keys.account_token', null],
     'POST /api/keys/{id}/login': ['keys.account_login', null],
     'POST /api/keys/{id}/logout': ['keys.account_logout', null],
-    'DELETE /api/keys/{id}': ['keys.remove', null],
+    'DELETE /api/keys/{id}': ['keys.remove', 'approve'],
     'GET /api/keys/{id}/models': ['keys.models', null],
     'GET /api/skills': ['skills.list', true],
     'GET /api/skills/{name}': ['skills.get', true],
@@ -511,8 +511,11 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     assert.match(result.text, expected);
   }
   const keys = await invoke('keys.list');
-  assert.equal(keys.isError, true);
-  assert.match(keys.text, /不给成员/);
+  assert.equal(keys.isError, false, keys.text);
+  assert.equal(keys.text.trim(), '[]');
+  const tierSet = await invoke('keys.tier_set');
+  assert.equal(tierSet.isError, true);
+  assert.match(tierSet.text, /不给成员/);
   const save = await invoke('members.save');
   assert.equal(save.isError, true);
   assert.match(save.text, /缺少 id，或同时提供 name、adapter[\s\S]*要批准/);

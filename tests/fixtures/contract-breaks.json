@@ -8,5 +8,6 @@
   "topics.update: view scope changed": "Only the joining host owns this field when its topic is remote. Local topic updates are unchanged.",
   "plans.list: summary projection changed": "Declare summary as an optional display hint for older hosts. No accepted input changes.",
   "topics.update: beforeId scope changed": "Sibling order belongs to the joining host. Never forward a local sibling ID to the host that shares the topic.",
-  "topics.update: afterId scope changed": "Sibling order belongs to the joining host. Never forward a local sibling ID to the host that shares the topic."
+  "topics.update: afterId scope changed": "Sibling order belongs to the joining host. Never forward a local sibling ID to the host that shares the topic.",
+  "keys.save: apiKey secret changed": "Mark apiKey as secret so members cannot submit plaintext keys and must request owner fill on the approval card; console/HTTP calls are unchanged."
 }
