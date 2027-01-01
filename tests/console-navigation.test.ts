@@ -21540,7 +21540,7 @@ test('external message excerpts render safe Markdown without mentions, internal 
     text: sampleText,
   })})`) as string;
 
-  assert.match(sampleHtml, /<figure class="msg-excerpt">/);
+  assert.match(sampleHtml, /<figure class="msg-excerpt" data-local-files="0">/);
   assert.match(sampleHtml, /<blockquote dir="auto"><div class="md">/);
   assert.match(sampleHtml, /<code>#issuecomment-7501990828<\/code>/);
   assert.match(sampleHtml, /<ol><li><b><code>workflow-sop<\/code> 与 <code>Thread\.backlogItemId<\/code>/);
