@@ -82,13 +82,12 @@ function consoleNav() {
     function fixtureTopicPages() {
       const topics = [...HL.topics.values()];
       HL_TOPIC_CATALOG = new Set(topics.map(t => t.id));
-      HL_NAV.pages.clear(); HL_NAV_DEPTH.length = 0; HL_NAV.children.clear(); HL_NAV.total = topics.length;
+      HL_NAV.pages.clear(); HL_NAV.children.clear(); HL_NAV.total = topics.length;
       HL_NAV.archiveCount = topics.filter(t => t.archivedAt != null).length;
-      hlNavPageAt('', 0).loaded = true;
+      hlNavPageAt('').loaded = true;
       for (const topic of topics) {
-        const path = typeof hlTopicPath === 'function' ? hlTopicPath(topic.id) : [topic];
         const archive = topic.archivedAt != null;
-        const page = hlNavPageAt(archive ? HL_ARCHIVE_NODE : topic.parentId || '', archive ? 1 : Math.max(path.length - 1, 0));
+        const page = hlNavPageAt(archive ? HL_ARCHIVE_NODE : topic.parentId || '');
         page.loaded = true; page.ids.push(topic.id);
         if (topic.parentId && !archive) HL_NAV.children.set(topic.parentId, true);
       }
