@@ -25,6 +25,7 @@ if (typeof onTreeFold === 'function') onTreeFold('hl-tree', function (_, id, ope
   if (!opening) { HL_NAV.expand = null; hlTopicFoldsForget(id); }
   if (typeof hlNavTouch === 'function') hlNavTouch(hlTreeId(id));
   hlTopicFoldsSave();
+  if (opening) hlNavFollow();
   hlDrawSoon();
 });
 function hlTopicFolds() { return foldTreeEnsure('hl-tree'); }
@@ -255,7 +256,7 @@ function hlNavTreeBranch(parentKey) {
   const parent = hlTreeId(parentKey);
   HL_NAV_BRANCH.get(parent);
   const page = HL_NAV.pages.get(parent);
-  if (parent && (!page?.loaded || page.stale) && !page?.failed) return { pending: true, items: [] };
+  if (parent && !page?.loaded && !page?.failed) return { pending: true, items: [] };
   const keys = hlNavRows(parent).map(function (topic) { return topic.id; });
   if (page?.failed || page?.next) keys.push('@more:' + parent);
   if (!parent && HL_NAV.archiveCount) keys.push(HL_ARCHIVE_NODE);

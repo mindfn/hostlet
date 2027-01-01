@@ -13,7 +13,7 @@ type Operation = StatusSet | StatusMove;
 const nonempty = (metric: TopicMetric) => Array.isArray(metric) ? metric.length !== 0 : metric !== 0;
 
 /** Sources own their data. This service orders their sparse snapshots and path changes on the console stream. */
-export function makeTopicStatus(ctx: Ctx, pathOf: (id: string, includeDeleted?: boolean) => Topic[]) {
+export function makeTopicStatus(ctx: Ctx, pathOf: (id: string, includeDeleted?: boolean) => Topic[], treeVersion: () => number) {
   const push = ctx.get('push');
   const epoch = newId('nav');
   let seq = 0;
@@ -21,7 +21,7 @@ export function makeTopicStatus(ctx: Ctx, pathOf: (id: string, includeDeleted?: 
   /** Several sources may tell one kind of state, each for the topics it knows: what they say of one topic is put together. */
   const sources = new Map<string, Set<Read>>();
   const version = () => ({ epoch, seq });
-  ctx.on('push.connected', ({ id }) => push.send('topic.status_ready', version(), id));
+  ctx.on('push.connected', ({ id }) => push.send('topic.status_ready', { ...version(), treeVersion: treeVersion() }, id));
 
   function publish(operations: Operation[]) {
     if (!operations.length) return;

@@ -27,7 +27,7 @@ const scripts = scriptPaths.map((path) => new Script(read(path), { filename: pat
 
 /** Run the console's navigation with its real page declarations, without mounting the views. */
 /** `early`: library files the page loads before the console app (index.html order), for code that registers on load. */
-function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), early: string[] = [], liveRecipients = false) {
+function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), early: string[] = [], liveRecipients = false, appNode: object | null = null) {
   const layers = new Map<string, object>();
   const heard: Array<[string, (event: unknown) => void]> = [];
   const addEventListener = (type: string, fn: (event: unknown) => void) => { heard.push([type, fn]); };
@@ -49,7 +49,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
     },
     document: {
       visibilityState: 'visible',
-      body: { classList: { toggle() {} } }, addEventListener, getElementById() { return null; }, querySelector() { return null; },
+      body: { classList: { toggle() {} } }, addEventListener, getElementById(id: string) { return id === 'app' ? appNode : null; }, querySelector() { return null; },
       querySelectorAll(selector: string) { return layers.has(selector) ? [layers.get(selector)] : []; },
     },
     window: { addEventListener },
@@ -88,15 +88,14 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
       const topics = [...HL.topics.values()];
       HL_TOPIC_CATALOG = new Set(topics.map(t => t.id));
       HL_NAV.pages.clear();
-      HL_NAV_DEPTH.length = 0;
       HL_NAV.children.clear();
       HL_NAV.total = topics.length;
       HL_NAV.archiveCount = topics.filter(t => t.archivedAt != null).length;
-      hlNavPageAt('', 0).loaded = true;
+      hlNavPageAt('').loaded = true;
       for (const topic of topics) {
         const path = typeof hlTopicPath === 'function' ? hlTopicPath(topic.id) : [topic];
         const archive = topic.archivedAt != null;
-        const page = hlNavPageAt(archive ? HL_ARCHIVE_NODE : topic.parentId || '', archive ? 1 : Math.max(path.length - 1, 0));
+        const page = hlNavPageAt(archive ? HL_ARCHIVE_NODE : topic.parentId || '');
         page.loaded = true;
         page.ids.push(topic.id);
         if (topic.parentId && !archive) HL_NAV.children.set(topic.parentId, true);
@@ -3087,6 +3086,74 @@ test('sidebar search sends a normalized title query and clears on whitespace', a
   assert.equal(nav.run('HL_NAV.search'), null);
 });
 
+test('navigation reconnect keeps equal-version pages and refreshes changed trees without hiding cached rows', async () => {
+  const nav = topicNav();
+  nav.run(`
+    addTopic('outer'); addTopic('middle', { parentId: 'outer' }); addTopic('leaf', { parentId: 'middle' });
+    addTopic('archived', { archivedAt: 1 });
+    const rootPage = HL_NAV.pages.get(''), branch = HL_NAV.pages.get('outer'), child = HL_NAV.pages.get('middle');
+    const history = HL_NAV.pages.get(HL_ARCHIVE_NODE);
+    hlTopicFolds().outer = hlTopicFolds()['outer/middle'] = hlTopicFolds()[HL_ARCHIVE_NODE] = true;
+    HL_NAV.epoch = 'one'; HL_NAV.treeVersion = 5;
+    const calls = [], listeners = {};
+    const ready = (epoch, treeVersion) => listeners['topic.status_ready']({ data: JSON.stringify({ epoch, seq: 0, treeVersion }) });
+    const release = (call, epoch, treeVersion) => call.resolve({
+      epoch, treeVersion, ancestors: [], pages: call.query.parents.map(({ id }) => ({
+        parent: id, next: null, items: HL_NAV.pages.get(id).ids.map(key => ({ topic: hlTopic(key), hasChildren: hlNavChild(key) })),
+      })),
+    });
+    hlNavListen({ addEventListener: (name, fn) => { listeners[name] = fn; } });
+    hlFetch = (_method, path, query, signal) => path.endsWith('/status')
+      ? Promise.resolve({ epoch: HL_NAV.epoch, seq: 0, operations: [] })
+      : new Promise(resolve => calls.push({ query, signal, resolve }));
+    child.failed = true;
+    ready('one', 5); hlNavFollow();
+  `);
+  assert.deepEqual(nav.value('[calls.length, !!child.failed, !!rootPage.stale, !!branch.stale, !!history.stale]'), [0, false, false, false, false]);
+  nav.run(`
+    child.next = { at: 3, id: 'leaf' };
+    A.hlNavMore({ parent: 'middle' });
+    ready('one', 6); hlNavFollow();
+  `);
+  assert.equal(nav.run('calls[0].signal.aborted'), true);
+  assert.deepEqual(nav.value('calls.slice(1).map(c => c.query)'), [
+    { view: 'tree', parents: [{ id: '' }, { id: 'outer' }, { id: 'middle' }] },
+    { view: 'archive', parents: [{ id: '__archived__' }] },
+  ]);
+  assert.deepEqual(nav.value('treeOrder("outer")'), ['middle']);
+  assert.deepEqual(nav.value('treeOrder("middle").slice(0, 1)'), ['leaf']);
+  assert.deepEqual(nav.value('treeOrder("__archived__")'), ['archived']);
+  nav.run('release(calls[0], "one", 6); release(calls[1], "one", 6); release(calls[2], "one", 6)');
+  await flushConsolePromises();
+  assert.deepEqual(nav.value('[!!rootPage.stale, !!branch.stale, !!child.stale, !!history.stale, child.next]'), [false, false, false, false, null]);
+  nav.run('ready("two", 2); hlNavFollow()');
+  assert.deepEqual(nav.value('[HL_NAV.treeVersion, calls.length, treeOrder("outer")]'), [2, 5, ['middle']]);
+  nav.run('release(calls[3], "one", 8); release(calls[4], "two", 2)');
+  await flushConsolePromises();
+  assert.equal(nav.run('rootPage.stale'), true, 'a response from the previous host cannot replace the cache');
+});
+
+test('opening cold branches batches saved descendants and sends subsequent clicks without waiting', async () => {
+  const nav = topicNav(new Map(), ['pdl/library/rows.js']);
+  nav.run(`
+    addTopic('a'); addTopic('b');
+    HL_NAV.children.set('a', true); HL_NAV.children.set('b', true);
+    const calls = [];
+    hlFetch = (_method, _path, query) => new Promise(resolve => calls.push({ query, resolve }));
+    hlTopicFolds()['a/deep'] = true;
+    hlTopicFolds()['a/deep/deeper'] = true;
+    DRAWER_MEDIA.matches = true;
+    S.navOpen = true;
+    foldTree({ l: 'hl-tree', p: 'a' }, null);
+    foldTree({ l: 'hl-tree', p: 'b' }, null);
+    hlNavFollow();
+  `);
+  assert.deepEqual(nav.value('calls.map(c => c.query.parents)'), [
+    [{ id: 'a' }, { id: 'deep' }, { id: 'deeper' }], [{ id: 'b' }],
+  ]);
+  assert.equal(nav.run('hlNavTreeBranch("b").pending'), true);
+});
+
 test('explicit sibling order governs the tree while search and the archive are ordered by activity', () => {
   const nav = topicNav();
   nav.run(`
@@ -4863,6 +4930,67 @@ test('render reports the original frame error, recovers on the next paint and re
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls)')), ['full paint', 'save', 'full paint', 'local paint']);
   nav.run('ENGINE_PARTS.deferRender = () => { throw fault; }; render(true)');
   assert.equal(nav.run('reported.length === 2 && reported[1] === fault'), true);
+});
+
+test('renderAll keeps nested row stubs through navigation placement and fills shells created by live patches', () => {
+  const nav = consoleNav(false, new Map(), [], false, {});
+  const actual = nav.run(`(() => {
+    const owner = 'view:retained', events = [], shells = new Map();
+    const unit = { key: 'row', html: '<div>old</div>' };
+    const container = { id: 'rows', ownerView: owner, up: [], ctx: { units: [] }, units: new Map([['row', unit]]) };
+    const nextUnit = { html: '', reads: new Set() };
+    const row = { isConnected: true, closest: () => null };
+    const addShell = (key) => shells.set(key, {
+      dataset: { kept: key }, attributes: [],
+      replaceWith(content) { events.push([key, content.firstElementChild.outerHTML]); shells.delete(key); },
+    });
+    document.querySelectorAll = selector => selector === '[data-kept]' ? [...shells.values()] : [];
+    document.createElement = () => ({
+      content: {},
+      set innerHTML(html) { this.content.firstElementChild = { outerHTML: html, getAttribute: () => null }; },
+    });
+    reuseNodes = () => ({});
+    space = ctGridSync = reuseApply = applyTheme = treeFlush = anchorKeepAll = scrimSync = pdlUnitsVerifyRun = () => {};
+    bgState = () => ({});
+    overlaysRead = () => [];
+    navCapture = () => () => true;
+    mountShell = () => addShell('shell');
+    navPlace = () => {
+      events.push(['place', shells.size]);
+      return () => {};
+    };
+    patchEl = () => { addShell('child'); return true; };
+    renderAfter = () => events.push(['after', shells.size]);
+    READ_OWN = null;
+    STATE_SNAP = stateSnap(STATE_READS);
+    RENDER_BEFORE.length = 0;
+    renderLocal = () => false;
+    pieceCanStub = () => true;
+    CT_PIECE[owner] = { sig: '', own: new Set(), up: [], ctx: { units: [] } };
+    ROW_UNITS.set(container.id, container);
+    unitsPlanRows = () => {
+      const child = keptStub('child', '<b>retained</b>');
+      keptStub('shell', '<main>mounted</main>');
+      nextUnit.html = '<div><span>' + child + '</span></div>';
+      return { upgradeViews: [], patches: [{ container, unit, nextUnit, el: row, nested: new Map() }] };
+    };
+    projPieces = () => {
+      CT_SEEN.add(owner); CT_CACHED.add(owner); UNITS_SEEN.add(container.id);
+      return [];
+    };
+    renderView(true);
+    return JSON.stringify({
+      events, html: container.units.get('row').html, kept: Object.keys(KEPT_HTML),
+    });
+  })()`);
+  assert.deepEqual(JSON.parse(actual), {
+    events: [
+      ['shell', '<main>mounted</main>'], ['place', 0],
+      ['child', '<b>retained</b>'], ['after', 0],
+    ],
+    html: '<div><span><b>retained</b></span></div>',
+    kept: [],
+  });
 });
 
 test('a synchronous draft queue failure releases the send lock and leaves the text for retry', async () => {

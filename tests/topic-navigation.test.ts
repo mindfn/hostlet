@@ -5,6 +5,34 @@ import { testHost } from './helpers.ts';
 type Status = { type: 'set'; path: string[]; group: string; values: Record<string, number>; replace?: true };
 type Move = { type: 'move'; from: string[]; to: string[] };
 
+test('each status-ready frame carries the current navigation tree version', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const connect = async () => {
+    const controller = new AbortController();
+    try {
+      const res = await fetch(t.host.url + '/api/events?events=topic.status_ready', {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+      });
+      assert.equal(res.status, 200);
+      let buffer = '';
+      for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) {
+        buffer += chunk;
+        const match = /^event: topic\.status_ready\ndata: ([^\n]+)\n\n/m.exec(buffer);
+        if (match) return JSON.parse(match[1]!);
+      }
+      assert.fail('the stream closed before topic.status_ready');
+    } finally { controller.abort(); }
+  };
+  const before = t.topics.treeVersion();
+  const ready = await connect();
+  assert.deepEqual(ready, { ...t.topics.status.version(), treeVersion: before });
+  const topic = t.topics.create({ title: 'Created during disconnection' });
+  assert.deepEqual(await connect(), { ...t.topics.status.version(), treeVersion: before + 1 });
+  t.topics.update(topic.id, { visibility: 'local' });
+  assert.deepEqual(await connect(), { ...t.topics.status.version(), treeVersion: before + 2 });
+});
+
 test('topic navigation returns one level, searches unloaded topics, and pages by sibling key', async () => {
   const t = await testHost();
   const root = t.topics.create({ title: 'Workspace' });

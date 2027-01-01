@@ -848,7 +848,6 @@ function render(keep, skipTransition) {
     RENDERING = false;
     RENDER_CHANGED = null;
     RENDER_ALL_DIRTY = null;
-    KEPT_HTML = {};
     CT_SEEN = CT_CACHED = null;
     UNITS_SEEN = UNITS_KEPT = null;
     READ_SINK = READ_OWN = null;
@@ -863,7 +862,9 @@ function renderView(keep) {
   RENDER_BEFORE.forEach(function (f) { f(keep); });   /* 画之前的钩子先跑：宿主在这里开这一轮的读取集合，重算视图模型时读到的数据来源也登记得上 */
   const kd = typeof keyedChanged === 'function' ? keyedChanged() : [];
   RENDER_CHANGED = STATE_SNAP ? stateChanged(STATE_SNAP, stateSnap(STATE_READS)).concat(kd) : null;
-  if (!RENDER_CHANGED || !renderLocal(keep, RENDER_CHANGED)) renderAll(keep);
+  try {
+    if (!RENDER_CHANGED || !renderLocal(keep, RENDER_CHANGED)) renderAll(keep);
+  } finally { KEPT_HTML = {}; }
 }
 /* 定义变了：下一次用新一代定义重画。仍保留行的键，让分批绘制知道哪些行已经在页面上；重画后回收消失的容器。 */
 let RENDER_GEN = 0;   /* 第几代定义：组件自己留的画法（列表单元）按它作废 */
@@ -995,6 +996,7 @@ function renderAll(keep) {
     if (livePatches.length) {
       RENDERING = true;
       try { renderRows(livePatches); } finally { RENDERING = false; }
+      keptFill();
     }
   }
   popFieldsPut(popVal);
@@ -1150,7 +1152,6 @@ function keptFill() {
     }
     n.replaceWith(t.content);
   });
-  KEPT_HTML = {};
 }
 /* 局部/行级就地重画后，外层缓存的 HTML 过期，同时必须继承子块新读到的依赖，避免后续整页重画误判留壳 */
 function piecesStale(up, reads) {

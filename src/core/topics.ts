@@ -600,14 +600,14 @@ export function topicsPlugin(home: Home): Plugin {
         const fallback = registered.topicCap?.default ?? true;
         return topic.caps[key] ?? (topic.parentId ? topics.uses(topic.parentId, key, fallback) : fallback);
       };
-      const status = makeTopicStatus(ctx, pathOf);
+      let treeVersion = 0;
+      const status = makeTopicStatus(ctx, pathOf, () => treeVersion);
       const under = (parent: string, includeDeleted = false): Topic[] => index.descendants(parent, includeDeleted).map((id) => all.get(id)!);
       const pathText = (id: string) => pathOf(id).map((t) => t.title).join(' › ');
       const describeRef = (topic: Topic, note?: string): DescribedTopicRef => ({
         topicId: topic.id, title: topic.title, path: pathText(topic.id), summary: topics.summary(topic.id), archivedAt: topic.archivedAt,
         ...(note ? { note } : {}),
       });
-      let treeVersion = 0;
       type Placement = Pick<Topic, 'parentId' | 'archivedAt' | 'deletedAt'>;
       const announce = (topic: Topic, { before, trashChanged, prior, reorderedParent }: {
         before?: Partial<Editable>; trashChanged?: string[]; prior?: Placement | null; reorderedParent?: string;
@@ -766,8 +766,9 @@ export function topicsPlugin(home: Home): Plugin {
         const clearAutoTitle = !opts?.keepAutoTitle && patch.title !== undefined && topic.autoTitle === true;
         const snapshot = opts?.settings && settings.prepare({ ...topic, ...after }, opts.settings, opts.member ? 'member' : 'owner');
         if (!Object.keys(after).length && !clearAutoTitle && !snapshot && !rebalanced.length) return;
-        const orderChanged = ['title', 'tags', 'parentId', 'order'].some((key) => key in after) || rebalanced.length > 0;
-        const prior = orderChanged ? ownedTopic({ ...topic }) : undefined;
+        // Navigation caches complete topic records, including settings used for routing a reply.
+        const rowChanged = Object.keys(after).length > 0 || clearAutoTitle || rebalanced.length > 0;
+        const prior = rowChanged ? ownedTopic({ ...topic }) : undefined;
         const commit = () => {
           const next = clearAutoTitle
             ? (() => { const { autoTitle: _drop, ...rest } = topic; return ownedTopic({ ...rest, ...after }); })()

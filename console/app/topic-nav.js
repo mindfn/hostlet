@@ -36,10 +36,9 @@ function hlNavSyncSelected() {
   HL_NAV_VER.set('showTree', showTree);
 }
 beforeRender(hlNavSyncSelected);
-const HL_NAV_DEPTH = [];
 const HL_NAV = { pages: new Map(), children: new Map(), total: 0, archiveCount: 0, treeVersion: -1, epoch: '',
   requests: new Set(), state: hlTopicStatusIndex(), stateSeq: -1, pendingState: null, search: null, expand: null };
-const HL_NAV_BATCH = 32;
+const HL_NAV_BATCH = 64;
 const HL_NAV_EXPAND_LIMIT = 1000;
 
 function hlTopicPath(id, find = hlTopic) {
@@ -60,16 +59,11 @@ function hlNavRemember(rows) {
 }
 const hlNavQuery = (query, signal) => hlFetch('POST', '/api/topics/navigation', query, signal);
 
-function hlNavPageAt(parent, depth) {
+function hlNavPageAt(parent) {
   let page = HL_NAV.pages.get(parent);
   if (!page) {
-    page = { parent: parent, depth: depth, ids: [], loaded: false, version: -1, next: null };
+    page = { parent: parent, ids: [], loaded: false, version: -1, next: null };
     HL_NAV.pages.set(parent, page);
-    (HL_NAV_DEPTH[depth] ||= []).push(page);
-  } else if (page.depth !== depth) {
-    HL_NAV_DEPTH[page.depth] = HL_NAV_DEPTH[page.depth].filter(function (one) { return one !== page; });
-    (HL_NAV_DEPTH[depth] ||= []).push(page);
-    page.depth = depth;
   }
   return page;
 }
@@ -107,6 +101,11 @@ function hlNavRead(pages, more = false, view = 'tree') {
   return hlNavQuery(query, controller.signal).then(function (data) {
     if (controller.signal.aborted || (HL_NAV.epoch && data.epoch !== HL_NAV.epoch)) return;
     if (data.treeVersion < HL_NAV.treeVersion) return;  /* A newer structural event already arrived. */
+    if (!HL_NAV.epoch && data.epoch) {
+      // The initial navigation read precedes SSE. Use it as the first tree baseline.
+      HL_NAV.epoch = data.epoch;
+      HL_NAV.treeVersion = data.treeVersion;
+    }
     hlNavRemember(data.ancestors);
     for (const item of data.pages) {
       const page = HL_NAV.pages.get(item.parent);
@@ -206,7 +205,7 @@ function hlNavReloadParent(parent, minVersion, wantCount) {
     if (HL.ready && !controller.signal.aborted) hlDrawSoon();
   });
 }
-function hlNavStart() { return hlNavRead([hlNavPageAt('', 0)]); }
+function hlNavStart() { return hlNavRead([hlNavPageAt('')]); }
 
 function hlNavLookup(ids, signal) {
   const revision = HL_NAV.treeVersion;
@@ -408,25 +407,29 @@ function hlNavListen(es) {
   }
   es.addEventListener('topic.status_ready', function (event) {
     const ready = JSON.parse(event.data);
-    const reconnecting = !!HL_NAV.epoch;
-    if (HL_NAV.epoch && ready.epoch !== HL_NAV.epoch) {
-      HL_NAV.treeVersion = -1;
-      HL_NAV.countsVersion = -1;
-      HL_TOPIC_CATALOG = null;
-      HL_TOPIC_CATALOG_VER.touch('list');
-    }
+    const newHost = !!HL_NAV.epoch && ready.epoch !== HL_NAV.epoch;
+    const treeVersion = ready.treeVersion ?? -1;
+    const missedTree = newHost || treeVersion !== HL_NAV.treeVersion;
+    if (newHost) HL_NAV.countsVersion = -1;
     HL_NAV.epoch = ready.epoch;
+    HL_NAV.treeVersion = treeVersion;
     const loading = HL_NAV.pendingState = { ready: ready, updates: [] };
-    if (reconnecting) {
+    for (const page of HL_NAV.pages.values()) hlNavFailed(page, false);
+    if (missedTree) {
+      // Even a response with a newer version cannot continue a cursor from before a missed change.
+      for (const job of HL_NAV.requests) {
+        job.controller.abort();
+        for (const page of job.pages) if (page.request === job) page.request = null;
+      }
+      HL_NAV.requests.clear();
+      for (const page of HL_NAV.pages.values()) if (page.loaded) page.stale = true;
       HL_TOPIC_CATALOG = null;
       HL_TOPIC_CATALOG_VER.touch('list');
-      for (const page of HL_NAV.pages.values()) page.stale = true;
-      HL_NAV_BRANCH.touchAll();
       HL_TOPIC_MISSING.clear();
       if (HL.topic) hlNavLookup([HL.topic.id]).then(hlDrawSoon, hlFail);
       if (hlTopicFiltering()) hlNavSearch();
-      hlDrawSoon();
     }
+    hlDrawSoon();
     /* Updates wait for the snapshot. A failed read retries so the index does not stay frozen until the next reconnect. */
     const load = (delay) => hlFetch('GET', '/api/topics/status').then(function (snapshot) {
       if (HL_NAV.pendingState !== loading || snapshot.epoch !== ready.epoch) return;
@@ -489,18 +492,37 @@ function hlNavFollow() {
   if (!HL.ready || S.space !== 'workspace' || hlTopicFiltering()) return;
   /* Opening the drawer renders the shell, so the same onRender pass resumes pending branches. */
   if (DRAWER_MEDIA.matches ? !S.navOpen : hlNavHidden()) return;
-  const open = hlTopicFolds(), needed = new Map(), extras = hlNavSelectedExtras();
-  const demand = function (page, more) {
-    if (page.request || page.failed) return;
-    const batch = needed.get(page.depth) ?? [];
+  const expand = HL_NAV.expand;
+  if (expand && HL_NAV.requests.size) return;
+  const open = hlTopicFolds(), needed = new Map(), demanded = new Set(), extras = hlNavSelectedExtras();
+  const remembered = new Map();
+  if (!expand) for (const key of Object.keys(open)) {
+    if (!open[key]) continue;
+    const parentKey = key.slice(0, Math.max(0, key.lastIndexOf('/')));
+    const children = remembered.get(parentKey) ?? [];
+    children.push(key);
+    remembered.set(parentKey, children);
+  }
+  const demand = function (page, depth, more) {
+    if (page.request || page.failed || demanded.has(page)) return;
+    demanded.add(page);
+    const level = expand ? depth : 0;
+    const batch = needed.get(level) ?? [];
     batch.push({ page: page, more: more });
-    needed.set(page.depth, batch);
+    needed.set(level, batch);
   };
   let count = 0, foldsChanged = false;
-  const expand = HL_NAV.expand;
   const visit = function (parentKey, depth, inside) {
-    const parent = hlTreeId(parentKey), page = hlNavPageAt(parent, depth);
-    if (!page.loaded || page.stale) { demand(page, false); return; }
+    const parent = hlTreeId(parentKey), page = hlNavPageAt(parent);
+    if (!page.loaded || page.stale) {
+      demand(page, depth, false);
+      if (expand) return;
+      if (!page.loaded && parent && parent !== HL_ARCHIVE_NODE) {
+        // An open path saved by the tree can be read before its cold parent's page comes back.
+        for (const key of remembered.get(parentKey) ?? []) visit(key, depth + 1, false);
+        return;
+      }
+    }
     for (const topic of hlNavRows(parent, extras)) {
       const key = hlTreeKey(parentKey, topic.id);
       const scope = inside || expand?.root === topic.id;
@@ -512,19 +534,19 @@ function hlNavFollow() {
       }
       if (open[key]) visit(key, depth + 1, scope);
     }
-    if (expand && inside && count < HL_NAV_EXPAND_LIMIT && page.next) demand(page, true);
+    if (expand && inside && count < HL_NAV_EXPAND_LIMIT && page.next) demand(page, depth, true);
   };
   visit('', 0, !!expand && !expand.root);
   if (HL_NAV.archiveCount && open[HL_ARCHIVE_NODE]) visit(HL_ARCHIVE_NODE, 1, false);
   if (foldsChanged) { hlTopicFoldsSave(); hlDrawSoon(); }
-  if (HL_NAV.requests.size) return;
   const layer = Math.min(...needed.keys());
   const pages = needed.get(layer);
   if (!pages?.length) { HL_NAV.expand = null; return; }
   const tree = pages.filter(function ({ page, more }) { return page.parent !== HL_ARCHIVE_NODE && more === pages[0].more; })
     .slice(0, HL_NAV_BATCH).map(function ({ page }) { return page; });
+  const archive = pages.find(function ({ page }) { return page.parent === HL_ARCHIVE_NODE; });
   if (tree.length) hlNavRead(tree, pages[0].more).catch(hlFail);
-  else hlNavRead([pages[0].page], false, 'archive').catch(hlFail);
+  if (archive && (!expand || !tree.length)) hlNavRead([archive.page], archive.more, 'archive').catch(hlFail);
 }
 onRender(hlNavFollow);
 
