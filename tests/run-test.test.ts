@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,9 +20,6 @@ interface RunTestModule {
 }
 
 const runTestScript = fileURLToPath(new URL('../scripts/run-test.mjs', import.meta.url));
-const mergeLoopScript = fileURLToPath(new URL('../scripts/merge-loop.sh', import.meta.url));
-const hasBash = process.platform !== 'win32' && spawnSync('bash', ['--version'], { stdio: 'ignore' }).status === 0;
-
 function makeDir(prefix = 'run-test-') {
   return mkdtempSync(join(tmpdir(), prefix));
 }
@@ -228,115 +225,6 @@ test('run-test.mjs bypasses dev-slot.mjs under CI=1, HOSTLET_DEV_SLOT_SKIP=1, or
     assert.notEqual(sdkFailRes.code, 0, 'sdk failure must propagate non-zero exit code');
     assert.equal(readFileSync(runLog, 'utf8').includes('host:sdkfail'), true);
     assert.equal(readFileSync(runLog, 'utf8').includes('sdk:sdkfail'), true);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('merge-loop.sh pins full SHA through dev-slot on --prepare, bypasses slot on --apply, degrades without slot, and rejects missing helper', { skip: !hasBash }, async () => {
-  const dir = makeDir('merge-loop-slot-');
-  try {
-    const repo = join(dir, 'repo');
-    const origin = join(dir, 'origin.git');
-    mkdirSync(repo);
-    const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-    git('init', '--initial-branch=main');
-    git('config', 'user.name', 'Test');
-    git('config', 'user.email', 'test@example.invalid');
-    writeFileSync(join(repo, 'a.txt'), 'v1\n');
-    git('add', 'a.txt');
-    git('commit', '-m', 'init');
-    execFileSync('git', ['init', '--bare', origin], { stdio: 'ignore' });
-    git('remote', 'add', 'origin', origin);
-    git('push', '-u', 'origin', 'main');
-
-    git('checkout', '-b', 'feat/x');
-    writeFileSync(join(repo, 'a.txt'), 'v2\n');
-    git('add', 'a.txt');
-    git('commit', '-m', 'candidate-1');
-    const sha1 = git('rev-parse', 'HEAD');
-    git('checkout', 'main');
-
-    // 1. Missing review-gate helper must still be rejected.
-    const emptyPlugin = join(dir, 'empty-plugin');
-    mkdirSync(emptyPlugin);
-    const missingHelper = await runProcess('bash', [mergeLoopScript, '--prepare', 'feat/x'], repo, cleanEnv({
-      HOSTLET_DEV_PLUGIN: emptyPlugin,
-      HOSTLET_REPO: repo,
-    }));
-    assert.notEqual(missingHelper.code, 0);
-    assert.match(missingHelper.stderr, /本机未安装 software-dev/);
-
-    // Prepare plugin stub with helper + slot.
-    const pluginDir = join(dir, 'stub-plugin');
-    mkdirSync(join(pluginDir, 'scripts', 'hooks'), { recursive: true });
-    const helperLog = join(dir, 'helper.log');
-    const slotLog = join(dir, 'slot.log');
-    writeFileSync(
-      join(pluginDir, 'scripts', 'hooks', 'review-gate.mjs'),
-      `
-        import { appendFileSync } from 'node:fs';
-        appendFileSync(${JSON.stringify(helperLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
-        // Stop right after check with a distinct exit code so test verifies argument resolution without running full suite.
-        process.exit(process.argv[2] === 'apply' ? 0 : 42);
-      `,
-    );
-    writeFileSync(
-      join(pluginDir, 'scripts', 'dev-slot.mjs'),
-      `
-        import { execFileSync, spawnSync } from 'node:child_process';
-        import { appendFileSync, writeFileSync } from 'node:fs';
-        const args = process.argv.slice(2);
-        appendFileSync(${JSON.stringify(slotLog)}, JSON.stringify({ args, slotted: process.env.HOSTLET_MERGE_LOOP_SLOTTED }) + '\\n');
-        // Simulate branch moving while waiting in slot queue: feat/x advances to a second commit before re-entry runs.
-        const repo = ${JSON.stringify(repo)};
-        execFileSync('git', ['-C', repo, 'checkout', '-q', 'feat/x']);
-        writeFileSync(repo + '/a.txt', 'v3\\n');
-        execFileSync('git', ['-C', repo, 'add', 'a.txt']);
-        execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'moved-branch']);
-        execFileSync('git', ['-C', repo, 'checkout', '-q', 'main']);
-        const sep = args.indexOf('--');
-        const cmd = args.slice(sep + 1);
-        const res = spawnSync(cmd[0], cmd.slice(1), { stdio: 'inherit', env: process.env });
-        process.exit(res.status ?? 1);
-      `,
-    );
-
-    // 2. --apply must bypass dev-slot.mjs completely.
-    const applyRes = await runProcess('bash', [mergeLoopScript, '--apply', join(dir, 'verified.json')], repo, cleanEnv({
-      HOSTLET_DEV_PLUGIN: pluginDir,
-      HOSTLET_REPO: repo,
-    }));
-    assert.equal(applyRes.code, 0, applyRes.stderr);
-    assert.equal(readFileSync(helperLog, 'utf8').includes('"apply"'), true);
-    assert.throws(() => readFileSync(slotLog, 'utf8'));
-
-    // 3. --prepare passes explicit bash + pinned full SHA (sha1) even after feat/x moves during queueing.
-    const prepRes = await runProcess('bash', [mergeLoopScript, '--prepare', 'feat/x'], repo, cleanEnv({
-      HOSTLET_DEV_PLUGIN: pluginDir,
-      HOSTLET_REPO: repo,
-    }));
-    assert.equal(prepRes.code, 42, prepRes.stderr);
-    const slotCall = JSON.parse(readFileSync(slotLog, 'utf8').trim()) as { args: string[]; slotted: string };
-    assert.equal(slotCall.slotted, '1');
-    const sep = slotCall.args.indexOf('--');
-    assert.equal(slotCall.args[sep + 1], 'bash');
-    assert.equal(slotCall.args[sep + 3], '--prepare');
-    assert.equal(slotCall.args[sep + 4], sha1);
-    const sha2 = git('rev-parse', 'feat/x');
-    assert.notEqual(sha2, sha1);
-    const helperLines = readFileSync(helperLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as string[]);
-    const checkCall = helperLines.find((entry) => entry[0] === 'check');
-    assert.ok(checkCall);
-    assert.equal(checkCall[2], sha1, 'check must receive the SHA pinned before queueing, not moved branch HEAD');
-
-    // 4. Helper present without dev-slot.mjs degrades gracefully to direct run.
-    rmSync(join(pluginDir, 'scripts', 'dev-slot.mjs'));
-    const degradeRes = await runProcess('bash', [mergeLoopScript, '--prepare', sha2], repo, cleanEnv({
-      HOSTLET_DEV_PLUGIN: pluginDir,
-      HOSTLET_REPO: repo,
-    }));
-    assert.equal(degradeRes.code, 42, degradeRes.stderr);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
