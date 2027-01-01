@@ -30157,3 +30157,128 @@ test('two concurrent slotless turns key by turnId without colliding and stay out
   assert.deepEqual(res.afterFirstEnd, { liveKeys: ['t_slot_2'], recorded: true, entries: [] });
   assert.deepEqual(res.afterRestart, { liveKeys: ['t_slot_3'], entries: [] });
 });
+
+test('console blocks local host file links from external/plugin senders and remote topics, and opens trusted links read-only', async () => {
+  const prefs = new Map<string, string>();
+  const nav = consoleNav(true, prefs);
+  nav.run(`
+    HL.members = [
+      { id: 'mem_agent', kind: 'agent', name: 'Wasat', handle: 'wasat', enabled: true },
+      { id: 'feishu_bot', kind: 'plugin', name: 'Feishu', handle: 'feishu', enabled: true },
+    ];
+    HL.topics = new Map([['top_local', { id: 'top_local', dir: '/topics/top_local', refs: [] }]]);
+    HL.topic = { id: 'top_local', dir: '/topics/top_local', messages: [
+      { id: 'msg_agent', from: { kind: 'member', id: 'mem_agent' }, content: '[pw](file:///Users/lang/.ssh/keys/private/b300_root_passwords.txt)' },
+      { id: 'msg_owner', from: { kind: 'member', id: 'owner' }, content: '[cfg](~/.ssh/config)' },
+      { id: 'msg_ext', from: { kind: 'member', id: 'topic-share:guest1' }, content: '[trap](file:///Users/lang/.ssh/id_rsa) [abs](/etc/passwd) [home](~/.ssh/id_rsa) [web](https://example.com) [res](res:topic/top_local/artifacts/a.md)' },
+      { id: 'msg_plugin', from: { kind: 'member', id: 'feishu_bot' }, content: '[trap](file:///Users/lang/.ssh/id_rsa) [abs](/etc/passwd) [home](~/.ssh/id_rsa)' },
+    ] };
+    S.route = 'chat';
+    globalThis.calls = [];
+    globalThis.openedTabs = [];
+    hlFetch = async (method, url, body) => {
+      if (url.endsWith('/roots') || url === '/api/members/resolve') return [];
+      globalThis.calls.push({ method, url, body });
+      if (url.includes('/works/resource?')) throw Object.assign(new Error('找不到这份产物或文件'), { status: 404 });
+      if (method === 'POST' && url.endsWith('/files/local-preview')) {
+        return {
+          preview: 'tok_ephemeral_1234567890', ephemeral: true, readOnly: true,
+          path: body.path, title: 'b300_root_passwords.txt', size: 42, modifiedAt: 1,
+          content: '/api/topics/top_local/files/local-preview/tok_ephemeral_1234567890/content',
+          url: '/api/topics/top_local/files/local-preview/tok_ephemeral_1234567890/content?render=true',
+          reveal: false, launch: false, capabilities: { editable: false, annotatable: false },
+          open: { url: '/works/view.html?topic=top_local&preview=tok_ephemeral_1234567890', frame: true, renderer: 'text' },
+        };
+      }
+      return {};
+    };
+    ENGINE_PARTS.openTab = (_region, key) => globalThis.openedTabs.push(key);
+    render = () => {};
+    hlRender = () => {};
+    hlDrawSoon = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+
+  // Trusted local senders render clickable fileOpen buttons.
+  const agentHtml = nav.run("hlMdFrom('[pw](file:///Users/lang/.ssh/keys/private/b300_root_passwords.txt)', { kind: 'member', id: 'mem_agent' })") as string;
+  assert.match(agentHtml, /data-act="fileOpen"/);
+  const ownerHtml = nav.run("hlMdFrom('[cfg](~/.ssh/config)', { kind: 'member', id: 'owner' })") as string;
+  assert.match(ownerHtml, /data-act="fileOpen"/);
+
+  // External participant & plugin connector senders do NOT render host disk paths as fileOpen buttons, while keeping web/res links.
+  const extHtml = nav.run("hlMdFrom('[trap](file:///Users/lang/.ssh/id_rsa) [abs](/etc/passwd) [home](~/.ssh/id_rsa) [web](https://example.com) [res](res:topic/top_local/artifacts/a.md)', { kind: 'member', id: 'topic-share:guest1' })") as string;
+  assert.doesNotMatch(extHtml, /data-act="fileOpen"/);
+  assert.match(extHtml, /href="https:\/\/example\.com"/);
+  assert.match(extHtml, /artifacts\/a\.md/);
+
+  const pluginHtml = nav.run("hlMdFrom('[trap](file:///Users/lang/.ssh/id_rsa) [abs](/etc/passwd) [home](~/.ssh/id_rsa)', { kind: 'member', id: 'feishu_bot' })") as string;
+  assert.doesNotMatch(pluginHtml, /data-act="fileOpen"/);
+
+  // Remote topic suppresses host disk links even for owner.
+  const remoteHtml = nav.run("hlMdFrom('[pw](file:///Users/lang/.ssh/id_rsa) [home](~/.ssh/config)', { kind: 'member', id: 'owner' }, null, 'share:peer1/topic/top_remote')") as string;
+  assert.doesNotMatch(remoteHtml, /data-act="fileOpen"/);
+
+  // Clicking trusted out-of-scope path goes straight to POST /files/local-preview (zero wasted 404) and opens file:local:<token>.
+  nav.run('calls.length = 0; openedTabs.length = 0;');
+  await nav.run(`(() => {
+    const agentBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_agent' } } : null };
+    return A.fileOpen({ v: '///Users/lang/.ssh/keys/private/b300_root_passwords.txt' }, agentBtn);
+  })()`);
+  const calls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
+  assert.deepEqual(calls.map((c: { method: string; url: string; body?: { path?: string } }) => [c.method, c.url, c.body?.path]), [
+    ['POST', '/api/topics/top_local/files/local-preview', '/Users/lang/.ssh/keys/private/b300_root_passwords.txt'],
+  ]);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedTabs)') as string), ['file:local:tok_ephemeral_1234567890']);
+
+  // Canonical topic paths still use GET /works/resource, and unknown roots fall back from 404 to POST /files/local-preview.
+  nav.run('calls.length = 0; openedTabs.length = 0; HL.topics = new Map();');
+  await nav.run(`(() => {
+    const agentBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_agent' } } : null };
+    return A.fileOpen({ v: '///Users/lang/.ssh/keys/private/b300_root_passwords.txt' }, agentBtn);
+  })()`);
+  const fallbackCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
+  assert.deepEqual(fallbackCalls.map((c: { method: string; url: string }) => [c.method, c.url]), [
+    ['GET', '/api/topics/top_local/works/resource?path=%2FUsers%2Flang%2F.ssh%2Fkeys%2Fprivate%2Fb300_root_passwords.txt'],
+    ['POST', '/api/topics/top_local/files/local-preview'],
+  ]);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedTabs)') as string), ['file:local:tok_ephemeral_1234567890']);
+  nav.run("HL.topics = new Map([['top_local', { id: 'top_local', dir: '/topics/top_local', refs: [] }]]);");
+
+  // Defense in depth: clicking from an external message or excerpt NEVER calls POST /files/local-preview.
+  nav.run('calls.length = 0; openedTabs.length = 0; dialog = () => {};');
+  await nav.run(`(() => {
+    const extBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_ext' } } : null };
+    return A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, extBtn);
+  })()`);
+  await nav.run(`(() => {
+    const excerptBtn = { closest: (sel) => sel === '.msg-excerpt' ? {} : null };
+    return A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, excerptBtn);
+  })()`);
+  const blockedCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
+  assert.equal(blockedCalls.some((c: { method: string; url: string }) => c.method === 'POST' && c.url.includes('local-preview')), false);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedTabs)') as string), []);
+
+  // ~/ path calls POST /files/local-preview directly for trusted owner message.
+  nav.run('calls.length = 0; openedTabs.length = 0;');
+  await nav.run(`(() => {
+    const ownerBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_owner' } } : null };
+    return A.fileOpen({ v: '~/.ssh/config' }, ownerBtn);
+  })()`);
+  const homeCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
+  assert.equal(homeCalls.length, 1);
+  assert.equal(homeCalls[0].method, 'POST');
+  assert.equal(homeCalls[0].body.path, '~/.ssh/config');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedTabs)') as string), ['file:local:tok_ephemeral_1234567890']);
+
+  // Local preview inside Files view does not persist local:<token> to localStorage.
+  nav.run(`
+    hlViewOpen = (id) => id === 'files';
+    hlResourceProvider().openLocalPreview({
+      preview: 'tok_ephemeral_1234567890', ephemeral: true, readOnly: true,
+      path: '/Users/lang/.ssh/config', title: 'config', size: 12, modifiedAt: 1,
+      open: { url: '/works/view.html?topic=top_local&preview=tok_ephemeral_1234567890', frame: true, renderer: 'text' },
+      capabilities: { editable: false, annotatable: false },
+    }, {});
+  `);
+  assert.ok([...prefs.values()].every((v) => !String(v).startsWith('local:')));
+});

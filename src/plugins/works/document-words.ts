@@ -24,6 +24,10 @@ export const documentWords = {
     lockError: '错误值单元格为只读',
     lockComplex: '复杂结构单元格为只读',
     lockProtected: '受保护工作表为只读',
+    localPreviewBadge: '只读预览',
+    localPreviewTruncated: '仅预览前 {0}（共 {1}）',
+    localPreviewTooLarge: '文件过大（{0}），暂不支持在线渲染，请直接下载原件。',
+    localPreviewDownload: '下载原件',
   },
   en: {
     mode: 'File mode', read: 'Read', edit: 'Edit', more: 'More', reload: 'Reload',
@@ -51,5 +55,9 @@ export const documentWords = {
     lockError: 'Error cell is read-only',
     lockComplex: 'Complex cell is read-only',
     lockProtected: 'Protected sheet is read-only',
+    localPreviewBadge: 'Read-only',
+    localPreviewTruncated: 'Previewing first {0} of {1}',
+    localPreviewTooLarge: 'File is too large ({0}) for inline rendering. Download the original instead.',
+    localPreviewDownload: 'Download original',
   },
 };

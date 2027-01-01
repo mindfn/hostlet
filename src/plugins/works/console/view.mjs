@@ -376,14 +376,27 @@ export default function (ui) {
   }
 
   /* `<root>:<path>`: the root is 0, or the id of a directory, which may have a colon of its own. */
-  function parseKey(key) { const i = key.startsWith('0:') ? 1 : key.indexOf(':', key.indexOf('ref_')); return { root: key.slice(0, i), path: key.slice(i + 1) }; }
-  /* The root a place in Files is under, by its key in the tree or by its address. An attachment is under none. */
+  function isLocalPreviewKey(key) { return typeof key === 'string' && key.startsWith('local:'); }
+  function parseKey(key) {
+    if (isLocalPreviewKey(key)) return { root: '', path: filesState.files[key]?.path || key };
+    const i = key.startsWith('0:') ? 1 : key.indexOf(':', key.indexOf('ref_'));
+    return { root: key.slice(0, i), path: key.slice(i + 1) };
+  }
+  /* The root a place in Files is under, by its key in the tree or by its address. An attachment or local preview is under none. */
   function rootIn(key) {
+    if (isLocalPreviewKey(key)) return undefined;
     if (!isAddress(key)) return parseKey(key).root;
     const [, at, kind, id, path] = /^(res:|[^/]+\/)([^/]+)\/([^/]+)\/(.*)/.exec(key), owner = at === 'res:' ? id : at + kind + '/' + id;
     return kind === 'ref' ? owner : owner === filesState.topic && path.startsWith('artifacts/') ? '0' : undefined;
   }
-  function isAddress(key) { return !!ui.readAddress(key).resource; }
+  function isAddress(key) { return !isLocalPreviewKey(key) && !!ui.readAddress(key).resource; }
+  function localPreviewFileState(view) {
+    return {
+      path: view.path, title: view.title, preview: view.preview, ephemeral: true, readOnly: true,
+      size: view.size, modifiedAt: view.modifiedAt, url: view.url, capabilities: view.capabilities,
+      renderer: view.open?.renderer, viewer: view.open?.url, kind: 'viewer',
+    };
+  }
   function fileParams(key) { return isAddress(key) ? { resource: key } : parseKey(key); }
   function treeParent(key) {
     const { root, path } = parseKey(key);
@@ -451,13 +464,13 @@ export default function (ui) {
   function setFilesPick(path) {
     filesState.filesPick = path;
     filesState.filesResume = '';
-    if (filesState.topic) ui.store.set(lastFileKey(filesState.topic), path);
+    if (filesState.topic) ui.store.set(lastFileKey(filesState.topic), isLocalPreviewKey(path) ? '' : path);
   }
 
   function fileKey(path) {
     const id = 'file:' + path;
     ui.registerTempView({
-      id, view: 'ws.file', requireOp: 'files.read', title: (filesState.files[path]?.path || parseKey(path).path).split('/').pop(), icon: 'file',
+      id, view: 'ws.file', requireOp: 'files.read', title: filesState.files[path]?.title || (filesState.files[path]?.path || parseKey(path).path).split(/[\\/]/).pop(), icon: 'file',
       data: function () { return ui.vm(ui.key('hlFile'), path, filesState.topic); },
     });
     return id;
@@ -470,7 +483,11 @@ export default function (ui) {
     if (cached && !force) return cached.reading || Promise.resolve(cached);
     if (force) filesState.fileVer[p] = (filesState.fileVer[p] || 0) + 1;
     const files = filesState.files, ver = filesState.fileVer[p];
-    const reading = ui.request('GET', ui.apiPath('/api/topics/:id/file', { id: current.id }, fileParams(p)))
+    const request = isLocalPreviewKey(p)
+      ? ui.request('GET', ui.apiPath('/api/topics/:id/files/local-preview/:token', { id: current.id, token: p.slice(6) }))
+        .then(localPreviewFileState)
+      : ui.request('GET', ui.apiPath('/api/topics/:id/file', { id: current.id }, fileParams(p)));
+    const reading = request
       .catch(function (e) { return { problem: String(e.message || e) }; })
       .then(function (f) {
         if (filesState.files !== files || filesState.fileVer[p] !== ver) return;
@@ -494,16 +511,17 @@ export default function (ui) {
     fileVer.get(p);
     fileRead(p, false);
     const f = filesState.files[p], path = f.path || parseKey(p).path, mode = filesState.mode[p] || 'render';
-    const html = f.renderer === 'html', frameKey = fileFrameKey(p, topic);
+    const localPreview = isLocalPreviewKey(p) || !!f.ephemeral;
+    const html = !localPreview && f.renderer === 'html', frameKey = fileFrameKey(p, topic);
     /* A page is shown in place only from its source; the viewer shows it without. */
-    const viewer = filesState.locations[p] || ((!html || ui.cant(topic, 'files.preview_source')) && f.viewer);
+    const viewer = filesState.locations[p] || (localPreview ? f.viewer : ((!html || ui.cant(topic, 'files.preview_source')) && f.viewer));
     const preview = html && !viewer && mode === 'render' ? f.url : '';
     const text = !preview && !viewer && f.kind === 'text', image = !viewer && f.kind === 'image';
     const showMd = text && !!f.text && f.renderer === 'markdown' && mode === 'render';
     return {
       path, key: p, canGoBack, toolbar: canGoBack || !viewer || !!slot,
       side: slot?.side || 'left', canClose: !!slot, canLink: slot?.canLink, linkLabel: ui.tc(filesState.link ? 'hl.files.linkOff' : 'hl.files.linkOn'),
-      canReveal: !ui.cant(topic, 'files.reveal'), revealLabel: revealLabel(false),
+      canReveal: !localPreview && !ui.cant(topic, 'files.reveal'), revealLabel: revealLabel(false),
       problem: f.problem || (!viewer && f.kind === 'binary' ? ui.tc('hl.files.binaryNotice', ui.formatSize(f.size)) : f.loading ? ui.tc('hl.common.loading') : ''),
       text: showMd ? f.text : f.text || '', mode, canPreview: html && !viewer, preview,
       previewTools: { frame: frameKey }, viewer, frameKey, canDocumentTools: text && f.capabilities?.annotatable,
@@ -589,7 +607,7 @@ export default function (ui) {
   }
   /* A tree path and a resource address can name the same original. */
   function originalOf(key) {
-    if (!key || isAddress(key)) return key;
+    if (!key || isAddress(key) || isLocalPreviewKey(key)) return key;
     const listed = filesState.dirs[treeParent(key)];
     return filesState.files[key]?.resource || (Array.isArray(listed) && listed.find(function (e) { return e.path === key; })?.resource) || key;
   }
@@ -990,7 +1008,7 @@ export default function (ui) {
     return ui.documents.openSource(topicId, { resource });
   }
 
-  function openMarkdownPath(raw) {
+  function openMarkdownPath(raw, _el, opts) {
     const current = ui.topic();
     if (!current || !raw) return;
     const mounted = ui.parseFileMount(raw);
@@ -998,8 +1016,27 @@ export default function (ui) {
     let p = String(raw).trim().replace(/^file:/i, '').replace(/^\/\/localhost\//i, '/').replace(/^\/{2,}/, '/').replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
     try { p = decodeURIComponent(p); } catch (_) {}
     if (!p) return;
-    if (p.startsWith('/')) return ui.documents.openSource(current.id, { path: p });
+    if (p.startsWith('/') || p.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(p)) {
+      if (ui.away(current.id)) return;
+      return ui.documents.openSource(current.id, { path: p }, { allowLocalPreview: !!opts?.allowLocalPreview });
+    }
     return actions.hlFileOpen({ p: '0:' + p.replace(/^\.\//, '') });
+  }
+
+  function openLocalPreview(view, opts) {
+    const topic = ensureTopic();
+    if (!topic || !view?.preview) return;
+    fileOpenTurn++;
+    cancelPreviewLocation();
+    const key = 'local:' + view.preview;
+    filesState.files[key] = localPreviewFileState(view);
+    delete filesState.locations[key];
+    fileVer.touch(key);
+    if (opts?.current?.() === false) return;
+    if (ui.viewOpen(FILES_VIEW_ID)) pickFile(key, true);
+    else ui.panel.openTab(fileKey(key));
+    opts?.after?.();
+    return filesState.files[key];
   }
 
   async function openResourceFile(source, open, opts) {
@@ -1542,10 +1579,23 @@ export default function (ui) {
 
   ui.registerResourceProvider({
     resetTopic,
-    resolveResource: function (topicId, { resource, path, locator }, sourceTopicId = topicId) {
+    resolveResource: function (topicId, { resource, path, locator }, sourceTopicId = topicId, opts) {
+      const allowLocalPreview = !!opts?.allowLocalPreview && !ui.away(topicId);
+      const localPreview = function () {
+        return ui.request('POST', ui.apiPath('/api/topics/:id/files/local-preview', { id: topicId }), {
+          path, ...(locator ? { locator: JSON.stringify(locator) } : {}),
+        });
+      };
+      const hasKnownRoots = filesState.roots.length > 0 || ui.topics().some(function (t) { return !!t?.dir; });
+      if (path !== undefined && allowLocalPreview && (path.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(path) || (hasKnownRoots && !canOpenPath(path)))) {
+        return localPreview();
+      }
       const params = new URLSearchParams(path !== undefined ? { path } : { resource, sourceTopicId });
       if (locator) params.set('locator', JSON.stringify(locator));
-      return ui.request('GET', ui.apiPath('/api/topics/:id/works/resource', { id: topicId }, params));
+      return ui.request('GET', ui.apiPath('/api/topics/:id/works/resource', { id: topicId }, params)).catch(function (error) {
+        if (path !== undefined && error?.status === 404 && allowLocalPreview) return localPreview();
+        throw error;
+      });
     },
     parseViewerUrl: function (href) {
       const url = href && URL.parse(href, location.origin);
@@ -1562,6 +1612,7 @@ export default function (ui) {
     },
     openFile: actions.hlFileOpen,
     openResourceFile,
+    openLocalPreview,
     openPath: openMarkdownPath,
     panelContent: function (f, a) { return f === 'file' && a && a.p ? fileKey(a.p) : null; },
     fileModel,

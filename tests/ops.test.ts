@@ -589,6 +589,8 @@ test('channel, instances and files declare the console routes and member access'
     'PUT /api/topics/{id}/files/edit': ['files.save', true],
     'POST /api/topics/{id}/reveal': ['files.reveal', null],
     'POST /api/topics/{id}/open': ['files.open', null],
+    'POST /api/topics/{id}/files/local-preview': ['files.local_preview', null],
+    'GET /api/topics/{id}/files/local-preview/{token}': ['files.local_preview_get', null],
   } as const;
   type Operation = {
     operationId: string;
@@ -725,6 +727,7 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     'GET /api/owner/avatar/:file',
     'GET /api/plugins/:name/icon',
     'GET /api/topics/:id/attachments/:name',
+    'GET /api/topics/:id/files/local-preview/:token/content',
     'GET /api/topics/:id/view/files/:path',
     'GET /api/topics/:id/works/content',
     'GET /assets/:file',

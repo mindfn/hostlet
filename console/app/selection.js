@@ -297,11 +297,14 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
       }
       const provider = hlResourceProvider();
       if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
-      return provider.resolveResource(topicId, source, opts.sourceTopicId).then(function (view) {
+      return provider.resolveResource(topicId, source, opts.sourceTopicId, opts).then(function (view) {
         if (!current()) return;
         const resource = source.resource ?? view.resource, target = view.topicId ?? topicId;
         const present = function () {
           if (!current(target)) return;
+          if (view.ephemeral && view.preview && provider.openLocalPreview) {
+            return provider.openLocalPreview(view, { ...opts, unavailable, current: function () { return current(target); } });
+          }
           const { title, open } = view;
           if (view.reveal) return provider.openResourceFile({ resource, locator: source.locator }, open,
             { ...opts, unavailable, current: function () { return current(target); } });

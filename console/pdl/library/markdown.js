@@ -51,14 +51,16 @@ function mdMentions(s) {
    http(s) 在外部打开；file:路径、绝对 / 相对路径（/ ./ ../ ~/ 或带扩展名）打开文件预览；其它保持原文 */
 function mdLinkTarget(u) {
   if (u.startsWith('#') && u.length > 1) return { k: 'anchor', v: u };
-  const m = /^file:(.+)$/.exec(u);
-  if (m) return { k: 'file', v: m[1] };
+  const m = /^file:(.+)$/i.exec(u);
+  if (m) return { k: 'file', v: m[1], host: true };
   if (/^https?:\/\//i.test(u) && URL.parse(u)) return { k: 'url', v: u };
-  if (/^(\/|\.{1,2}\/|~\/)/.test(u) || /^[\p{L}\p{N}_.@%-]+(\/[\p{L}\p{N}_.@%()-]+)*\.\w+(:\d+(-\d+)?)?$/u.test(u)) return { k: 'file', v: u };
+  if (/^(\/|\.{1,2}\/|~\/)/.test(u) || /^[\p{L}\p{N}_.@%-]+(\/[\p{L}\p{N}_.@%()-]+)*\.\w+(:\d+(-\d+)?)?$/u.test(u)) {
+    return { k: 'file', v: u, host: /^(?:\/|~\/)/.test(u) };
+  }
   return null;
 }
 
-function mdConsoleLink(url, tx, ph, keep, bare) {
+function mdConsoleLink(url, tx, ph, keep, bare, allowLocalFiles = true) {
   const t = mdLinkTarget(url.replace(/&amp;/g, '&'));
   if (!t) {
     const custom = MD_REF.link ? MD_REF.link(mdUnesc(url)) : null;
@@ -74,6 +76,7 @@ function mdConsoleLink(url, tx, ph, keep, bare) {
       ? ph('<a class="pdl-inline-link" href="' + h(custom.href) + '"' + attrs + '>') + label + ph('</a>')
       : ph('<button type="button" class="pdl-inline-link"' + attrs + '>') + label + ph('</button>');
   }
+  if (t.k === 'file' && t.host && !allowLocalFiles) return '';
   if (bare && t.k === 'anchor' && MD_REF.bareAnchor && !MD_REF.bareAnchor(mdUnesc(t.v))) return '';
   const chip = mdRef(url);
   if (chip) return ph(chip);
@@ -119,16 +122,17 @@ function mdCodeBlock(html) {
   return '<div class="md-code"><pre><code>' + html + '</code></pre>' +
     btn(tc('common.copy'), { iconOnly: true, icon: 'copy', sm: true, act: 'mdCodeCopy', cls: 'md-code-copy' }) + '</div>';
 }
-function mdLite(src, links) {
+function mdLite(src, links, opts) {
+  const allowLocalFiles = opts?.localFiles !== false;
   return renderMarkdownText(src, {
-    code: (literal) => mdRef(literal, true),
+    code: (literal) => mdRef(literal, allowLocalFiles),
     codeBlock: mdCodeBlock,
     tokens: links && { pattern: links.pattern, render(mark) {
       const link = links.resolve(mark);
       return '<button type="button" class="pdl-inline-link"' + actAttrs(link.act, link.args) + '>' + h(link.text) + '</button>';
     } },
     rich: mdRich,
-    link: mdConsoleLink,
+    link: (url, tx, ph, keep, bare) => mdConsoleLink(url, tx, ph, keep, bare, allowLocalFiles),
     decorate: mdMentions,
   });
 }

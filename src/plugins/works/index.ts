@@ -19,7 +19,8 @@ import type { FileAttribution, FileAuthor, FileVersion, LocalFile } from './file
 import { registerProjectFiles, type ProjectListings } from './project.ts';
 import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
-import { BUILTIN_VIEWERS, viewers } from './viewers.ts';
+import { BUILTIN_VIEWERS, matchBuiltinFileViewer, viewers } from './viewers.ts';
+import { buildLocalPreviewView, createLocalPreviewStore, normalizeLocalPath, sendEphemeralFile, verifyRegularLocalFile } from './local-preview.ts';
 import { documentWords } from './document-words.ts';
 import { cleanupCandidates, coreRecordEntries, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, retentionChecker, scanTopic, storageZone } from './retention.ts';
 
@@ -249,11 +250,17 @@ export default function worksPlugin(home: Home): Plugin {
         }
         for (const refId of before.keys()) changed({ topicId: topic.id, kind: 'deleted', resource: refResource(refId, '') });
       });
+      const localPreviews = createLocalPreviewStore();
+      ctx.effect(() => localPreviews.clear());
+      ctx.on('topic.updated', ({ topic }) => {
+        if (topic.deletedAt !== null) localPreviews.dropTopic(topic.id);
+      });
       ctx.on('topic.purged', ({ topicIds }) => {
         for (const id of topicIds) {
           linkIndex?.delete(id);
           fileTurns.delete(id);
           revisions.delete(id);
+          localPreviews.dropTopic(id);
         }
       });
       ctx.effect(entry.group('works', '一个主题的产物、工作台观测和查看器操作'));
@@ -845,6 +852,16 @@ export default function worksPlugin(home: Home): Plugin {
           });
         },
       }));
+      const parseLocator = (locator?: string): Locator | undefined => {
+        if (!locator) return undefined;
+        let location: Locator;
+        try { location = JSON.parse(locator) as Locator; }
+        catch { throw new HttpError(400, 'locator 须为 JSON 对象'); }
+        const problem = check(locatorField, location, 'locator');
+        if (problem) throw new HttpError(400, problem);
+        validateLocator(location);
+        return location;
+      };
       ctx.effect(entry.op({
         name: 'works.resource', about: '读取资源的查看器、能力及原件内容地址。打开完整路径或提供链接来源主题时，需切题则返回目标主题编号。',
         input: {
@@ -857,14 +874,7 @@ export default function worksPlugin(home: Home): Plugin {
         },
         http: ['GET', '/api/topics/:id/works/resource'],
         run({ id, resource, path, locator, sourceTopicId }) {
-          let location: Locator | undefined;
-          if (locator) {
-            try { location = JSON.parse(locator) as Locator; }
-            catch { throw new HttpError(400, 'locator 须为 JSON 对象'); }
-            const problem = check(locatorField, location, 'locator');
-            if (problem) throw new HttpError(400, problem);
-            validateLocator(location);
-          }
+          const location = parseLocator(locator);
           const topic = need(id);
           let target;
           if (path !== undefined) {
@@ -879,6 +889,45 @@ export default function worksPlugin(home: Home): Plugin {
           if (!target) throw new HttpError(404, '找不到这份产物或文件');
           const view = viewOf(target.topic, target.resource, location);
           return target.topic.id === id ? view : { ...view, topicId: target.topic.id };
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'files.local_preview',
+        about: '在机主控制台解析本机路径：命中本主题、引用目录、已登记产物或其他本机主题时返回规范原件视图，否则签发仅驻留内存的临时只读预览句柄。',
+        input: object({
+          id: { type: 'string', description: '当前主题编号' },
+          path: { type: 'string', description: '本机文件的绝对路径或 ~/ 路径' },
+          locator: { type: 'string', description: 'JSON 编码的定位信息（仅用于命中规范原件时）' },
+        }, ['id', 'path']),
+        http: ['POST', '/api/topics/:id/files/local-preview'], localPage: true, archived: true,
+        run({ id, path, locator }) {
+          if (elsewhere(id)) throw new HttpError(403, '远端主题不能打开本机路径');
+          const location = parseLocator(locator);
+          const topic = need(id);
+          const expanded = normalizeLocalPath(path);
+          const { real, stat } = verifyRegularLocalFile(expanded);
+          const target = readingTarget(topic, topicAtPath(expanded, real), (from) => resolveFilePath(from, real));
+          if (target) {
+            const view = viewOf(target.topic, target.resource, location);
+            return target.topic.id === id ? view : { ...view, topicId: target.topic.id };
+          }
+          const preview = localPreviews.mint(topic.id, real);
+          return buildLocalPreviewView(preview, stat, matchBuiltinFileViewer(real));
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'files.local_preview_get',
+        about: '按临时只读预览句柄读取非主题本机文件的查看器元信息。',
+        input: object({
+          id: { type: 'string', description: '当前主题编号' },
+          token: { type: 'string', description: '临时只读预览句柄' },
+        }, ['id', 'token']),
+        http: ['GET', '/api/topics/:id/files/local-preview/:token'], archived: true,
+        run({ id, token }) {
+          if (elsewhere(id)) throw new HttpError(403, '远端主题不能打开本机路径');
+          const topic = need(id);
+          const { entry, stat } = localPreviews.resolve(topic.id, token);
+          return buildLocalPreviewView(entry, stat, matchBuiltinFileViewer(entry.path));
         },
       }));
       const nameOf = (id: string) => (id ? members.toldName(id) ?? id : '');
@@ -1773,6 +1822,16 @@ export default function worksPlugin(home: Home): Plugin {
         stream.on('error', (error) => res.destroy(error)).pipe(res);
         return HANDLED;
       }, { remoteContent: 'id' }));
+      ctx.effect(entry.route('GET', '/api/topics/:id/files/local-preview/:token/content', ({ params, query, raw, res }) => {
+        if (elsewhere(params.id!)) throw new HttpError(403, '远端主题不能打开本机路径');
+        const topic = need(params.id!);
+        const { entry, stat } = localPreviews.resolve(topic.id, params.token!);
+        return sendEphemeralFile(res, entry.path, stat, raw, {
+          previewText: query.get('preview') === 'text',
+          renderHtml: query.get('render') === 'true',
+          download: query.get('download') === '1',
+        });
+      }));
       // The viewer page and its document libraries, straight from where npm put them.
       const mount = (prefix: string, dir: string) => { if (existsSync(dir)) ctx.effect(entry.files(prefix, dir)); };
       const here = fileURLToPath(new URL('.', import.meta.url));

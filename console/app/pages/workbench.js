@@ -95,9 +95,24 @@ function webOpenBuiltin(url, topicId) {
   if (!provider?.openBuiltinUrl) return false;
   return provider.openBuiltinUrl(url, targetTopic);
 }
+function hlTrustedFileElement(el) {
+  const topicId = HL.topic?.id;
+  if (!topicId || (typeof webAway === 'function' && webAway(topicId))) return false;
+  if (!el || typeof el.closest !== 'function') return true;
+  if (el.closest('.msg-excerpt')) return false;
+  const msgEl = el.closest('.stream-message[data-mid]');
+  if (!msgEl) return true;
+  const mid = msgEl.dataset.mid;
+  if (mid === 'typing' && msgEl.dataset.run) {
+    const live = Object.values(HL.topic.live || {}).find(function (turn) { return turn.messageId === msgEl.dataset.run; });
+    return live ? hlTrustedLocalFileSender({ kind: 'member', id: live.memberId }, topicId) : false;
+  }
+  const m = (HL.topic.messages || []).find(function (one) { return one.id === mid; });
+  return m ? hlTrustedLocalFileSender(m.from, topicId) : false;
+}
 A.fileOpen = function (d, el) {
   if (!HL.topic || !d.v) return;
-  return hlResourceProvider()?.openPath?.(d.v, el);
+  return hlResourceProvider()?.openPath?.(d.v, el, { allowLocalPreview: hlTrustedFileElement(el) });
 };
 function hlWorkbenchShow(url, title, frame, initialUrl, navigate) {
   if (!frame) return hlOpenWebLink(url);

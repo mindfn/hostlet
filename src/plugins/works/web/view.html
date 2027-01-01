@@ -24,6 +24,8 @@
   body { display: flex; flex-direction: column; }
   header { flex: none; display: flex; gap: 8px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); }
   header b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #local-badge { flex: none; padding: 1px 7px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--bg-raised); color: var(--fg-muted); font-size: 11px; white-space: nowrap; }
+  #local-badge[hidden] { display: none; }
   header :is(button, select) { font: inherit; color: inherit; padding: 2px 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--bg-raised); cursor: pointer; }
   header button:hover { background: var(--accent-soft); }
   #document-modes:not([hidden]) { display: flex; border: 1px solid var(--line-strong); border-radius: 6px; overflow: hidden; }
@@ -42,6 +44,10 @@
   #file-actions button:disabled { opacity: .5; cursor: default; }
   #file-status:not([hidden]) { display: flex; align-items: center; gap: 10px; flex: none; padding: 5px 12px; color: var(--fg-muted); border-bottom: 1px solid var(--line); background: var(--bg-raised); font-size: 13px; }
   #file-status-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #file-status.local-preview-status #file-status-text { font-family: var(--font-mono); font-size: 12px; }
+  #file-status-download { flex: none; font: inherit; font-size: 12px; font-weight: 500; padding: 2px 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--bg-page); color: var(--accent); text-decoration: none; white-space: nowrap; }
+  #file-status-download:hover { background: var(--accent-soft); }
+  #file-status-download[hidden] { display: none; }
   #file-status-save { flex: none; font: inherit; font-size: 12px; font-weight: 500; padding: 2px 10px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent-soft); color: var(--accent); cursor: pointer; white-space: nowrap; }
   #file-status-save:hover:not(:disabled) { background: var(--accent); color: var(--bg-raised); }
   #file-status-save:disabled { opacity: .5; cursor: default; }
@@ -132,7 +138,7 @@
 </head>
 <body>
 <header>
-  <b id="title">…</b><span id="note"><span id="sheet-rows"></span><span id="notice"></span></span>
+  <b id="title">…</b><span id="local-badge" hidden></span><span id="note"><span id="sheet-rows"></span><span id="notice"></span></span>
   <button id="md-mode" hidden>源文件</button><select id="sheet-picker" aria-label="工作表" hidden></select>
   <button id="prev" hidden>上一页</button><span id="pos" hidden></span><button id="next" hidden>下一页</button>
   <div id="document-modes" role="group" hidden>
@@ -150,7 +156,7 @@
   </details>
 </header>
 <div id="document-tools"></div>
-<div id="file-status" role="status" hidden><span id="file-status-text"></span><button type="button" id="file-status-save" hidden></button></div>
+<div id="file-status" role="status" hidden><span id="file-status-text"></span><a id="file-status-download" hidden></a><button type="button" id="file-status-save" hidden></button></div>
 <div id="stage"></div>
 <div id="viewer-loading" role="status" aria-live="polite" hidden>
   <div class="viewer-loading-card">
@@ -178,13 +184,15 @@ import { captureRange, locatorFromParam, rangeFor } from './anchors.js';
 import { documentEdit } from './document-edit.js';
 import { keepReadingPosition } from './reading-position.js';
 
-const q = new URLSearchParams(location.search), topic = q.get('topic');
+const q = new URLSearchParams(location.search), topic = q.get('topic'), previewToken = q.get('preview');
 /* A link to one annotation carries only its id (`annotation`, or `locator.annotation` from an in-app address); the
    passage it is anchored to is read from the card, never from the link. */
 const askedLocator = locatorFromParam(q.get('locator'));
 const annotationOf = (locator) => typeof locator?.annotation === 'string' ? locator.annotation : null;
 const annotationId = q.get('annotation') || annotationOf(askedLocator), linkedLocator = annotationOf(askedLocator) ? null : askedLocator;
 let resource = q.get('resource'), linkedReference, capabilities = {};
+const isLocalPreview = !!previewToken && !resource && !annotationId;
+const LOCAL_PREVIEW_OFFICE_LIMIT = 50 * 1024 * 1024;
 webSetApiPath(apiPath);
 const stage = document.getElementById('stage'), $ = (id) => document.getElementById(id);
 let documentTools, viewerEvents, fileEditor, documentReadOnly = true, toolsRevision = 0;
@@ -204,7 +212,7 @@ async function observe(event, locator, payload) {
   if (!response.ok) throw new Error(data.error);
   return data;
 }
-const say = (event, locator) => resource && !fromAfar && observe(event, locator).catch((error) => console.debug('Work observation rejected:', error.message));
+const say = (event, locator) => resource && !fromAfar && !isLocalPreview && observe(event, locator).catch((error) => console.debug('Work observation rejected:', error.message));
 async function workLog(filter) {
   const response = await fetch(apiPath('/api/topics/:id/works/ops', { id: topic }, filter));
   const data = await response.json();
@@ -243,6 +251,15 @@ async function readResource(address, locator) {
   const view = await response.json();
   if (!response.ok) throw new Error(view.error);
   return view;
+}
+async function readLocalPreview(token) {
+  const response = await fetch(apiPath('/api/topics/:id/files/local-preview/:token', { id: topic, token }), { cache: 'no-store' });
+  const view = await response.json();
+  if (!response.ok) throw new Error(view.error);
+  return view;
+}
+function localPreviewContentUrl(token, params) {
+  return apiPath('/api/topics/:id/files/local-preview/:token/content', { id: topic, token }, params);
 }
 async function annotationReference(id) {
   const index = await readDocumentIndex();
@@ -693,11 +710,12 @@ const pager = (count, show) => {
   return goPage(1, true);
 };
 
-function sourceMode(rendered, text, renderedLabel, toggleVisible = true) {
+function sourceMode(rendered, text, renderedLabel, toggleVisible = true, initialSource = false, onShowRendered) {
   const source = element(stage, 'pre', text), toggle = $('md-mode');
   toggle.hidden = !toggleVisible;
   showSource = (on) => {
     mode = on ? 'source' : 'rendered';
+    if (!on) onShowRendered?.();
     source.hidden = !on;
     rendered.hidden = on;
     anchorRoot = on ? source : rendered;
@@ -707,7 +725,7 @@ function sourceMode(rendered, text, renderedLabel, toggleVisible = true) {
     documentTools?.update();
   };
   toggle.onclick = () => showSource(source.hidden);
-  showSource(false);
+  showSource(initialSource);
 }
 
 function delimitedRows(text, separator) {
@@ -866,7 +884,7 @@ async function withLoading(fn, delay) {
   finally { loading.done(); }
 }
 
-async function readContent(url, as, loading) {
+async function readContent(url, as, loading, onMeta) {
   const response = await fetch(url);
   if (!response.ok) throw new Error('读取文件失败（' + response.status + '）');
   const reader = response.body.getReader();
@@ -882,6 +900,16 @@ async function readContent(url, as, loading) {
     loaded += value.byteLength;
     loading.bytes(loaded, total);
   }
+  if (onMeta) {
+    const truncated = response.headers.get('x-hostlet-truncated') === 'true';
+    if (truncated) {
+      onMeta({
+        truncated: true,
+        totalBytes: Number(response.headers.get('x-hostlet-total-bytes')) || 0,
+        shownBytes: Number(response.headers.get('x-hostlet-preview-bytes')) || loaded,
+      });
+    }
+  }
   if (as === 'blob') return new Blob(chunks, { type: response.headers.get('content-type') || '' });
   const bytes = new Uint8Array(loaded);
   let offset = 0;
@@ -896,8 +924,8 @@ async function readContent(url, as, loading) {
 
 let xlsxState = null, docxState = null;
 
-async function showSpreadsheet(content, ext, loading) {
-  let sheets, source;
+async function showSpreadsheet(content, ext, loading, onMeta) {
+  let sheets, source, truncated = false;
   if (ext === 'xlsx') {
     const [, blob] = await Promise.all([
       script('/works/lib/read-excel-file/read-excel-file.min.js'),
@@ -908,9 +936,24 @@ async function showSpreadsheet(content, ext, loading) {
     ]);
     sheets = await window.readXlsxFile(blob);
   } else {
-    source = await readContent(content, 'text', loading);
+    source = await readContent(content, 'text', loading, (meta) => {
+      if (meta?.truncated) truncated = true;
+      onMeta?.(meta);
+    });
     loading.phase('正在渲染…', true);
-    sheets = [{ data: delimitedRows(source, ext === 'tsv' ? '\t' : ',') }];
+    let parseSource = source;
+    if (truncated) {
+      const lastNewline = parseSource.lastIndexOf('\n');
+      if (lastNewline > 0) parseSource = parseSource.slice(0, lastNewline);
+    }
+    try {
+      sheets = [{ data: delimitedRows(parseSource, ext === 'tsv' ? '\t' : ',') }];
+    } catch (error) {
+      if (!truncated) throw error;
+      mode = 'source';
+      element(stage, 'pre', source);
+      return;
+    }
   }
   const view = element(stage, 'div');
   if (source !== undefined) sourceMode(view, source, '表格');
@@ -1200,17 +1243,36 @@ if (!standalone) {
     scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; linkChanged('scroll'); });
   }, true);
 }
-async function renderViewer({ content, open: { renderer }, ...view }, loading) {
+function showTooLargeDownload(view, downloadUrl, words) {
+  const message = (words?.localPreviewTooLarge || '文件过大（{0}），暂不支持在线渲染，请直接下载原件。').replace('{0}', () => formatBytes(view.size));
+  element(stage, 'p', message);
+  const download = element(stage, 'a', words?.localPreviewDownload || '下载原件');
+  download.href = downloadUrl;
+  download.download = view.title;
+}
+
+async function renderViewer({ content, open: { renderer }, ...view }, loading, words) {
   mdArticleState = null;
   xlsxState = null;
   docxState = null;
   anchorRoot = stage;
+  $('md-mode').hidden = true;
+  $('sheet-picker').hidden = true;
+  $('sheet-rows').textContent = '';
+  $('prev').hidden = true;
+  $('pos').hidden = true;
+  $('next').hidden = true;
   $('title').textContent = view.title;
+  const ephemeral = !!view.ephemeral && !!view.preview;
+  const textUrl = ephemeral ? localPreviewContentUrl(view.preview, { preview: 'text' }) : content;
+  const downloadUrl = ephemeral ? localPreviewContentUrl(view.preview, { download: 1 }) : content;
+  let truncation = null;
+  const recordMeta = (meta) => { if (meta?.truncated) truncation = meta; };
   if (renderer === 'commit') element(stage, 'pre', (await readContent(content, 'json', loading)).text);
   else if (renderer === 'note') element(stage, 'pre', view.text);
   else if (renderer === 'markdown') {
     const [text, index] = await Promise.all([
-      readContent(content, 'text', loading),
+      readContent(textUrl, 'text', loading, recordMeta),
       readDocumentIndex().catch(() => ({})),
     ]);
     mdSyncDocumentIndex(index, false);
@@ -1221,15 +1283,20 @@ async function renderViewer({ content, open: { renderer }, ...view }, loading) {
     sourceMode(article, text, '渲染', false);
     await referenceLabelsIn(article);
   } else if (renderer === 'html') {
-    const text = await readContent(content, 'text', loading);
+    const text = await readContent(textUrl, 'text', loading, recordMeta);
     const frame = element(stage, 'iframe');
     frame.className = 'html-preview';
     frame.title = view.title;
     frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-downloads');
-    frame.src = view.url;
-    sourceMode(frame, text, '预览');
+    const attachPreview = () => { if (!frame.src) frame.src = view.url; };
+    if (!ephemeral) attachPreview();
+    sourceMode(frame, text, '预览', true, ephemeral, attachPreview);
   } else if (renderer === 'xlsx' || renderer === 'csv' || renderer === 'tsv') {
-    await showSpreadsheet(content, renderer, loading);
+    if (ephemeral && renderer === 'xlsx' && view.size > LOCAL_PREVIEW_OFFICE_LIMIT) {
+      showTooLargeDownload(view, downloadUrl, words);
+    } else {
+      await showSpreadsheet(renderer === 'xlsx' ? content : textUrl, renderer, loading, recordMeta);
+    }
   } else if (renderer === 'image') {
     const button = element(stage, 'button');
     button.className = 'image-size';
@@ -1265,30 +1332,112 @@ async function renderViewer({ content, open: { renderer }, ...view }, loading) {
   } else if (renderer === 'pdf') {
     await showPdf(content, loading);
   } else if (renderer === 'docx') {
-    const [, buffer] = await Promise.all([
-      script('/works/lib/jszip/jszip.min.js').then(() => script('/works/lib/docx-preview/docx-preview.min.js')),
-      readContent(content, 'arrayBuffer', loading).then((data) => {
-        loading.phase('正在渲染…', true);
-        return data;
-      }),
-    ]);
-    docxState = { content, buffer };
-    await window.docx.renderAsync(buffer, stage);
+    if (ephemeral && view.size > LOCAL_PREVIEW_OFFICE_LIMIT) {
+      showTooLargeDownload(view, downloadUrl, words);
+    } else {
+      const [, buffer] = await Promise.all([
+        script('/works/lib/jszip/jszip.min.js').then(() => script('/works/lib/docx-preview/docx-preview.min.js')),
+        readContent(content, 'arrayBuffer', loading).then((data) => {
+          loading.phase('正在渲染…', true);
+          return data;
+        }),
+      ]);
+      docxState = { content, buffer };
+      await window.docx.renderAsync(buffer, stage);
+    }
   } else if (renderer === 'pptx') {
-    await showPptx(content, loading);
+    if (ephemeral && view.size > LOCAL_PREVIEW_OFFICE_LIMIT) {
+      showTooLargeDownload(view, downloadUrl, words);
+    } else {
+      await showPptx(content, loading);
+    }
   } else if (renderer === 'binary') {
-    const download = element(stage, 'a', '下载原件');
-    download.href = content;
+    const download = element(stage, 'a', words?.localPreviewDownload || '下载原件');
+    download.href = downloadUrl;
     download.download = view.title;
   } else {
-    const text = await readContent(content, 'text', loading);
+    const text = await readContent(textUrl, 'text', loading, recordMeta);
     mode = 'source';
     element(stage, 'pre', text);
   }
+  return { truncation };
+}
+
+function showLocalPreviewStatus(view, words, truncation) {
+  const badge = $('local-badge'), status = $('file-status'), statusText = $('file-status-text'), download = $('file-status-download');
+  badge.textContent = words.localPreviewBadge;
+  badge.hidden = false;
+  status.classList.add('local-preview-status');
+  const suffix = truncation
+    ? ' · ' + words.localPreviewTruncated.replace('{0}', () => formatBytes(truncation.shownBytes)).replace('{1}', () => formatBytes(truncation.totalBytes))
+    : '';
+  statusText.textContent = (view.path || view.title) + suffix;
+  if (truncation) {
+    download.href = localPreviewContentUrl(view.preview, { download: 1 });
+    download.download = view.title;
+    download.textContent = words.localPreviewDownload;
+    download.hidden = false;
+  } else {
+    download.hidden = true;
+  }
+  $('file-status-save').hidden = true;
+  status.hidden = false;
+}
+
+function setupLocalPreviewMenu(words, reloadFn) {
+  const menu = $('file-actions'), reload = $('file-reload');
+  $('file-more').innerHTML = icon('more', 16);
+  $('file-more').title = words.more;
+  $('file-more').setAttribute('aria-label', words.more);
+  $('document-modes').hidden = true;
+  $('file-launch').hidden = true;
+  $('file-reveal').hidden = true;
+  $('file-save').hidden = true;
+  $('file-discard').hidden = true;
+  reload.textContent = words.reload;
+  reload.disabled = false;
+  menu.hidden = false;
+  reload.onclick = async () => {
+    menu.open = false;
+    reload.disabled = true;
+    try { await reloadFn(); }
+    catch (error) { $('notice').textContent = words.reloadError.replace('{0}', () => error?.message || error); }
+    finally { reload.disabled = false; }
+  };
+  document.addEventListener('pointerdown', (event) => { if (!menu.contains(event.target)) menu.open = false; });
+  menu.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !menu.open) return;
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  });
 }
 
 try {
   await withLoading(async (loading) => {
+    if (isLocalPreview) {
+      if (fromAfar) throw new Error('远端主题不能打开本机路径');
+      const [view, words] = await Promise.all([readLocalPreview(previewToken), documentLanguage()]);
+      capabilities = view.capabilities;
+      const renderLocal = async (currentView, currentLoading) => {
+        const result = await renderViewer(currentView, currentLoading, words);
+        showLocalPreviewStatus(currentView, words, result?.truncation || null);
+      };
+      await renderLocal(view, loading);
+      loading.done();
+      showLink();
+      sourceReady = true;
+      setupLocalPreviewMenu(words, async () => {
+        await withLoading(async (reloadLoading) => {
+          const current = await readLocalPreview(previewToken);
+          capabilities = current.capabilities;
+          stage.classList.remove('pdf');
+          stage.replaceChildren();
+          $('notice').textContent = '';
+          await renderLocal(current, reloadLoading);
+        });
+      });
+      return;
+    }
     if (annotationId) {
       linkedReference = await annotationReference(annotationId).catch((error) => { if (!fromAfar || !resource) throw error; });
       if (!linkedReference) {
@@ -1765,7 +1914,7 @@ function connectViewer() {
   });
   stream.open();
 }
-if (sourceReady || (resource && annotationId)) {
+if (!isLocalPreview && (sourceReady || (resource && annotationId))) {
   if (sourceReady && !dispatchedOpen) say('open');
   if (!standalone && canQuote && capabilities.annotatable) window.parent.postMessage({
     channel: 'hostlet-frame/v1', type: 'document.source', topicId: topic, resource,
@@ -1790,7 +1939,7 @@ if (sourceReady || (resource && annotationId)) {
   connectViewer();
 }
 const initialLocator = linkedReference?.locator ?? linkedLocator;
-if (sourceReady) {
+if (sourceReady && !isLocalPreview) {
   keepReadingPosition(stage, () => ({ resource, mode, root: anchorRoot }), !initialLocator && !annotationId);
   if (initialLocator) {
     await restoreLocator(initialLocator).catch((error) => {

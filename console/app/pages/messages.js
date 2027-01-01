@@ -417,8 +417,16 @@ function hlTakeDirectories(text) {
   return { content: content + text.slice(from), directories: Array.from(paths) };
 }
 function hlMentionCandidate(member) { return { memberId: member.id, handle: member.handle }; }
-function hlMdFrom(text, from, links) {
-  const html = mdHtml(hlStripMentionMarks(text), links);
+function hlTrustedLocalFileSender(from, topicId = HL.topic?.id) {
+  if (!from || (typeof webAway === 'function' && webAway(topicId ?? ''))) return false;
+  if (from.kind === 'system') return true;
+  if (from.kind !== 'member') return false;
+  if (from.id === HL.owner.id) return true;
+  const member = hlMember(from.id);
+  return !!member && (member.kind === 'person' || member.kind === 'agent');
+}
+function hlMdFrom(text, from, links, topicId = HL.topic?.id) {
+  const html = mdHtml(hlStripMentionMarks(text), links, hlTrustedLocalFileSender(from, topicId) ? undefined : { localFiles: false });
   if (!hlMentionSyntax || hlFromPerson(from)) return html;
   let handles;
   return mdPassiveMentions(html, function (line) {
@@ -427,9 +435,18 @@ function hlMdFrom(text, from, links) {
   });
 }
 /* What a finished message says does not change: its markdown is worked out once for as long as the topic stays open (kept by the part, or the message, that holds the text). */
-let HL_MD = new WeakMap(), HL_PERSON_MD = new WeakMap();
-function hlMdInvalidate() { HL_MD = new WeakMap(); HL_PERSON_MD = new WeakMap(); }
-function hlMdCache(from) { return hlFromPerson(from) ? HL_PERSON_MD : HL_MD; }
+let HL_MD = new WeakMap(), HL_PERSON_MD = new WeakMap(), HL_UNTRUSTED_MD = new WeakMap(), HL_PERSON_UNTRUSTED_MD = new WeakMap();
+function hlMdInvalidate() {
+  HL_MD = new WeakMap();
+  HL_PERSON_MD = new WeakMap();
+  HL_UNTRUSTED_MD = new WeakMap();
+  HL_PERSON_UNTRUSTED_MD = new WeakMap();
+}
+function hlMdCache(from, topicId = HL.topic?.id) {
+  const trusted = hlTrustedLocalFileSender(from, topicId);
+  if (hlFromPerson(from)) return trusted ? HL_PERSON_MD : HL_PERSON_UNTRUSTED_MD;
+  return trusted ? HL_MD : HL_UNTRUSTED_MD;
+}
 function hlMdKept(part, from) {
   const cache = hlMdCache(from);
   let html = cache.get(part); if (html === undefined) cache.set(part, html = hlMdFrom(part.text, from));

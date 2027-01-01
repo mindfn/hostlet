@@ -1764,4 +1764,4 @@ function vmRead(name) {   /* arg：按渲染类型取到的模板，它的视图
   catch (e) { const m = String((e && e.message) || e); if (VM_ERR[name] !== m) console.error(e); VM_ERR[name] = m; return null; }
 }
 function framePost(key, data) { return ENGINE_PARTS.framePost(key, data); }   /* 往指定的框发一条命令，只发一次（组件按 key 找框，见 blocks.js） */   /* 身份的显示文字（名字，o.handle 时带句柄） */
-function mdHtml(src, links) { return ENGINE_PARTS.md(src, links); }          /* Markdown → HTML */
+function mdHtml(src, links, opts) { return ENGINE_PARTS.md(src, links, opts); }          /* Markdown → HTML */

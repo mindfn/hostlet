@@ -2,7 +2,7 @@ import { closeSync, openSync, readSync } from 'node:fs';
 import { extname } from 'node:path';
 import { fileMime } from 'hostlet/sdk';
 import type {
-  Locator, OpenTarget, ResolvedResource, ResourceRef, ResourceView, ViewerRegistration,
+  Locator, OpenTarget, ResolvedResource, ResourceRef, ResourceView, ViewerCapabilities, ViewerRegistration,
 } from 'hostlet/sdk';
 import { textEditor, wordEditor, xlsxEditor } from './editors.ts';
 
@@ -100,5 +100,18 @@ export function viewers(registered: () => readonly ViewerRegistration[]) {
         open: viewer.open(r, ctx),
       };
     },
+  };
+}
+
+const builtinRegistry = viewers(() => BUILTIN_VIEWERS);
+
+export function matchBuiltinFileViewer(path: string): { renderer: string; link?: ViewerCapabilities['link'] } {
+  const view = builtinRegistry.open(
+    { resource: 'res:topic/local/file', kind: 'file', path, title: '', content: '' },
+    { topicId: 'local', canEdit: false },
+  );
+  return {
+    renderer: view.open.renderer ?? 'text',
+    ...(view.capabilities.link ? { link: view.capabilities.link } : {}),
   };
 }
