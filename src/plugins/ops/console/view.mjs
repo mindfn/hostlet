@@ -658,8 +658,41 @@ function restartView(ui) {
   let status = null, seen = false, lastHasDetail = false, lastHolding = false, lastDetailSig = '', lastOwnerAsk, requesting = false;
   const waiting = () => status?.waiting || null;
   const detail = () => waiting()?.detail || null;
-  const textOf = (value, fallback) => value?.i18n && ui.tText ? ui.tText(value.i18n, fallback) : fallback;
   const local = (value) => value?.labelI18n && ui.tText ? ui.tText(value.labelI18n, value.label) : value?.label;
+  /* The host sends what the restart waits on as data; the list is worded here, in this page's language and time. */
+  const lt = (key, args) => ({ key: 'host.notice.restart.' + key, ...(args ? { args } : {}) });
+  const join = (parts, sep) => ({ join: parts.filter(Boolean), sep });
+  const ref = (topicId, memberId) => (ui.member(memberId)?.name || memberId) + ' · ' + (ui.away(topicId) ? '' : '#') + ui.topicAddress(topicId);
+  const clock = (ms) => new Date(ms).toLocaleTimeString(ui.lang() === 'en' ? 'en-US' : 'zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  const waitingText = (w) => {
+    const at = w.next === null ? '' : clock(w.next);
+    const heading = w.phase === 'holding' ? (at ? lt('holding', { at }) : lt('held')) : lt(w.phase);
+    const askers = w.askers.map(function ({ topicId, memberId, note }) {
+      if (topicId && memberId) return '- ' + ref(topicId, memberId);
+      return join(['- ', note ? lt('askerPersonNote', { note: note.replace(/\s+/g, ' ') }) : lt('askerPerson')]);
+    });
+    const now = Date.now();
+    const on = w.on.map(function (item) {
+      if (item.text !== undefined) return '- ' + item.text;
+      const minutes = Math.floor((now - item.startedAt) / 60_000);
+      return join([
+        '- ' + ref(item.topicId, item.memberId),
+        minutes > 0 ? lt('turnAge', { minutes }) : lt('turnShort'),
+        item.long && lt('turnLong'),
+        item.noAppend && lt('turnNoAppend'),
+        w.phase === 'stalled' && lt('turnOverdue'),
+      ], ' · ');
+    });
+    const text = join([
+      heading,
+      (w.phase === 'pending' || w.phase === 'idle') && at && lt('automaticAt', { at }),
+      lt('sectionAsk', { items: join(askers, '\n') }),
+      on.length && lt('sectionWait', { count: on.length, items: join(on, '\n') }),
+      w.asked.length && lt('sectionAsked', { items: w.asked.map(function ({ topicId, memberId }) { return '- ' + ref(topicId, memberId); }).join('\n') }),
+      w.problem && '```\n' + w.problem + '\n```',
+    ], '\n\n');
+    return ui.tText(text, '');
+  };
   const keyOf = (action) => JSON.stringify([action.method, action.path, action.body]);
 
   function applyStatus(current, closeOnEmpty) {
@@ -668,7 +701,9 @@ function restartView(ui) {
     const nextDetail = nextWaiting?.detail || null;
     const nextHasDetail = Boolean(nextDetail);
     const nextHolding = Boolean(nextWaiting?.holding);
-    const nextDetailSig = nextDetail ? JSON.stringify(nextDetail) : '';
+    // The list is worded here from these fields, so a change in any of them redraws an open list.
+    const nextDetailSig = nextDetail ? JSON.stringify([nextWaiting.phase, nextWaiting.next, nextWaiting.askers, nextWaiting.on,
+      nextWaiting.asked, nextWaiting.problem, nextDetail]) : '';
     if (closeOnEmpty && !nextHasDetail) ui.closePop('restart.waiting');
     // Asked for by a person (settings, the desktop's tray): show the choices and the progress at once. One that was
     // already waiting when this page came is reached from the composer.
@@ -723,7 +758,7 @@ function restartView(ui) {
         const current = detail();
         if (!current) return null;
         return {
-          text: textOf(current, current.text),
+          text: waitingText(waiting()),
           actions: (current.actions || []).map(function (action) {
             return { key: keyOf(action), label: local(action), danger: !!action.danger };
           }),

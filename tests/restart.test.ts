@@ -85,11 +85,17 @@ test('restart: choosing idle leaves work running; requests join the same queue a
   assert.equal(answer.status, 200);
   assert.equal(answer.body.now, false);
   assert.match(answer.body.waitingFor[0], /Ann 在「one」里的回合/);
+  const changed: Events['restart.changed'][] = [];
+  t.host.runtime._listen('restart.changed', (status) => void changed.push(status as Events['restart.changed']));
   assert.equal((await choose('idle')).status, 200);
   assert.match(await tool(t, two.id, bob, 'bob looks at the page'), /已并入，等机主选择什么时候重启/);
   assert.match(await tool(t, one.id, ann, 'ann runs the tests'), /重启后会在这里叫你/);
   const { waiting } = (await call('GET')).body;
-  assert.deepEqual(waiting.askers.map((a: any) => a.by), ['人', 'Bob 在「two」里', 'Ann 在「one」里']);
+  assert.deepEqual(waiting.askers.map((a: any) => a.memberId ?? null), [null, bob.id, ann.id]);
+  assert.ok(waiting.askers.every((a: any) => !('by' in a)), 'askers carry ids, not worded pairs');
+  await until(() => changed.some((status) => status.waiting?.askers.length === 3), 'the joined askers are announced');
+  changed.at(-1)!.waiting!.askers[0]!.note = 'changed by a listener';
+  assert.notEqual((await call('GET')).body.waiting.askers[0].note, 'changed by a listener', 'listeners get a copy of the askers');
   assert.equal(waiting.phase, 'idle');
   assert.equal(waiting.holding, false);
   t.say(two.id, `${mention('bob')} hello`);
@@ -180,7 +186,7 @@ test('restart: choosing now pauses delivery, asks the running turn to end and wa
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
   const { call, choose, asked, pending } = setup(t);
-  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const one = t.topics.create({ title: 'one' });
   const two = t.topics.create({ title: 'two' });
@@ -192,7 +198,7 @@ test('restart: choosing now pauses delivery, asks the running turn to end and wa
   await until(() => !!closeNotice(), 'ann is asked to end its turn');
   const { waiting } = (await call('GET')).body;
   assert.equal(waiting.holding, true);
-  assert.deepEqual(waiting.asked, ['Ann 在「one」里']);
+  assert.deepEqual(waiting.asked, [{ topicId: one.id, memberId: ann.id }]);
   assert.ok(t.host.runtime.get('notices').list().some((n) => /暂停开新回合/.test(n.text)), 'a person is told why nobody answers');
   t.say(two.id, `${mention('bob')} hello`);
   await until(() => asked() === 1, 'the host is told to go once the turn has ended', 8000);
@@ -280,7 +286,9 @@ test('restart: a stalled hold saves new messages, exposes the exact blockers and
   const queued = (await call('GET')).body.waiting;
   assert.equal(queued.phase, 'pending');
   assert.ok(queued.next > Date.now());
-  assert.match(queued.detail.text, /Pollux[^\n]+已运行 51 分钟[^\n]+不能中途追加/);
+  const queuedLong = queued.on.find((item: any) => item.turnId === longTurn.turnId);
+  assert.deepEqual([queuedLong.memberId, queuedLong.startedAt, queuedLong.noAppend, queuedLong.long], [pollux.id, longTurn.startedAt, true, undefined]);
+  assert.equal(queued.detail.text, undefined, 'the list is not worded on the host');
 
   writePluginSettings(t.home, 'ops', { waitMinutes: 0.005 });
   assert.equal((await choose('now')).status, 200);
@@ -292,7 +300,8 @@ test('restart: a stalled hold saves new messages, exposes the exact blockers and
   assert.equal(waiting.holding, true);
   assert.equal(waiting.phase, 'stalled');
   assert.equal(waiting.next, null);
-  assert.match(waiting.detail.text, /Pollux[^\n]+不能中途追加[^\n]+收尾超时/);
+  const stalledLong = waiting.on.find((item: any) => item.turnId === longTurn.turnId);
+  assert.deepEqual([stalledLong.noAppend, stalledLong.long], [true, undefined], 'long is a holding mark; stalled says overdue instead');
   const { message: queuedMessage } = t.say(two.id, `${mention('bob')} hello`);
   assert.equal(t.a2a.live(two.id).length, 0);
   assert.ok(t.a2a.unread(two.id).some((item) => item.memberId === bob.id && item.messageId === queuedMessage.id));
@@ -454,11 +463,12 @@ test('restart: each running background job and scheduled operation counts and li
   assert.equal(requested.body.now, false);
   assert.deepEqual(requested.body.waitingFor.toSorted(), expected.toSorted());
   const { waiting } = (await call('GET')).body;
-  assert.deepEqual(waiting.for.toSorted(), expected.toSorted());
-  assert.match(waiting.detail.text, /\*\*在等（5 个）\*\*/);
-  for (const text of expected) assert.ok(waiting.detail.text.split('\n').includes('- ' + text), text);
+  const lines = (status: Events['restart.changed']) => status.waiting!.on.map((item) => 'text' in item ? item.text : '').toSorted();
+  assert.deepEqual(lines((await call('GET')).body), expected.toSorted());
   const currentNotice = () => runtime.get('notices').list().find(({ key }) => key === 'restart.waiting');
-  assert.equal(currentNotice()?.text, waiting.detail.text);
+  assert.match(currentNotice()!.text, /在等 5 项/);
+  for (const text of expected) assert.ok(!currentNotice()!.text.includes(text), 'the inbox notice gives a count, not the list');
+  assert.deepEqual(currentNotice()!.actions, waiting.detail.actions, 'the notice offers the same actions');
 
   // Enter holding phase and finish scheduled operations + one background job: both inbox notice and SSE refresh without any turn event.
   assert.equal((await choose('now')).status, 200);
@@ -466,14 +476,14 @@ test('restart: each running background job and scheduled operation counts and li
 
   work.resolve();
   await pending;
-  await until(() => !!currentNotice()?.text.includes('在等（3 个）'), 'finished schedules drop from inbox notice automatically', 4000);
-  await until(() => changes.some((c) => c.waiting?.for.length === 3), 'finished schedules push restart.changed automatically', 4000);
-  assert.deepEqual((await call('GET')).body.waiting.for.toSorted(), remaining.toSorted());
+  await until(() => !!currentNotice()?.text.includes('在等 3 项'), 'finished schedules drop from inbox notice automatically', 4000);
+  await until(() => changes.some((c) => c.waiting?.on.length === 3), 'finished schedules push restart.changed automatically', 4000);
+  assert.deepEqual(lines((await call('GET')).body), remaining.toSorted());
 
   assert.equal((await fetch(`${t.host.url}/api/jobs/${secondJob}/stop`, { method: 'POST' })).status, 200);
-  await until(() => !!currentNotice()?.text.includes('在等（2 个）'), 'finished background job drops from inbox notice automatically', 4000);
-  assert.ok(!currentNotice()!.text.includes(secondJob), 'completed job is no longer listed in the notice');
-  await until(() => changes.at(-1)?.waiting?.for.length === 2, 'finished background job pushes restart.changed automatically', 4000);
+  await until(() => !!currentNotice()?.text.includes('在等 2 项'), 'finished background job drops from inbox notice automatically', 4000);
+  await until(() => changes.at(-1)?.waiting?.on.length === 2, 'finished background job pushes restart.changed automatically', 4000);
+  assert.ok(!lines(changes.at(-1)!).some((line) => line.includes(secondJob)), 'completed job is no longer listed');
 
   assert.equal((await call('DELETE')).status, 200);
   await t.close();
@@ -750,8 +760,8 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   assert.equal(active().length, 1);
   const joined = active()[0]!;
   assert.equal(joined.id, initial.id, 'another asker updates the same notice');
-  assert.ok(joined.text.includes(`Ann · [work](#chat-${topic.id})`));
-  assert.ok(!joined.text.includes('verify the restart'));
+  assert.ok(!joined.text.includes('Ann') && !joined.text.includes('verify the restart'), 'the notice is a summary');
+  assert.deepEqual((await call('GET')).body.waiting.askers.map((a: any) => a.memberId ?? null), [null, ann.id]);
   assert.deepEqual(joined.actions!.map(({ label }) => label), ['立即', '稍后', '等空闲', '取消']);
   assert.deepEqual(joined.actions!.slice(0, 3).map(({ method, path, body }) => [method, path, body]), [
     ['POST', '/api/host/restart/choose', { choice: 'now' }],
@@ -761,10 +771,12 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   assert.equal(joined.actions![3]!.method, 'DELETE');
 
   t.say(topic.id, `${mention('ann')} starting\n!slow 10000`);
-  await until(() => active()[0]!.text.includes('在等（2 个）'), 'the running turn is added to the notice');
+  await until(() => active()[0]!.text.includes('在等 2 项'), 'the running turn is counted in the notice');
   const running = active()[0]!;
   assert.equal(running.id, joined.id);
-  assert.ok(running.text.includes(`**在等（2 个）**\n- Ann · [work](#chat-${topic.id})`));
+  assert.ok(!running.text.includes(`#chat-${topic.id}`), 'the notice does not list the turns');
+  const on = (await call('GET')).body.waiting.on;
+  assert.deepEqual(on.map((item: any) => item.text ?? [item.topicId, item.memberId]), [[topic.id, ann.id], 'a long background job']);
   const noticeFile = join(t.home, 'data', 'notices', 'notices.json');
   const lastWrite = statSync(noticeFile).mtimeMs;
   const lastChange = changes;
@@ -773,7 +785,7 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   assert.equal(statSync(noticeFile).mtimeMs, lastWrite, 'an unchanged queue does not rewrite notices.json');
   assert.equal(changes, lastChange, 'an unchanged queue does not announce another notice change');
   await t.a2a.stop(topic.id, ann.id, { force: true });
-  await until(() => active()[0]!.text.includes('在等（1 个）'), 'the ended turn is removed from the notice');
+  await until(() => active()[0]!.text.includes('在等 1 项'), 'the ended turn is removed from the notice');
   assert.equal(active()[0]!.id, joined.id);
 
   assert.ok((await fetch(`${t.host.url}/api/notices/${joined.id}`, { method: 'DELETE' })).ok);
@@ -786,7 +798,7 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   const force = active()[0]!.actions?.find((action) => action.body?.force === true);
   assert.equal(force?.path, '/api/host/restart');
   assert.equal(force?.danger, true);
-  assert.match(force!.confirm!.text, /a long background job/);
+  assert.equal(force!.confirm!.text, '将打断 1 项正在运行的工作。被打断的回合会在重启后自动接着做。', 'the confirmation counts what runs; the list shows it');
 
   assert.equal((await call('DELETE')).status, 200);
   assert.equal(active().length, 0);
@@ -1047,7 +1059,7 @@ test('restart: asked for by a member with its tool, the code is tried first; the
   const firstNotice = active()[0]!.id;
   await tool(t, topic.id, bob, 'second member');
   assert.deepEqual(active().map(({ id }) => id), [firstNotice]);
-  assert.match(active()[0]!.text, /Ann[^\n]+\n- Bob/);
+  assert.deepEqual((await call('GET')).body.waiting.askers.map((a: any) => a.memberId), [ann.id, bob.id]);
   const denied = await memberOp(t, topic.id, ann, 'host.restart_choose', { choice: 'now' });
   assert.equal(denied.isError, true);
   assert.match(denied.content[0]!.text, /不给成员/);
@@ -1171,7 +1183,7 @@ test('restart: choosing now sends wrap-up notices once turns dispatch later duri
   assert.equal((await call('POST', { check: false })).body.now, false);
   assert.equal((await choose('now')).status, 200);
   await until(() => t.messages.page(one.id).some(({ content }) => content.startsWith('宿主要重启')), 'ann asked immediately');
-  assert.deepEqual((await call('GET')).body.waiting.asked, ['Ann 在「one」里']);
+  assert.deepEqual((await call('GET')).body.waiting.asked, [{ topicId: one.id, memberId: ann.id }]);
   assert.equal(t.messages.page(two.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0);
   assert.equal(t.messages.page(four.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0, 'warm instance waits for turn.dispatched');
   assert.equal(t.messages.page(three.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0);
@@ -1180,11 +1192,11 @@ test('restart: choosing now sends wrap-up notices once turns dispatch later duri
   await until(() => (
     t.messages.page(two.id).some(({ content }) => content.startsWith('宿主要重启'))
     && t.messages.page(four.id).some(({ content }) => content.startsWith('宿主要重启'))
-    && t.host.runtime.get('notices').list().some((n) => n.key === 'restart.waiting' && n.text.includes('Bob') && n.text.includes('Dan'))
   ), 'bob and dan asked once dispatched', 8000);
+  const askedIds = async () => (await call('GET')).body.waiting.asked.map((one: any) => `${one.topicId}:${one.memberId}`).sort();
   assert.deepEqual(
-    (await call('GET')).body.waiting.asked.slice().sort(),
-    ['Ann 在「one」里', 'Bob 在「two」里', 'Dan 在「four」里'].sort(),
+    await askedIds(),
+    [`${one.id}:${ann.id}`, `${two.id}:${bob.id}`, `${four.id}:${dan.id}`].sort(),
   );
   await until(() => asked() === 1, 'host restarts once all turns finish', 10_000);
 
@@ -1322,7 +1334,8 @@ test('restart: when not waiting starts a check, the inbox shows the check and no
   assert.equal((await call('POST', { force: true })).status, 200);
   const status = (await call('GET')).body;
   assert.equal(status.waiting.phase, 'checking');
-  assert.equal(inbox()!.text, status.waiting.detail.text, 'the inbox and the panel show the same check');
+  assert.match(inbox()!.text, /正在复检新代码/, 'the inbox shows the check');
+  assert.deepEqual(inbox()!.actions, status.waiting.detail.actions, 'the inbox and the panel offer the same actions');
   assert.ok(!inbox()!.actions!.some((a) => a.body?.force), 'no second not-waiting while checking');
   assert.equal((await call('DELETE')).status, 200);
   await t.close();

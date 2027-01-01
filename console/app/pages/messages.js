@@ -623,6 +623,7 @@ function hlItem(x, working, archived, adjacent, savedById) {
   return {
     mid: m.id, kind: live ? 'typing' : 'peer', card: card, from: from, who: from, time: hlMsgTime(m.createdAt), via: via,
     segs: segs, inFloor: x.inFloor, restricted: restricted, restrictedTag: restrictedTag, text: m.content || '', running: !!live, memberId: m.from.id,
+    localFiles: hlTrustedLocalFileSender(m.from, HL.topic?.id),
     actx: {
       mid: m.id, archived: archived, running: !!live, memberId: m.from.id,
       canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!identity?.canReceive || identity?.kind === 'external' || (m.parts || []).some(function (part) { return !!part.answerTo; })),

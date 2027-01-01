@@ -2,11 +2,11 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  address, apiPath, errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, topicLink, writeJson,
+  address, apiPath, errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, writeJson,
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, NoticeGroup, Ctx, RestartAsker as Asker,
-  RestartBusyCheck, RestartPhase as Phase, RestartStatus, TempDirectory,
+  RestartBusyCheck, RestartPhase as Phase, RestartStatus, RestartWaitItem, TempDirectory,
 } from 'hostlet/sdk';
 import { restartAlternatives } from './scope.ts';
 
@@ -290,56 +290,35 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   const receipt = (key: string, text: string, i18n?: LText) =>
     void notices.add({ key, group: restartGroup, from, text, ...(i18n ? { i18n } : {}) });
   const queueNotice = () => notices.list().find((notice) => notice.key === waitingNotice);
-  const ref = (topicId: string, memberId: string) => `${nameOf(memberId)} · ${topicLink(topicId, titleOf(topicId))}`;
-  const queueDetail = (q: Queue, still: Busy[], phase: Phase, next: number | null) => {
+  /** What the restart waits on, once, as data. The console words it in its own language and time. */
+  const waitingOn = (phase: Phase, still: Busy[]): RestartWaitItem[] => {
+    const appendable = new Set(instances.adapters().filter(({ adapter }) => adapter.append).map(({ name }) => name));
+    const now = Date.now();
+    return still.map(({ turn, text }) => turn ? {
+      topicId: turn.topicId, memberId: turn.memberId, turnId: turn.turnId, startedAt: turn.startedAt,
+      ...(phase === 'holding' && now - turn.startedAt >= limit() ? { long: true as const } : {}),
+      ...(!appendable.has(members.get(turn.memberId)?.adapter ?? '') ? { noAppend: true as const } : {}),
+    } : { text });
+  };
+  const headingOf = (phase: Phase, next: number | null) => {
     const at = next === null ? '' : new Date(next).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
     const heading = phase === 'holding' ? (at ? ltext('host.notice.restart.holding', { at }) : ltext('host.notice.restart.held'))
-        : ltext(`host.notice.restart.${phase}`);
-    const asked = q.stage.phase === 'holding' ? q.stage.asked : undefined;
-    const askers = q.askers.map(({ topicId, memberId, note }) => {
-      if (topicId && memberId) return '- ' + ref(topicId, memberId);
-      return note ? ljoin(['- ', ltext('host.notice.restart.askerPersonNote', { note: note.replace(/\s+/g, ' ') })]) : ljoin(['- ', ltext('host.notice.restart.askerPerson')]);
-    });
-    const now = Date.now();
-    const appendable = new Set(instances.adapters().filter(({ adapter }) => adapter.append).map(({ name }) => name));
-    const on = still.map(({ turn, text }) => {
-      if (!turn) return '- ' + text;
-      const age = now - turn.startedAt;
-      const minutes = Math.floor(age / 60_000);
-      return ljoin([
-        '- ' + ref(turn.topicId, turn.memberId),
-        minutes > 0 ? ltext('host.notice.restart.turnAge', { minutes }) : ltext('host.notice.restart.turnShort'),
-        phase === 'holding' && age >= limit() && ltext('host.notice.restart.turnLong'),
-        !appendable.has(members.get(turn.memberId)?.adapter ?? '') && ltext('host.notice.restart.turnNoAppend'),
-        phase === 'stalled' && ltext('host.notice.restart.turnOverdue'),
-      ], ' · ');
-    });
-    const i18n = ljoin([
-      heading,
-      (phase === 'pending' || phase === 'idle') && at && ltext('host.notice.restart.automaticAt', { at }),
-      ltext('host.notice.restart.sectionAsk', { items: ljoin(askers, '\n') }),
-      on.length ? ltext('host.notice.restart.sectionWait', { count: on.length, items: ljoin(on, '\n') }) : '',
-      asked?.length ? ltext('host.notice.restart.sectionAsked', { items: asked.map(({ topicId, memberId }) => '- ' + ref(topicId, memberId)).join('\n') }) : '',
-      q.refused ? '```\n' + q.refused.problem + '\n```' : '',
-    ], '\n\n');
+      : ltext(`host.notice.restart.${phase}`);
+    return [heading, (phase === 'pending' || phase === 'idle') && at ? ltext('host.notice.restart.automaticAt', { at }) : ''];
+  };
+  const queueActions = (still: Busy[], phase: Phase): NoticeAction[] => {
     const actions: NoticeAction[] = choices(phase).map((choice) => {
       const label = ltext(`host.notice.restart.choice.${choice}`);
       return { label: zh(label), labelI18n: label, method: 'POST', path: '/api/host/restart/choose', body: { choice } };
     });
     actions.push({ label: '取消', labelI18n: ltext('host.notice.restart.cancel'), method: 'DELETE', path: '/api/host/restart' });
-    if (phase === 'holding' || phase === 'stalled') actions.push({
-      label: '不等，现在重启', labelI18n: ltext('host.notice.restart.force'), method: 'POST', path: '/api/host/restart', body: { force: true }, danger: true,
-      confirm: {
-        title: '不等，现在重启？', titleI18n: ltext('host.notice.restart.forceTitle'),
-        ok: '现在重启', okI18n: ltext('host.notice.restart.forceOk'),
-        text: still.length
-          ? ['将打断以下正在运行的工作。被打断的回合会在重启后自动接着做。', ...still.map(({ text }) => '- ' + text)].join('\n')
-          : '宿主将立即重启。',
-        textI18n: still.length
-          ? ltext('host.notice.restart.forceTextBusy', { items: still.map(({ text }) => '- ' + text).join('\n') })
-          : ltext('host.notice.restart.forceTextIdle'),
-      },
-    });
+    if (phase === 'holding' || phase === 'stalled') {
+      const text = still.length ? ltext('host.notice.restart.forceTextCount', { count: still.length }) : ltext('host.notice.restart.forceTextIdle');
+      actions.push({
+        label: '不等，现在重启', labelI18n: ltext('host.notice.restart.force'), method: 'POST', path: '/api/host/restart', body: { force: true }, danger: true,
+        confirm: { title: '不等，现在重启？', titleI18n: ltext('host.notice.restart.forceTitle'), ok: '现在重启', okI18n: ltext('host.notice.restart.forceOk'), text: zh(text), textI18n: text },
+      });
+    }
     if (phase === 'stalled') for (const { turn } of still) {
       if (!turn) continue;
       const name = `${nameOf(turn.memberId)} · ${titleOf(turn.topicId)}`;
@@ -353,6 +332,15 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
         confirm: { title: zh(title), titleI18n: title, text: zh(text), textI18n: text, ok: zh(ok), okI18n: ok },
       });
     }
+    return actions;
+  };
+  /** The inbox notice: a summary and the same actions. The list itself is opened from the composer. */
+  const summaryNotice = (still: Busy[], phase: Phase, next: number | null, actions: NoticeAction[], problem?: string) => {
+    const i18n = ljoin([
+      ...headingOf(phase, next),
+      still.length ? ltext('host.notice.restart.summaryWait', { count: still.length }) : '',
+      problem ? '```\n' + problem + '\n```' : '',
+    ], '\n\n');
     return { from, key: waitingNotice, group: restartGroup, text: zh(i18n), i18n, actions };
   };
   const snapshot = (q: Queue | undefined, still: Busy[]): RestartStatus => {
@@ -364,11 +352,11 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     return {
       supervised, checking,
       waiting: {
-        askers: q.askers.map((asker) => ({ ...asker, by: by(asker) })),
+        askers: q.askers.map((asker) => ({ ...asker })),
         phase, holding: !q.refused && !!(closing || q.going), next,
-        for: still.map((b) => b.text),
-        asked: (closing?.asked ?? []).map((one) => pair(one.topicId, one.memberId)),
-        detail: phase === 'snoozed' ? null : { ...queueDetail(q, still, phase, next), at: q.enqueuedAt },
+        on: waitingOn(phase, still),
+        asked: (closing?.asked ?? []).map(({ topicId, memberId }) => ({ topicId, memberId })),
+        detail: phase === 'snoozed' ? null : { actions: queueActions(still, phase) },
         ...(q.refused ? { problem: q.refused.problem } : {}),
       },
     };
@@ -415,12 +403,13 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     q.viewKey = viewKey(q, still);
     q.shown = still;
     const current = snapshot(q, still);
-    const { phase, detail } = current.waiting!;
+    const { phase, next, detail, problem } = current.waiting!;
     if (detail) {
       if (reissue) notices.removeKey(waitingNotice);
       const previous = queueNotice();
+      const notice = summaryNotice(still, phase, next, detail.actions, problem);
       if ((previous || reissue || q.noticed !== phase)
-        && (previous?.text !== detail.text || JSON.stringify(previous.actions) !== JSON.stringify(detail.actions))) notices.add(detail);
+        && (previous?.text !== notice.text || JSON.stringify(previous.actions) !== JSON.stringify(notice.actions))) notices.add(notice);
     }
     q.noticed = phase;
     changed(current);
