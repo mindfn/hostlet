@@ -414,8 +414,8 @@ test('remote (elsewhere) topics reject local-preview and never expose it in remo
   const remoteId = 'share:peer1/topic/top_remote1';
   host.topics.attach({ id: remoteId, title: 'Remote' });
   const resolver = entry.resolver('share', {
-    allowed: () => ['works.list', 'works.resource', 'files.read'],
-    invoke: async () => ({}),
+    allowed: () => ['works.list', 'works.resource', 'files.read', 'files.local_preview', 'files.local_preview_get'],
+    invoke: async () => { assert.fail('local previews must stay on this host'); },
     content: async () => ({ status: 404, headers: {}, body: (async function* () {})() }),
   });
   try {
@@ -432,7 +432,11 @@ test('remote (elsewhere) topics reject local-preview and never expose it in remo
       headers: { 'content-type': 'application/json', origin: host.host.url },
       body: JSON.stringify({ path: f }),
     });
-    assert.equal(res.status, 403);
+    assert.equal(res.status, 409);
+    for (const suffix of ['/missing', '/missing/content']) {
+      const request = await fetch(`${host.host.url}/api/topics/${encodeURIComponent(remoteId)}/files/local-preview${suffix}`);
+      assert.equal(request.status, 409);
+    }
   } finally {
     resolver.dispose();
   }

@@ -72,8 +72,6 @@ export interface AgyMcpLoadingOptions {
   readyPollMs?: number;
   /** Called after the bounded wait when cached config servers still have no fresh tools/list schema. */
   onReadyTimeout?: (details: { pending: readonly string[]; cachedPending: readonly string[] }) => void;
-  /** For unit tests with fake adapters that do not execute a real `agy` binary. */
-  forceWrap?: boolean;
 }
 
 const isAgyAcpCommand = (command: string[]): boolean => {
@@ -498,7 +496,7 @@ export function withAgyMcpLoading(
 
           const override = String(input.options.command ?? '').trim();
           const parsedCmd = override ? commandLine(override, '') : ['agy', 'acp'];
-          if (!options.forceWrap && !isAgyAcpCommand(parsedCmd)) {
+          if (!isAgyAcpCommand(parsedCmd)) {
             return inner.start(input);
           }
 

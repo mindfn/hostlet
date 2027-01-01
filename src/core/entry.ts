@@ -97,6 +97,8 @@ interface RouteLimits {
 }
 
 interface RouteTopic {
+  /** Path parameter naming a topic this raw route serves only if it is kept here. */
+  localTopic?: string;
   /** This reads a file of the topic named by this parameter: one living on another host is fetched from there. */
   remoteContent?: string;
   /** Draft bytes for a topic kept by a resolver. Paths on either machine are never forwarded. */
@@ -197,6 +199,8 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
    * alone. What is this `host`'s is done here for every topic. A field of the input can be `scope: 'host'` on its own.
    */
   scope?: PluginScope;
+  /** Require a topic kept by this host. Uses `topic` or the topic parameter in the HTTP path. */
+  localTopic?: true;
   /** Left to do in an archived topic, as reading (`GET`) always is. */
   archived?: true;
   /** With a `reach`: a member has to name the topic as well; nothing is taken for granted (removing one). */
@@ -492,6 +496,12 @@ export function sendUserFile(res: ServerResponse, file: string, raw?: IncomingMe
 /** The argument that names the topic an operation is about: the declared one, or the one in its path. */
 export const topicField = (op: Pick<Op, 'topic' | 'http'>): string | undefined =>
   op.topic ?? /^\/api\/topics\/:([a-zA-Z]+)(?:\/|$)/.exec(op.http[1])?.[1];
+
+function requireLocalTopic(id: unknown) {
+  if (typeof id === 'string' && elsewhere(id)) {
+    throw new HttpError(409, '这个主题在另一台宿主上，请在本机的主题里执行这项操作');
+  }
+}
 interface Route extends RouteLimits, RouteTopic {
   method: string;
   pattern: string;
@@ -652,6 +662,7 @@ export function entryPlugin(home: Home): Plugin {
             if (localPage && (page === 'other' || localPage === 'local-listener' && page !== 'local')) {
               return refuse(res, '只收本机同源控制台请求');
             }
+            if (found?.route.localTopic) requireLocalTopic(found.params[found.route.localTopic]);
             const remote = file && resolveAddress(file);
             if (remote) return void await relayFile(remote, url.pathname + url.search, raw, res);
             if (!found) {
@@ -899,8 +910,12 @@ export function entryPlugin(home: Home): Plugin {
       };
       /** Where a call is done when what it is about is kept elsewhere: the file it names, or else the topic or entry. What is not allowed there is not passed on, and `here` is what this host has to do itself. */
       const remoteAt = (op: DeclaredOp, args: unknown) => {
-        if (op.scope === 'host') return undefined;
+        if (op.scope === 'host' && !op.localTopic) return undefined;
         const given = (args ?? {}) as Record<string, unknown>, field = topicField(op);
+        if (op.localTopic) {
+          requireLocalTopic(given[field!]);
+          return undefined;
+        }
         const isOwn = (key: string) => op.input.properties?.[key]?.scope === 'host';
         const own = Object.entries(given).filter(([key]) => isOwn(key)), sent = Object.fromEntries(Object.entries(given).filter(([key]) => !isOwn(key)));
         if (field && own.length && Object.keys(sent).every((key) => key === field)) return undefined;
@@ -955,6 +970,7 @@ export function entryPlugin(home: Home): Plugin {
         // The declaration's own checks read what the host has of a topic. For one living elsewhere that host does them.
         const here = !remoteAt(op, parsed);
         const full = here && op.normalize ? op.normalize(parsed, caller, form?.inputs) : parsed;
+        if (op.localTopic && op.normalize) remoteAt(op, full);
         const targets = here && (unapproved || caller.approved || may) ? op.targets?.(full) : undefined;
         // Before the declaration's own checks: what they say of a thing is not for somebody who may not see it.
         const refused = may?.({ op, args: full, topics: [...new Set([(full as Record<string, unknown>)[topicField(op) ?? ''], ...targets ?? []].filter((id) => typeof id === 'string'))] });
@@ -1122,6 +1138,7 @@ export function entryPlugin(home: Home): Plugin {
           },
         } : declaredInput;
         const scope = decl.scope ?? owner?.scope ?? 'host';
+        if (decl.localTopic && !topicField(decl)) throw new Error(`a local-only topic operation must name its topic: ${decl.name}`);
         if (scope === 'topic' && !topicField(decl) && !decl.targets) throw new Error(`an operation on what is a topic's names the topic, by an argument or by \`targets\`: ${decl.name}`);
         const op: DeclaredOp = { ...(decl as unknown as Op), input, scope };
         Object.defineProperty(op, 'plugin', {
@@ -1199,7 +1216,7 @@ export function entryPlugin(home: Home): Plugin {
           const at = elsewhere(topicId);
           if (!at) return undefined;
           const allowed = resolvers.get(at.protocol)?.allowed(topicId);
-          const ops = [...table.values()].filter((op) => op.scope === 'host' ? topicField(op) : allowed?.includes(op.name));
+          const ops = [...table.values()].filter((op) => !op.localTopic && (op.scope === 'host' ? topicField(op) : allowed?.includes(op.name)));
           const names = ops.map(({ name }) => name);
           if (allowed?.includes('messages.upload') && resolvers.get(at.protocol)?.upload) names.push('messages.upload');
           return { ops: names, reachable: allowed !== undefined };

@@ -3826,6 +3826,20 @@ test('scoped progress invalidation, setImmediate deferral, lazy turnSummaries an
   assert.notEqual(d2, d1);
   assert.equal(d2, directoryDigest(dir, 12));
   assert.equal(yieldedTurns >= 0, true);
+
+  // The runtime can cycle providers without emitting the package manager's plugin.changed event.
+  const runtime = t.host.runtime;
+  for (const service of ['background', 'cards'] as const) {
+    turnSummaryCalls = 0;
+    await runtime.disable(service);
+    await api(t, 'GET', '/api/plans?summary=true');
+    assert.equal(turnSummaryCalls, 2, `withdrawal of ${service} refreshes both plans`);
+
+    turnSummaryCalls = 0;
+    await runtime.enable(service);
+    await api(t, 'GET', '/api/plans?summary=true');
+    assert.equal(turnSummaryCalls, 2, `availability of ${service} refreshes both plans`);
+  }
 });
 
 test('v2 handoff isolation: same topic and same waited person never cross-clear, late replies to old seq are ignored, and handback wakes assignee', async (ctx) => {
