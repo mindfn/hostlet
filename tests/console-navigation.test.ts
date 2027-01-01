@@ -399,7 +399,7 @@ test('plugin configuration operations with terminal resultRender open the view t
   ]);
 
   // With the terminal plugin off nothing declares how a terminal result is shown: the result stays a plain one.
-  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('terminal'))") as string), { view: 'ws.terminal', layout: 'viewport', icon: 'terminal', localPage: true });
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('terminal'))") as string), { view: 'ws.terminal', layout: 'viewport', icon: 'terminal' });
   nav.run('S.plugins.terminal.on = false');
   assert.equal(nav.run("hlResultView('terminal')"), null);
   // Any custom resultRender declared in ConsoleFragment.results supplies its own view and icon generically.
@@ -2090,20 +2090,26 @@ for (const scenario of ['result-first', 'answer-first', 'failure', 'observer'] a
   });
 }
 
-for (const scenario of ['inbox', 'channel', 'remote', 'observer'] as const) {
-  test(`an approved step that runs in a local view opens once on the page that approved it (${scenario})`, async () => {
+for (const scenario of ['inbox', 'channel', 'remote-terminal', 'remote-local-only', 'observer'] as const) {
+  test(`an approved step opens once on the page that approved it when its view can open there (${scenario})`, async () => {
     const { run } = cardNav();
+    const isRemote = scenario === 'remote-terminal' || scenario === 'remote-local-only';
+    const localOnly = scenario === 'remote-local-only';
+    const renderKind = localOnly ? 'desktop-only' : 'terminal';
+    const viewId = localOnly ? 'ws.desktop' : 'ws.terminal';
     run(`
       PDL_PLUGIN_FRAGS.terminal = ${readPlugin('terminal/console/pdl.json')};
       S.plugins.terminal = { installed: true, on: true };
-      webLocalConsole = () => ${scenario !== 'remote'};
+      PDL_PLUGIN_FRAGS.desktop = { results: { 'desktop-only': { view: 'ws.desktop', layout: 'viewport', icon: 'terminal', localPage: true } } };
+      S.plugins.desktop = { installed: true, on: true };
+      webLocalConsole = () => ${!isRemote};
       const opened = [];
       dialog = (d) => { opened.push(d); S.dialog = d; };
       location.hash = ${JSON.stringify(scenario === 'channel' ? '#chat-top_source' : '#inbox')};
       const source = { ...approval.parts[0], title: '在本机终端执行命令' };
       const message = { ...approval, topicId: 'top_source', seq: 1, createdAt: 1, parts: [source] };
       const saved = { ...source, rev: 1, state: 'answered', answer: { approved: true, by: 'owner', at: 1 } };
-      const live = { ...saved, rev: 2, live: { render: 'terminal', data: { path: '/api/terminals/t1', title: 'npm login', note: '第一次打开终端时开始执行' } } };
+      const live = { ...saved, rev: 2, live: { render: ${JSON.stringify(renderKind)}, data: { path: '/api/terminals/t1', title: 'npm login', note: '第一次打开终端时开始执行' } } };
       const running = { ...message, parts: [live] };
       if (${scenario === 'channel'}) HL.topic = { id: message.topicId, messages: [message], live: {} };
       cardsEvents.cards({ op: 'replace', items: [message] });
@@ -2115,18 +2121,19 @@ for (const scenario of ['inbox', 'channel', 'remote', 'observer'] as const) {
     `);
     if (scenario !== 'observer') await run("A['plugin:cards/approve']({ card: message.id, yes: true, rev: 0 })");
     run('arrive(); arrive()');
-    const shown = scenario === 'inbox' || scenario === 'channel';
+    const shown = scenario === 'inbox' || scenario === 'channel' || scenario === 'remote-terminal';
     assert.equal(run('opened.length'), shown ? 1 : 0);
     if (shown) {
       assert.deepEqual(JSON.parse(run('JSON.stringify([opened[0].result.kind, opened[0].result.data.path, opened[0].body.id, opened[0].text])') as string),
-        ['terminal', '/api/terminals/t1', 'ws.terminal', '第一次打开终端时开始执行']);
+        [renderKind, '/api/terminals/t1', viewId, '第一次打开终端时开始执行']);
     }
     const html = run('drawCard(running)') as string;
-    if (scenario === 'remote') {
+    if (localOnly) {
       assert.match(html, /第一次打开终端时开始执行 · 需在本机控制台打开/);
       assert.doesNotMatch(html, /plugin:cards\/openLive/);
     } else {
       assert.match(html, /第一次打开终端时开始执行/);
+      assert.doesNotMatch(html, /需在本机控制台打开/);
       assert.match(html, /plugin:cards\/openLive/);
       run('S.dialog = null');
       run("A['plugin:cards/openLive']({ card: message.id })");
@@ -2139,6 +2146,92 @@ for (const scenario of ['inbox', 'channel', 'remote', 'observer'] as const) {
     assert.equal(run('hlInboxProjection(false).flatMap((group) => group.items).length'), 0);
   });
 }
+
+test('terminal console ignores heartbeat frames, surfaces non-JSON errors, redirects on 401 and stays manually reattached after takeover EOF', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/platform.js');
+  nav.run(`
+    globalThis.TextDecoderStream = class {};
+    globalThis.location.replace = (url) => { globalThis.replacedUrl = url; };
+    globalThis.listeners = {};
+    document.addEventListener = (type, fn, opts) => {
+      (listeners['doc:' + type] ||= []).push(fn);
+      opts?.signal?.addEventListener('abort', () => { listeners['doc:' + type] = listeners['doc:' + type].filter((f) => f !== fn); });
+    };
+  `);
+  mountConsolePlugin(nav, 'terminal');
+  await nav.run(`
+    globalThis.streamMode = 'beat-then-eof';
+    globalThis.streamCalls = 0;
+    globalThis.emitted = [];
+    ioOn('terminal:output', (e) => emitted.push(e.data));
+    const streamOf = (chunks, hang = false) => ({
+      pipeThrough() {
+        let i = 0;
+        return {
+          getReader() {
+            return {
+              read() {
+                if (i < chunks.length) return Promise.resolve({ value: chunks[i++], done: false });
+                if (hang) return new Promise(() => {});
+                return Promise.resolve({ value: undefined, done: true });
+              },
+            };
+          },
+        };
+      },
+    });
+    globalThis.fetch = async (url) => {
+      if (!url.endsWith('/stream')) return { ok: true, status: 200, text: async () => '{}' };
+      streamCalls++;
+      if (streamMode === 'beat-then-eof') {
+        return {
+          ok: true, status: 200,
+          body: streamOf([
+            '{"type":"ready","attachment":"att-1","output":"hi"}\\n',
+            '{"type":"beat"}\\n',
+            '{"type":"output","data":" there"}\\n',
+          ]),
+        };
+      }
+      if (streamMode === 'hold') {
+        return { ok: true, status: 200, body: streamOf(['{"type":"ready","attachment":"att-2","output":"hi there"}\\n'], true) };
+      }
+      if (streamMode === 'bad-gateway') {
+        return { ok: false, status: 502, statusText: 'Bad Gateway', json: async () => { throw new SyntaxError('html'); } };
+      }
+      return { ok: false, status: 401, statusText: 'Unauthorized', json: async () => ({ error: '请先配对设备', redirect: '/' }) };
+    };
+    S.dialog = { result: { kind: 'terminal', data: { path: '/api/terminals/t-mob' }, title: 'passwd' } };
+    PLUG_INDEX.get('terminal').ui.update();
+  `);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(emitted)') as string), [' there'], 'heartbeat ignored and output delivered');
+  assert.equal(nav.run("VM['plugin:terminal/hlTerminal']().canAttach"), true, 'EOF transitions to disconnected');
+  assert.equal(nav.run('streamCalls'), 1);
+
+  // Returning to foreground or SSE reconnect must NOT steal an active terminal taken over by another page.
+  nav.run("streamMode = 'hold'; document.visibilityState = 'visible'; (listeners['doc:visibilitychange'] || []).forEach((fn) => fn()); PLUG_INDEX.get('terminal').ui.events?.open?.();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nav.run('streamCalls'), 1, 'no automatic takeover after EOF');
+  assert.equal(nav.run("VM['plugin:terminal/hlTerminal']().canAttach"), true);
+
+  // Explicit manual reconnect still works.
+  nav.run("A['plugin:terminal/hlTerminalAttach']();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nav.run('streamCalls'), 2, 'manual reconnect calls /stream');
+  assert.equal(nav.run("VM['plugin:terminal/hlTerminal']().tone"), 'ok');
+
+  // Non-JSON proxy error surfaces statusText cleanly.
+  nav.run("streamMode = 'bad-gateway'; S.dialog = { result: { kind: 'terminal', data: { path: '/api/terminals/t-502' }, title: 'passwd' } }; PLUG_INDEX.get('terminal').ui.update();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nav.run("VM['plugin:terminal/hlTerminal']().message"), 'Bad Gateway');
+
+  // Expired remote session redirects to /pair (/).
+  nav.run("streamMode = 'expired'; S.dialog = { result: { kind: 'terminal', data: { path: '/api/terminals/t-401' }, title: 'passwd' } }; PLUG_INDEX.get('terminal').ui.update();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nav.run('replacedUrl'), '/');
+});
 
 for (const scenario of ['step-first', 'refused'] as const) {
   test(`a running step opens only once this page's approval is taken (${scenario})`, async () => {

@@ -14,6 +14,8 @@ async function attach(path: string) {
   const response = await post(`${path}/stream`);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('x-accel-buffering'), 'no');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   const next = async () => {

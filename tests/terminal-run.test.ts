@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { realpathSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import type { Message } from '../src/core/types.ts';
 import type { Card } from '../src/sdk/contracts.ts';
@@ -333,6 +335,122 @@ test('a command the host stops with is left to the restart, which says its outco
     assert.ok(cards.get(id)!.to.includes(t.ann.id), 'the requester is told');
   }
   assert.deepEqual(await again.host.runtime.get('entry').invoke('cards.pending', {}), []);
+});
+
+test('a paired remote console reaching the host through entry.dispatch can approve, stream, type and finish a command', { skip: process.platform === 'win32' }, async (ctx) => {
+  const t = await runHost();
+  ctx.after(() => t.close());
+  const gateway = createServer((req, res) => { void t.entry.dispatch(req, res); });
+  await new Promise<void>((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+  ctx.after(() => new Promise<void>((resolve) => gateway.close(() => resolve())));
+  const remoteBase = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`;
+  const remotePost = (path: string, args = {}) => plainFetch(`${remoteBase}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://pwa.example:8443' }, body: JSON.stringify(args),
+  });
+
+  const id = await t.ask('read -r secret; printf "LEN:%s\\n" "${#secret}"; exit 0');
+  const answered = await remotePost(`/api/cards/${id}/answer`, { rev: t.card(id).rev, approved: true });
+  assert.equal(answered.status, 200, await answered.text());
+  await until(() => !!t.card(id).live, 'running live terminal on card');
+  const livePath = t.card(id).live!.data.path as string;
+
+  const stream = await remotePost(`${livePath}/stream`);
+  assert.equal(stream.status, 200);
+  assert.equal(stream.headers.get('x-accel-buffering'), 'no');
+  assert.equal(stream.headers.get('x-content-type-options'), 'nosniff');
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  const view = { attachment: '', output: '', exit: undefined as { code: number; signal?: number } | undefined };
+  const ready = Promise.withResolvers<void>();
+  const drained = (async () => {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      pending += value;
+      for (let end = pending.indexOf('\n'); end >= 0; end = pending.indexOf('\n')) {
+        const frame = JSON.parse(pending.slice(0, end));
+        pending = pending.slice(end + 1);
+        if (frame.type === 'ready') { view.attachment = frame.attachment; view.output = frame.output; ready.resolve(); }
+        if (frame.type === 'output') view.output += frame.data;
+        if (frame.type === 'exit') view.exit = frame;
+      }
+    }
+  })();
+  await ready.promise;
+  assert.equal((await remotePost(`${livePath}/resize`, { attachment: view.attachment, cols: 48, rows: 16 })).status, 200);
+  assert.equal((await remotePost(`${livePath}/input`, { attachment: view.attachment, data: 'p@ssword!\r' })).status, 200);
+  await drained;
+  assert.equal(view.exit?.code, 0);
+  assert.match(view.output, /LEN:9/);
+  assert.deepEqual(await t.outcome(id), { ok: true, text: '已执行' });
+  assert.equal(t.card(id).live, undefined);
+  assert.ok(t.cards.get(id)!.to.includes(t.ann.id), 'the requester is told');
+});
+
+test('a displaced terminal page stays manually reattached on foreground or SSE reopen so the active page keeps input', { skip: process.platform === 'win32' }, async (ctx) => {
+  const t = await runHost();
+  ctx.after(() => t.close());
+  const id = await t.ask('read -r line; printf "GOT:%s\\n" "$line"; exit 0');
+  const liveUrl = await t.approve(id);
+  const livePath = new URL(liveUrl).pathname;
+
+  type TerminalView = {
+    update(): void;
+    dispose(): void;
+    models: { hlTerminal(): { tone: string | null; canAttach: boolean; screen?: { id: string } } };
+    actions: { hlTerminalAttach(): void };
+    events?: { open?(): void };
+  };
+  const { default: terminalConsole } = await import(new URL('../src/plugins/terminal/console/view.mjs', import.meta.url).href) as {
+    default: (ui: Record<string, unknown>) => TerminalView;
+  };
+  const originalFetch = globalThis.fetch;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const origin = t.host.url;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => originalFetch(
+    typeof input === 'string' && input.startsWith('/') ? new URL(input, origin) : input,
+    init,
+  )) as typeof globalThis.fetch;
+  const makePage = () => {
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    (globalThis as { document?: unknown }).document = doc;
+    const plugin = terminalConsole({
+      dialogState: () => ({ result: { kind: 'terminal', data: { path: livePath }, title: 'Review' } }),
+      io: () => () => {},
+      registerTerminal: () => () => {},
+      render: () => {},
+      drawSoon: () => {},
+      emit: () => {},
+      tc: (key: string) => key,
+    });
+    return { doc, plugin };
+  };
+  const a = makePage();
+  const b = makePage();
+  ctx.after(() => {
+    a.plugin.dispose();
+    b.plugin.dispose();
+    globalThis.fetch = originalFetch;
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  });
+
+  a.plugin.update();
+  await until(() => a.plugin.models.hlTerminal().tone === 'ok', 'page A connected');
+  b.plugin.update();
+  await until(() => b.plugin.models.hlTerminal().tone === 'ok' && a.plugin.models.hlTerminal().canAttach, 'page B took over and page A got EOF');
+  const bAttachment = b.plugin.models.hlTerminal().screen!.id;
+  assert.equal((await post(`${liveUrl}/resize`, { attachment: bAttachment, cols: 70, rows: 20 })).status, 200);
+
+  // Page A coming back to foreground or seeing an SSE reopen must not steal B's active attachment.
+  a.doc.dispatchEvent(new Event('visibilitychange'));
+  a.plugin.events?.open?.();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(a.plugin.models.hlTerminal().canAttach, true, 'page A remains disconnected until manually reattached');
+  assert.equal(b.plugin.models.hlTerminal().tone, 'ok', 'page B remains connected');
+  assert.equal((await post(`${liveUrl}/resize`, { attachment: bAttachment, cols: 72, rows: 22 })).status, 200, 'page B still owns resize');
+  assert.equal((await post(`${liveUrl}/input`, { attachment: bAttachment, data: 'hello\r' })).status, 200, 'page B still owns input');
+  assert.deepEqual(await t.outcome(id), { ok: true, text: '已执行' });
 });
 
 test('on Windows the command line reaches cmd.exe as it was written', { skip: process.platform !== 'win32' }, async (ctx) => {

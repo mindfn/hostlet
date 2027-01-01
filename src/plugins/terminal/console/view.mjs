@@ -22,7 +22,7 @@ export default function (ui) {
     const t = hlTerminal?.path === hlTerminalShown() ? hlTerminal : null;
     const state = t?.state || 'checking';
     const message = state === 'connected' ? ui.tc('wsTerminal.connected')
-      : state === 'empty' || state === 'disconnected' ? ui.tc('wsTerminal.disconnected')
+      : state === 'empty' ? ui.tc('wsTerminal.disconnected')
       : t?.message || ui.tc('wsTerminal.' + state);
     return {
       message: message, screen: t?.screen,
@@ -37,7 +37,11 @@ export default function (ui) {
     const response = await fetch(t.path + '/' + op, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: t.controller.signal,
     });
-    if (!response.ok) throw new Error((await response.json()).error || response.statusText);
+    if (!response.ok) {
+      const data = await response.json().catch(function () { return {}; });
+      if (response.status === 401 && data.redirect === '/') location.replace('/');
+      throw new Error(data.error || response.statusText);
+    }
     if (op !== 'stream') await response.text();
     return response;
   }

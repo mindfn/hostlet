@@ -272,7 +272,7 @@ export default function (ui) {
     if (!isLive(c)) return;
     if (!entry.accepted) { entry.seen = [m, c]; return; }
     delete autoOpen[m.id];
-    if (entry.at === location.hash && ui.isLocalConsole() && !ui.dialogState()) openLive(m, c);
+    if (entry.at === location.hash && !ui.dialogState()) openLive(m, c);
   }
 
   function liveCardPart(msg, ask) {
@@ -425,7 +425,7 @@ export default function (ui) {
     if (busy[key]) return;
     const open = answer.approved && c.options?.find((o) => o.id === answer.picked?.[0])?.open;
     if (open) follow[mid] = { open, at: location.hash };
-    if (answer.approved && c.ask === undefined && ui.isLocalConsole()) autoOpen[mid] = { at: location.hash };
+    if (answer.approved && c.ask === undefined) autoOpen[mid] = { at: location.hash };
     const topicId = findMsg(mid)?.topicId || ui.topic()?.id || '';
     busy[key] = true;
     if (topicId) ui.touchMessage(topicId, mid, false);

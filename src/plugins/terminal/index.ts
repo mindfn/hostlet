@@ -11,6 +11,7 @@ const TAIL_LIMIT = 1200;
 const TAIL_LINES = 10;
 const OUTPUT_QUEUE_LIMIT = 1024 * 1024;
 const INPUT_LIMIT = 64 * 1024;
+const HEARTBEAT_MS = 25_000;
 const OWNER_PAGE = { localPage: true, maxBody: 128 * 1024 } as const;
 const PATH = '/api/topics/:id/terminal';
 const RUN_LIMIT = 2000;
@@ -117,8 +118,20 @@ const terminal: Plugin = {
     const entry = ctx.get('entry');
     const topics = ctx.get('topics');
     const sessions = new Map<string, Session>();
+    const viewers = new Set<ServerResponse>();
+    const beat = setInterval(() => {
+      for (const res of viewers) {
+        if (res.destroyed || res.writableEnded) viewers.delete(res);
+        else if (res.writableLength < OUTPUT_QUEUE_LIMIT) res.write(line({ type: 'beat' }));
+      }
+    }, HEARTBEAT_MS);
+    beat.unref();
     // Dispose after the routes are removed, so a closing plugin cannot receive another open request.
-    ctx.effect(async () => { await Promise.all([...sessions.values()].map(close)); });
+    ctx.effect(async () => {
+      clearInterval(beat);
+      viewers.clear();
+      await Promise.all([...sessions.values()].map(close));
+    });
     ctx.on('topic.updated', ({ topic }) => {
       const session = sessions.get(topic.id);
       if (session && (topic.deletedAt || topic.archivedAt !== null)) void close(session);
@@ -163,9 +176,21 @@ const terminal: Plugin = {
         const previous = session.viewer;
         const viewer = { attachment: randomUUID(), res };
         session.viewer = viewer;
-        previous?.res.end();
-        res.once('close', () => { if (session.viewer === viewer) delete session.viewer; });
-        res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' });
+        if (previous) {
+          viewers.delete(previous.res);
+          previous.res.end();
+        }
+        viewers.add(res);
+        res.once('close', () => {
+          viewers.delete(res);
+          if (session.viewer === viewer) delete session.viewer;
+        });
+        res.writeHead(200, {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'x-accel-buffering': 'no',
+        });
         res.write(line({ type: 'ready', attachment: viewer.attachment, output: session.output }));
         return HANDLED;
       }, OWNER_PAGE));
@@ -262,7 +287,7 @@ const terminal: Plugin = {
     };
     ctx.effect(entry.op({
       name: 'terminal.run',
-      about: '请机主在本机终端里执行一条要本人输入的命令，比如要输密码、二次验证码或去浏览器授权的 npm login、npm publish、ssh-copy-id。机主批准后在本机控制台打开终端，命令在里面运行，机主直接在终端里输入。结束后结果写回审批卡：「已执行」就是退出码 0；失败写明退出码或信号，只有运行期间终端没收到过任何输入才附最后几行输出。不需要机主输入的命令自己执行。',
+      about: '请机主在本机终端里执行一条要本人输入的命令，比如要输密码、二次验证码或去浏览器授权的 npm login、npm publish、ssh-copy-id。机主批准后可在控制台（本机或已配对的远程设备）打开终端，命令在里面运行，机主直接在终端里输入。结束后结果写回审批卡：「已执行」就是退出码 0；失败写明退出码或信号，只有运行期间终端没收到过任何输入才附最后几行输出。不需要机主输入的命令自己执行。',
       input: object({
         topicId: { type: 'string' },
         command: { type: 'string', description: `一行命令，用机主本机账号的 shell 执行。首尾不能有空白，不能有换行、控制字符或看不见的字符，最长 ${RUN_LIMIT} 字` },
