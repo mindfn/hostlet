@@ -112,7 +112,7 @@ function hlTrustedFileElement(el) {
 }
 A.fileOpen = function (d, el) {
   if (!HL.topic || !d.v) return;
-  return hlResourceProvider()?.openPath?.(d.v, el, { allowLocalPreview: hlTrustedFileElement(el) });
+  return hlResourceProvider()?.openPath?.(d.v, el, { allowLocalFiles: hlTrustedFileElement(el) });
 };
 function hlWorkbenchShow(url, title, frame, initialUrl, navigate) {
   if (!frame) return hlOpenWebLink(url);

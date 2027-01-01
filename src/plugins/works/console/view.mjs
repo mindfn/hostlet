@@ -1011,14 +1011,16 @@ export default function (ui) {
   function openMarkdownPath(raw, _el, opts) {
     const current = ui.topic();
     if (!current || !raw) return;
-    const mounted = ui.parseFileMount(raw);
-    if (mounted) return openMountedFile(mounted);
-    let p = String(raw).trim().replace(/^file:/i, '').replace(/^\/\/localhost\//i, '/').replace(/^\/{2,}/, '/').replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
+    const rawStr = String(raw).trim();
+    const mounted = ui.parseFileMount(rawStr);
+    if (mounted) return opts?.allowLocalFiles === false ? undefined : openMountedFile(mounted);
+    const hadFileScheme = /^file:/i.test(rawStr);
+    let p = rawStr.replace(/^file:/i, '').replace(/^\/\/localhost\//i, '/').replace(/^\/{2,}/, '/').replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
     try { p = decodeURIComponent(p); } catch (_) {}
     if (!p) return;
-    if (p.startsWith('/') || p.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(p)) {
-      if (ui.away(current.id)) return;
-      return ui.documents.openSource(current.id, { path: p }, { allowLocalPreview: !!opts?.allowLocalPreview });
+    if (hadFileScheme || p.startsWith('/') || p.startsWith('\\') || /^~[\\/]/.test(p) || /^[A-Za-z]:[\\/]/.test(p)) {
+      if (ui.away(current.id) || !opts?.allowLocalFiles) return;
+      return ui.documents.openSource(current.id, { path: p }, { allowLocalPreview: true });
     }
     return actions.hlFileOpen({ p: '0:' + p.replace(/^\.\//, '') });
   }

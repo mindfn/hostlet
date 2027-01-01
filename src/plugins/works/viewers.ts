@@ -15,6 +15,11 @@ export function readText(file: string, limit = TEXT_LIMIT): Buffer {
   finally { closeSync(fd); }
 }
 
+function readTextFd(fd: number, limit = TEXT_LIMIT): Buffer {
+  const buffer = Buffer.allocUnsafe(limit);
+  return buffer.subarray(0, readSync(fd, buffer, 0, limit, 0));
+}
+
 const viewerUrl = (topicId: string, resource: ResourceRef, locator?: Locator) =>
   '/works/view.html?' + new URLSearchParams({ topic: topicId, resource, ...(locator ? { locator: JSON.stringify(locator) } : {}) });
 
@@ -105,13 +110,15 @@ export function viewers(registered: () => readonly ViewerRegistration[]) {
 
 const builtinRegistry = viewers(() => BUILTIN_VIEWERS);
 
-export function matchBuiltinFileViewer(path: string): { renderer: string; link?: ViewerCapabilities['link'] } {
-  const view = builtinRegistry.open(
+export function matchBuiltinFileViewer(path: string, fd?: number): { renderer: string; link?: ViewerCapabilities['link'] } {
+  const matched = builtinRegistry.match('file', path);
+  const viewer = matched ?? ((fd !== undefined ? readTextFd(fd, BINARY_PROBE_LIMIT) : readText(path, BINARY_PROBE_LIMIT)).includes(0) ? fallbackBinary : fallbackText);
+  const open = viewer.open(
     { resource: 'res:topic/local/file', kind: 'file', path, title: '', content: '' },
-    { topicId: 'local', canEdit: false },
+    { topicId: 'local' },
   );
   return {
-    renderer: view.open.renderer ?? 'text',
-    ...(view.capabilities.link ? { link: view.capabilities.link } : {}),
+    renderer: open.renderer ?? 'text',
+    ...(viewer.capabilities.link ? { link: viewer.capabilities.link } : {}),
   };
 }

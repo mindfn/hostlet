@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, createReadStream, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, createReadStream, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
@@ -13,6 +13,7 @@ export const LOCAL_PREVIEW_TEXT_LIMIT = 2 * 1024 * 1024;
 export const LOCAL_PREVIEW_OFFICE_LIMIT = 50 * 1024 * 1024;
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+const OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 export interface LocalPreviewEntry {
   token: string;
@@ -65,32 +66,40 @@ function classifyFsError(error: unknown): HttpError {
   const code = (error as NodeJS.ErrnoException)?.code;
   if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return new HttpError(404, '找不到这份文件');
   if (code === 'EACCES' || code === 'EPERM') return new HttpError(403, '没有权限读取这个文件');
+  if (code === 'EISDIR') return new HttpError(400, '这是一个文件夹，不能直接预览');
+  if (code === 'EOPNOTSUPP' || code === 'ENXIO') return new HttpError(400, '仅支持只读预览普通文件');
   return new HttpError(400, '无法读取这个文件');
 }
 
-/** Verify an OS path points to a readable regular file, rejecting directories, FIFOs, sockets, and device nodes. */
-export function verifyRegularLocalFile(path: string, expectedReal?: string): { real: string; stat: Stats } {
+/** Open and verify a readable regular file on a single fd so subsequent metadata checks and reads bind to the same inode. */
+export function openRegularLocalFile(path: string, expectedReal?: string): { real: string; stat: Stats; fd: number } {
   let real: string;
-  let stat: Stats;
   try {
     real = realpathSync.native(path);
-    stat = statSync(real);
   } catch (error) {
     throw classifyFsError(error);
   }
   if (expectedReal !== undefined && real !== expectedReal) {
     throw new HttpError(404, '原文件位置已变化，请重新打开');
   }
-  if (stat.isDirectory()) throw new HttpError(400, '这是一个文件夹，不能直接预览');
-  if (!stat.isFile()) throw new HttpError(400, '仅支持只读预览普通文件');
   let fd: number;
   try {
-    fd = openSync(real, 'r');
+    fd = openSync(real, OPEN_FLAGS);
   } catch (error) {
+    if (expectedReal !== undefined && (error as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      throw new HttpError(404, '原文件位置已变化，请重新打开');
+    }
     throw classifyFsError(error);
   }
-  closeSync(fd);
-  return { real, stat };
+  try {
+    const stat = fstatSync(fd);
+    if (stat.isDirectory()) throw new HttpError(400, '这是一个文件夹，不能直接预览');
+    if (!stat.isFile()) throw new HttpError(400, '仅支持只读预览普通文件');
+    return { real, stat, fd };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
 }
 
 /** Drop a trailing incomplete UTF-8 multi-byte sequence when slicing a file at a byte limit. */
@@ -164,7 +173,7 @@ export function createLocalPreviewStore(options: LocalPreviewStoreOptions = {}) 
       byTarget.set(key, token);
       return entry;
     },
-    resolve(topicId: string, token: string): { entry: LocalPreviewEntry; stat: Stats } {
+    open(topicId: string, token: string): { entry: LocalPreviewEntry; stat: Stats; fd: number } {
       if (!TOKEN_PATTERN.test(token)) throw new HttpError(404, '临时预览已失效或不存在，请从原消息重新点击打开');
       const ts = now();
       const entry = byToken.get(token);
@@ -175,9 +184,9 @@ export function createLocalPreviewStore(options: LocalPreviewStoreOptions = {}) 
         remove(entry);
         throw new HttpError(404, '临时预览已过期，请从原消息重新点击打开');
       }
-      const { stat } = verifyRegularLocalFile(entry.path, entry.path);
+      const { stat, fd } = openRegularLocalFile(entry.path, entry.path);
       touch(entry, ts);
-      return { entry, stat };
+      return { entry, stat, fd };
     },
     dropTopic(topicId: string): void {
       for (const entry of [...byToken.values()]) {
@@ -232,76 +241,87 @@ function contentDisposition(filename: string): string {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
-/** Stream an ephemeral local file with sandbox CSP, no-store cache headers, bounded text preview, or byte ranges. */
+/** Stream an already-verified fd with sandbox CSP, no-store headers, bounded text preview, or byte ranges; always closes fd. */
 export function sendEphemeralFile(
   res: ServerResponse,
   file: string,
   stat: Stats,
+  fd: number,
   raw: IncomingMessage,
   options: { previewText?: boolean; renderHtml?: boolean; download?: boolean; textLimit?: number } = {},
 ): typeof HANDLED {
-  sandboxUserContent(res);
-  const cacheControl = 'private, no-store';
-  if (options.previewText) {
-    const limit = options.textLimit ?? LOCAL_PREVIEW_TEXT_LIMIT;
+  let ownedFd: number | undefined = fd;
+  const closeOwned = () => {
+    if (ownedFd === undefined) return;
+    const toClose = ownedFd;
+    ownedFd = undefined;
+    try { closeSync(toClose); } catch { /* ignore already-closed fd */ }
+  };
+  try {
+    sandboxUserContent(res);
+    const cacheControl = 'private, no-store';
     const size = stat.size;
-    const readLimit = Math.min(size, limit);
-    const buffer = Buffer.allocUnsafe(readLimit);
-    let readBytes = 0;
-    const fd = openSync(file, 'r');
-    try {
+    if (options.previewText) {
+      const limit = options.textLimit ?? LOCAL_PREVIEW_TEXT_LIMIT;
+      const readLimit = Math.min(size, limit);
+      const buffer = Buffer.allocUnsafe(readLimit);
+      let readBytes = 0;
       while (readBytes < readLimit) {
         const n = readSync(fd, buffer, readBytes, readLimit - readBytes, readBytes);
         if (n <= 0) break;
         readBytes += n;
       }
-    } finally {
-      closeSync(fd);
+      closeOwned();
+      const truncated = size > limit;
+      const body = truncated ? trimIncompleteUtf8(buffer.subarray(0, readBytes)) : buffer.subarray(0, readBytes);
+      res.writeHead(200, {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': cacheControl,
+        'content-length': body.length,
+        ...(truncated ? {
+          'x-hostlet-truncated': 'true',
+          'x-hostlet-total-bytes': String(size),
+          'x-hostlet-preview-bytes': String(body.length),
+        } : {}),
+      });
+      res.end(raw.method === 'HEAD' ? undefined : body);
+      return HANDLED;
     }
-    const truncated = size > limit;
-    const body = truncated ? trimIncompleteUtf8(buffer.subarray(0, readBytes)) : buffer.subarray(0, readBytes);
-    res.writeHead(200, {
-      'content-type': 'text/plain; charset=utf-8',
-      'cache-control': cacheControl,
-      'content-length': body.length,
-      ...(truncated ? {
-        'x-hostlet-truncated': 'true',
-        'x-hostlet-total-bytes': String(size),
-        'x-hostlet-preview-bytes': String(body.length),
-      } : {}),
-    });
-    res.end(raw.method === 'HEAD' ? undefined : body);
-    return HANDLED;
-  }
 
-  const size = stat.size;
-  const mime = !options.download && !options.renderHtml && fileMime(file).startsWith('text/html')
-    ? 'text/plain; charset=utf-8'
-    : fileMime(file);
-  const headers: Record<string, string | number> = {
-    'content-type': mime,
-    'cache-control': cacheControl,
-    'accept-ranges': 'bytes',
-    ...(options.download ? { 'content-disposition': contentDisposition(basename(file)) } : {}),
-  };
-  const range = /^bytes=(\d+)-(\d*)$/i.exec(raw.headers.range ?? '');
-  const start = Number(range?.[1] ?? 0);
-  const end = Math.min(range?.[2] ? Number(range[2]) : size - 1, size - 1);
-  if (range && (start > end || start >= size)) {
-    res.writeHead(416, { ...headers, 'content-range': `bytes */${size}`, 'content-length': 0 }).end();
+    const mime = !options.download && !options.renderHtml && fileMime(file).startsWith('text/html')
+      ? 'text/plain; charset=utf-8'
+      : fileMime(file);
+    const headers: Record<string, string | number> = {
+      'content-type': mime,
+      'cache-control': cacheControl,
+      'accept-ranges': 'bytes',
+      ...(options.download ? { 'content-disposition': contentDisposition(basename(file)) } : {}),
+    };
+    const range = /^bytes=(\d+)-(\d*)$/i.exec(raw.headers.range ?? '');
+    const start = Number(range?.[1] ?? 0);
+    const end = Math.min(range?.[2] ? Number(range[2]) : size - 1, size - 1);
+    if (range && (start > end || start >= size)) {
+      closeOwned();
+      res.writeHead(416, { ...headers, 'content-range': `bytes */${size}`, 'content-length': 0 }).end();
+      return HANDLED;
+    }
+    res.writeHead(range ? 206 : 200, {
+      ...headers,
+      'content-length': size === 0 ? 0 : end - start + 1,
+      ...(range ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}),
+    });
+    if (raw.method === 'HEAD' || size === 0) {
+      closeOwned();
+      res.end();
+      return HANDLED;
+    }
+    const stream = createReadStream('', { fd, autoClose: true, start, end });
+    ownedFd = undefined;
+    res.once('close', () => stream.destroy());
+    stream.on('error', (error) => res.destroy(error)).pipe(res);
     return HANDLED;
+  } catch (error) {
+    closeOwned();
+    throw error;
   }
-  res.writeHead(range ? 206 : 200, {
-    ...headers,
-    'content-length': size === 0 ? 0 : end - start + 1,
-    ...(range ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}),
-  });
-  if (raw.method === 'HEAD' || size === 0) {
-    res.end();
-    return HANDLED;
-  }
-  const stream = createReadStream(file, { start, end });
-  res.once('close', () => stream.destroy());
-  stream.on('error', (error) => res.destroy(error)).pipe(res);
-  return HANDLED;
 }

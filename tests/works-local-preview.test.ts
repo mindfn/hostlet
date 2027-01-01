@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { IncomingMessage, request as httpRequest, ServerResponse } from 'node:http';
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer, IncomingMessage, request as httpRequest, ServerResponse } from 'node:http';
 import type { OutgoingHttpHeaders } from 'node:http';
 import { Socket } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,8 +12,9 @@ import { PassThrough } from 'node:stream';
 import { topicResource } from 'hostlet/sdk';
 import type { Work } from 'hostlet/sdk';
 import {
-  createLocalPreviewStore, normalizeLocalPath, sendEphemeralFile, trimIncompleteUtf8, verifyRegularLocalFile,
+  createLocalPreviewStore, normalizeLocalPath, openRegularLocalFile, sendEphemeralFile, trimIncompleteUtf8,
 } from '../src/plugins/works/local-preview.ts';
+import { matchBuiltinFileViewer } from '../src/plugins/works/viewers.ts';
 import { testDirectory, testHost } from './helpers.ts';
 
 function dispatchRequest(entry: { dispatch(raw: IncomingMessage, res: ServerResponse): Promise<void> }, method: string, url: string, body?: unknown) {
@@ -83,24 +85,29 @@ test('local-preview helpers normalize paths, trim incomplete UTF-8, and enforce 
   const e2 = store.mint('top_a', r2);
   // Touch e1 so e2 becomes LRU.
   clock += 1000;
-  assert.equal(store.resolve('top_a', e1.token).entry.path, r1);
+  const openAndClose = (topicId: string, token: string) => {
+    const opened = store.open(topicId, token);
+    closeSync(opened.fd);
+    return opened.entry.path;
+  };
+  assert.equal(openAndClose('top_a', e1.token), r1);
   const e3 = store.mint('top_a', r3);
   assert.equal(store.size, 2);
-  assert.throws(() => store.resolve('top_a', e2.token), /已失效或不存在/);
-  assert.equal(store.resolve('top_a', e1.token).entry.path, r1);
-  assert.equal(store.resolve('top_a', e3.token).entry.path, r3);
-  assert.throws(() => store.resolve('top_b', e1.token), /已失效或不存在/);
+  assert.throws(() => store.open('top_a', e2.token), /已失效或不存在/);
+  assert.equal(openAndClose('top_a', e1.token), r1);
+  assert.equal(openAndClose('top_a', e3.token), r3);
+  assert.throws(() => store.open('top_b', e1.token), /已失效或不存在/);
 
   // Sliding TTL expiration.
   clock += 5001;
-  assert.throws(() => store.resolve('top_a', e1.token), /已过期/);
+  assert.throws(() => store.open('top_a', e1.token), /已过期/);
 });
 
-test('sendEphemeralFile truncates large text cleanly with UTF-8 boundary and headers', async () => {
+test('sendEphemeralFile truncates large text cleanly with UTF-8 boundary and closes its fd', async () => {
   const dir = testDirectory('hostlet-local-trunc-');
   const file = join(dir, 'big.txt');
   writeFileSync(file, '第一行内容\n第二行内容\n第三行内容\n', 'utf8');
-  const { real, stat } = verifyRegularLocalFile(file);
+  const { real, stat, fd } = openRegularLocalFile(file);
 
   const chunks: Buffer[] = [];
   let status = 0;
@@ -114,7 +121,7 @@ test('sendEphemeralFile truncates large text cleanly with UTF-8 boundary and hea
     },
   });
   fakeRes.on('data', (chunk: Buffer) => chunks.push(chunk));
-  sendEphemeralFile(fakeRes as unknown as ServerResponse, real, stat, { method: 'GET', headers: {} } as IncomingMessage, {
+  sendEphemeralFile(fakeRes as unknown as ServerResponse, real, stat, fd, { method: 'GET', headers: {} } as IncomingMessage, {
     previewText: true, textLimit: 10,
   });
   await new Promise<void>((resolve) => fakeRes.once('end', resolve));
@@ -129,6 +136,97 @@ test('sendEphemeralFile truncates large text cleanly with UTF-8 boundary and hea
   assert.equal(headers['cache-control'], 'private, no-store');
   assert.equal(headers['x-content-type-options'], 'nosniff');
   assert.match(String(headers['content-security-policy']), /sandbox/);
+  assert.throws(() => fstatSync(fd), /EBADF/, 'fd closed after bounded text preview');
+});
+
+test('in-request path swaps never divert preview, Range, download, or binary sniffing off the verified fd', async (t) => {
+  const dir = testDirectory('hostlet-local-midreq-');
+  const decoy = join(dir, 'decoy.txt');
+  writeFileSync(decoy, 'DECOY-SECRET-NEVER-SERVE', 'utf8');
+
+  const store = createLocalPreviewStore();
+  let onOpened: ((targetPath: string) => void) | null = null;
+  let lastOpenedFd = -1;
+  const server = createServer((req, res) => {
+    const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const token = parsed.searchParams.get('token') ?? '';
+    const { entry, stat, fd } = store.open('top_mid', token);
+    lastOpenedFd = fd;
+    onOpened?.(entry.path);
+    sendEphemeralFile(res, entry.path, stat, fd, req, {
+      previewText: parsed.searchParams.get('preview') === 'text',
+      download: parsed.searchParams.get('download') === '1',
+      textLimit: 64,
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 1. Mid-request swap to symlink before previewText read: still serves original verified inode and rejects next open.
+  const f1 = join(dir, 'swap-preview.txt');
+  writeFileSync(f1, 'ORIGINAL-PREVIEW-TEXT', 'utf8');
+  const e1 = store.mint('top_mid', realpathSync.native(f1));
+  onOpened = (p) => { unlinkSync(p); symlinkSync(decoy, p); };
+  const r1 = await fetch(`${baseUrl}/?token=${e1.token}&preview=text`);
+  assert.equal(r1.status, 200);
+  assert.equal(await r1.text(), 'ORIGINAL-PREVIEW-TEXT');
+  assert.throws(() => fstatSync(lastOpenedFd), /EBADF/);
+  assert.throws(() => store.open('top_mid', e1.token), /原文件位置已变化/);
+
+  // 2. Mid-request swap to FIFO (or replacement file on win32) before Range 206 stream: reads original fd without blocking or leaking.
+  const f2 = join(dir, 'swap-range.txt');
+  writeFileSync(f2, '0123456789ABCDEF', 'utf8');
+  const e2 = store.mint('top_mid', realpathSync.native(f2));
+  onOpened = (p) => {
+    unlinkSync(p);
+    if (process.platform !== 'win32') execFileSync('mkfifo', [p]);
+    else writeFileSync(p, 'REPLACED-CONTENT', 'utf8');
+  };
+  const r2 = await fetch(`${baseUrl}/?token=${e2.token}`, { headers: { range: 'bytes=2-7' } });
+  assert.equal(r2.status, 206);
+  assert.equal(await r2.text(), '234567');
+  assert.throws(() => fstatSync(lastOpenedFd), /EBADF/);
+  if (process.platform !== 'win32') {
+    assert.throws(() => store.open('top_mid', e2.token), /仅支持只读预览普通文件/);
+  }
+
+  // 3. Mid-request swap to directory before download=1 stream: streams original fd cleanly and rejects next open as directory.
+  const f3 = join(dir, 'swap-download.txt');
+  writeFileSync(f3, 'ORIGINAL-DOWNLOAD-PAYLOAD', 'utf8');
+  const e3 = store.mint('top_mid', realpathSync.native(f3));
+  onOpened = (p) => { unlinkSync(p); mkdirSync(p); };
+  const r3 = await fetch(`${baseUrl}/?token=${e3.token}&download=1`);
+  assert.equal(r3.status, 200);
+  assert.match(r3.headers.get('content-disposition') ?? '', /attachment/);
+  assert.equal(await r3.text(), 'ORIGINAL-DOWNLOAD-PAYLOAD');
+  assert.throws(() => fstatSync(lastOpenedFd), /EBADF/);
+  assert.throws(() => store.open('top_mid', e3.token), /文件夹/);
+  rmSync(e3.path, { recursive: true, force: true });
+
+  // 4. HEAD and 416 also release fd without leaking.
+  const f4 = join(dir, 'head-and-416.txt');
+  writeFileSync(f4, 'short', 'utf8');
+  const e4 = store.mint('top_mid', realpathSync.native(f4));
+  onOpened = null;
+  const rHead = await fetch(`${baseUrl}/?token=${e4.token}`, { method: 'HEAD' });
+  assert.equal(rHead.status, 200);
+  assert.throws(() => fstatSync(lastOpenedFd), /EBADF/);
+  const r416 = await fetch(`${baseUrl}/?token=${e4.token}`, { headers: { range: 'bytes=999-1000' } });
+  assert.equal(r416.status, 416);
+  assert.throws(() => fstatSync(lastOpenedFd), /EBADF/);
+
+  // 5. Extensionless binary sniffing via matchBuiltinFileViewer(path, fd) also reads the verified fd, not a swapped path.
+  const f5 = join(dir, 'noext_probe');
+  writeFileSync(f5, Buffer.from([0x00, 0x01, 0x02, 0x03]));
+  const opened5 = openRegularLocalFile(f5);
+  try {
+    unlinkSync(opened5.real);
+    writeFileSync(opened5.real, 'plain text replacement', 'utf8');
+    assert.equal(matchBuiltinFileViewer(opened5.real, opened5.fd).renderer, 'binary');
+  } finally {
+    closeSync(opened5.fd);
+  }
 });
 
 test('local-preview serves out-of-scope local files read-only for local console and paired PWA without leaking', async (t) => {

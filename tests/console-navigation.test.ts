@@ -30179,6 +30179,7 @@ test('console blocks local host file links from external/plugin senders and remo
     hlFetch = async (method, url, body) => {
       if (url.endsWith('/roots') || url === '/api/members/resolve') return [];
       globalThis.calls.push({ method, url, body });
+      if (url.includes('/file?')) return { kind: 'text', text: 'relative ok', resource: 'res:topic/top_local/artifacts/notes.md', open: {} };
       if (url.includes('/works/resource?')) throw Object.assign(new Error('找不到这份产物或文件'), { status: 404 });
       if (method === 'POST' && url.endsWith('/files/local-preview')) {
         return {
@@ -30205,9 +30206,10 @@ test('console blocks local host file links from external/plugin senders and remo
   const ownerHtml = nav.run("hlMdFrom('[cfg](~/.ssh/config)', { kind: 'member', id: 'owner' })") as string;
   assert.match(ownerHtml, /data-act="fileOpen"/);
 
-  // External participant & plugin connector senders do NOT render host disk paths as fileOpen buttons, while keeping web/res links.
-  const extHtml = nav.run("hlMdFrom('[trap](file:///Users/lang/.ssh/id_rsa) [abs](/etc/passwd) [home](~/.ssh/id_rsa) [web](https://example.com) [res](res:topic/top_local/artifacts/a.md)', { kind: 'member', id: 'topic-share:guest1' })") as string;
-  assert.doesNotMatch(extHtml, /data-act="fileOpen"/);
+  // External participant & plugin connector senders do NOT render host disk paths as fileOpen buttons, while keeping web/res/relative links.
+  const extHtml = nav.run("hlMdFrom('[trap](file:///Users/lang/.ssh/id_rsa) [abs](/etc/passwd) [home](~/.ssh/id_rsa) [web](https://example.com) [res](res:topic/top_local/artifacts/a.md) [rel](./artifacts/notes.md)', { kind: 'member', id: 'topic-share:guest1' })") as string;
+  assert.doesNotMatch(extHtml, /data-v="[^"]*(?:id_rsa|\/etc\/passwd)/);
+  assert.match(extHtml, /data-act="fileOpen"[^>]*data-v="\.\/artifacts\/notes\.md"/);
   assert.match(extHtml, /href="https:\/\/example\.com"/);
   assert.match(extHtml, /artifacts\/a\.md/);
 
@@ -30244,19 +30246,34 @@ test('console blocks local host file links from external/plugin senders and remo
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedTabs)') as string), ['file:local:tok_ephemeral_1234567890']);
   nav.run("HL.topics = new Map([['top_local', { id: 'top_local', dir: '/topics/top_local', refs: [] }]]);");
 
-  // Defense in depth: clicking from an external message or excerpt NEVER calls POST /files/local-preview.
+  // Defense in depth: clicking any host path from an external/plugin message or excerpt sends ZERO path-resolution requests (neither GET /works/resource nor POST /files/local-preview).
   nav.run('calls.length = 0; openedTabs.length = 0; dialog = () => {};');
   await nav.run(`(() => {
     const extBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_ext' } } : null };
-    return A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, extBtn);
-  })()`);
-  await nav.run(`(() => {
+    A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, extBtn);
+    A.fileOpen({ v: '/topics/top_local/artifacts/a.md' }, extBtn);
+    A.fileOpen({ v: '~/.ssh/id_rsa' }, extBtn);
+    A.fileOpen({ v: '/p/top_local/0/artifacts/a.md' }, extBtn);
+    const pluginBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_plugin' } } : null };
+    A.fileOpen({ v: 'file:///etc/passwd' }, pluginBtn);
     const excerptBtn = { closest: (sel) => sel === '.msg-excerpt' ? {} : null };
-    return A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, excerptBtn);
+    A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, excerptBtn);
+    A.fileOpen({ v: '/topics/top_local/artifacts/a.md' }, excerptBtn);
   })()`);
   const blockedCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
-  assert.equal(blockedCalls.some((c: { method: string; url: string }) => c.method === 'POST' && c.url.includes('local-preview')), false);
+  assert.deepEqual(blockedCalls, [], 'untrusted host path clicks must not call GET /works/resource or POST /files/local-preview');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedTabs)') as string), []);
+
+  // Normal relative file links in untrusted messages still open the topic file cleanly without host path resolution.
+  nav.run('calls.length = 0; openedTabs.length = 0;');
+  await nav.run(`(() => {
+    const extBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_ext' } } : null };
+    return A.fileOpen({ v: './artifacts/notes.md' }, extBtn);
+  })()`);
+  const relCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
+  assert.equal(relCalls.some((c: { url: string }) => c.url.includes('/works/resource') || c.url.includes('/files/local-preview')), false);
+  assert.equal(relCalls.some((c: { url: string }) => c.url.includes('/file?') && c.url.includes('artifacts%2Fnotes.md')), true);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedTabs)') as string), ['file:0:artifacts/notes.md']);
 
   // ~/ path calls POST /files/local-preview directly for trusted owner message.
   nav.run('calls.length = 0; openedTabs.length = 0;');

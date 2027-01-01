@@ -1,5 +1,5 @@
 import { hash } from 'node:crypto';
-import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { appendFile, lstat, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +20,7 @@ import { registerProjectFiles, type ProjectListings } from './project.ts';
 import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
 import { BUILTIN_VIEWERS, matchBuiltinFileViewer, viewers } from './viewers.ts';
-import { buildLocalPreviewView, createLocalPreviewStore, normalizeLocalPath, sendEphemeralFile, verifyRegularLocalFile } from './local-preview.ts';
+import { buildLocalPreviewView, createLocalPreviewStore, normalizeLocalPath, openRegularLocalFile, sendEphemeralFile } from './local-preview.ts';
 import { documentWords } from './document-words.ts';
 import { cleanupCandidates, coreRecordEntries, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, retentionChecker, scanTopic, storageZone } from './retention.ts';
 
@@ -905,14 +905,18 @@ export default function worksPlugin(home: Home): Plugin {
           const location = parseLocator(locator);
           const topic = need(id);
           const expanded = normalizeLocalPath(path);
-          const { real, stat } = verifyRegularLocalFile(expanded);
-          const target = readingTarget(topic, topicAtPath(expanded, real), (from) => resolveFilePath(from, real));
-          if (target) {
-            const view = viewOf(target.topic, target.resource, location);
-            return target.topic.id === id ? view : { ...view, topicId: target.topic.id };
+          const { real, stat, fd } = openRegularLocalFile(expanded);
+          try {
+            const target = readingTarget(topic, topicAtPath(expanded, real), (from) => resolveFilePath(from, real));
+            if (target) {
+              const view = viewOf(target.topic, target.resource, location);
+              return target.topic.id === id ? view : { ...view, topicId: target.topic.id };
+            }
+            const preview = localPreviews.mint(topic.id, real);
+            return buildLocalPreviewView(preview, stat, matchBuiltinFileViewer(real, fd));
+          } finally {
+            closeSync(fd);
           }
-          const preview = localPreviews.mint(topic.id, real);
-          return buildLocalPreviewView(preview, stat, matchBuiltinFileViewer(real));
         },
       }));
       ctx.effect(entry.op({
@@ -926,8 +930,12 @@ export default function worksPlugin(home: Home): Plugin {
         run({ id, token }) {
           if (elsewhere(id)) throw new HttpError(403, '远端主题不能打开本机路径');
           const topic = need(id);
-          const { entry, stat } = localPreviews.resolve(topic.id, token);
-          return buildLocalPreviewView(entry, stat, matchBuiltinFileViewer(entry.path));
+          const { entry, stat, fd } = localPreviews.open(topic.id, token);
+          try {
+            return buildLocalPreviewView(entry, stat, matchBuiltinFileViewer(entry.path, fd));
+          } finally {
+            closeSync(fd);
+          }
         },
       }));
       const nameOf = (id: string) => (id ? members.toldName(id) ?? id : '');
@@ -1825,8 +1833,8 @@ export default function worksPlugin(home: Home): Plugin {
       ctx.effect(entry.route('GET', '/api/topics/:id/files/local-preview/:token/content', ({ params, query, raw, res }) => {
         if (elsewhere(params.id!)) throw new HttpError(403, '远端主题不能打开本机路径');
         const topic = need(params.id!);
-        const { entry, stat } = localPreviews.resolve(topic.id, params.token!);
-        return sendEphemeralFile(res, entry.path, stat, raw, {
+        const { entry, stat, fd } = localPreviews.open(topic.id, params.token!);
+        return sendEphemeralFile(res, entry.path, stat, fd, raw, {
           previewText: query.get('preview') === 'text',
           renderHtml: query.get('render') === 'true',
           download: query.get('download') === '1',
