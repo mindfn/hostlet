@@ -371,6 +371,56 @@ test('an operation is done where the topic lives, after this host has checked wh
   assert.equal(calls.length, reached);
 });
 
+test('a local-only operation stays off remote topics at each entry point', async (ctx) => {
+  const name = 'probe.local_topic';
+  const { t, ann, calls, http, registered } = await answered([name, 'instances.job_start', 'plans.note']);
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  const mine = t.topics.create({ title: 'Mine' });
+  const member = { member: ann, topicId: ID };
+  const seen: string[] = [];
+  const decl = {
+    name, about: 'Read here', scope: 'topic', localTopic: true, agent: 'approve', reach: 'any',
+    topic: 'id', http: ['POST', '/api/probe/local-topic'],
+    input: object({ id: { type: 'string' }, moved: { type: 'string', enum: ['resolve', 'normalize'] } }, ['id']),
+  } as const;
+  const dispose = entry.op({
+    ...decl,
+    async resolve(args) { seen.push('resolve'); return args.moved === 'resolve' ? { ...args, id: ID } : args; },
+    normalize(args) { seen.push('normalize'); return args.moved === 'normalize' ? { ...args, id: ID } : args; },
+    validate() { seen.push('validate'); },
+    run({ id }) { seen.push('run'); return id; },
+  });
+  ctx.after(dispose);
+  assert.throws(() => entry.op({ ...decl, name: 'probe.untargeted', topic: undefined, run() {} }), /must name its topic/);
+
+  for (const offline of [false, true]) {
+    if (offline) registered.dispose();
+    const ops = entry.remoteOps(ID)!.ops;
+    assert.equal(ops.includes(name), false);
+    assert.equal(ops.includes('instances.job_start'), false);
+    assert.equal((await http('POST', '/api/probe/local-topic', { id: ID })).status, 409);
+    assert.equal((await http('POST', '/api/jobs', { topicId: ID, command: 'unused' })).status, 409);
+    assert.throws(() => entry.prepare(name, {}, member), { status: 409 });
+    await assert.rejects(entry.resolve(name, {}, member), { status: 409 });
+    await assert.rejects(entry.invoke(name, {}, member), { status: 409 });
+    await assert.rejects(entry.invoke(name, { id: ID }, { ...member, approved: 'owner' }), { status: 409 });
+    assert.deepEqual(seen, []);
+    assert.deepEqual(calls, []);
+
+    if (!offline) {
+      assert.equal((await http('POST', `/api/topics/${AT}/plans`, { title: 'Plan there' })).status, 200);
+      assert.deepEqual(calls.splice(0).map(({ op }) => op), ['plans.note']);
+    }
+  }
+  await assert.rejects(entry.invoke(name, { id: mine.id, moved: 'resolve' }), { status: 409 });
+  assert.deepEqual(seen.splice(0), ['resolve']);
+  await assert.rejects(entry.invoke(name, { id: mine.id, moved: 'normalize' }), { status: 409 });
+  assert.deepEqual(seen.splice(0), ['resolve', 'normalize']);
+  assert.equal(await entry.invoke(name, { id: mine.id }), mine.id);
+  assert.deepEqual(seen, ['resolve', 'normalize', 'validate', 'run']);
+});
+
 test('an entry is changed on the host it is kept on, which its id says', async (ctx) => {
   const { t, calls, entry, http, ann } = await answered(['jotted.get', 'jotted.set']);
   ctx.after(() => t.close());

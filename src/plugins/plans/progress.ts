@@ -1194,7 +1194,12 @@ export function watchPlanProgress(
     schedule();
   });
   ctx.on('topic.purged', ({ topicIds }) => (topicIds?.length ? markTopics(topicIds) : markAll()));
-  ctx.on('plugin.changed', (e) => { if (!e?.name || e.name === 'background' || e.name === 'cards') markAll(); });
+  for (const service of ['background', 'cards'] as const) {
+    ctx.when(service, () => {
+      markAll();
+      return markAll;
+    });
+  }
   ctx.on('members.changed', (event) => {
     if (!hasInitialized || !memberSigsSeeded) return markAll();
     const checkIds = event?.id ? [event.id] : [...new Set([...memberSigs.keys(), ...members.list().map((m) => m.id), ...members.people().map((m) => m.id)])];

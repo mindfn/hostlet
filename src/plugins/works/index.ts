@@ -899,9 +899,8 @@ export default function worksPlugin(home: Home): Plugin {
           path: { type: 'string', description: '本机文件的绝对路径或 ~/ 路径' },
           locator: { type: 'string', description: 'JSON 编码的定位信息（仅用于命中规范原件时）' },
         }, ['id', 'path']),
-        http: ['POST', '/api/topics/:id/files/local-preview'], localPage: true, archived: true,
+        http: ['POST', '/api/topics/:id/files/local-preview'], localPage: true, localTopic: true, archived: true,
         run({ id, path, locator }) {
-          if (elsewhere(id)) throw new HttpError(403, '远端主题不能打开本机路径');
           const location = parseLocator(locator);
           const topic = need(id);
           const expanded = normalizeLocalPath(path);
@@ -926,9 +925,8 @@ export default function worksPlugin(home: Home): Plugin {
           id: { type: 'string', description: '当前主题编号' },
           token: { type: 'string', description: '临时只读预览句柄' },
         }, ['id', 'token']),
-        http: ['GET', '/api/topics/:id/files/local-preview/:token'], archived: true,
+        http: ['GET', '/api/topics/:id/files/local-preview/:token'], localTopic: true, archived: true,
         run({ id, token }) {
-          if (elsewhere(id)) throw new HttpError(403, '远端主题不能打开本机路径');
           const topic = need(id);
           const { entry, stat, fd } = localPreviews.open(topic.id, token);
           try {
@@ -1831,7 +1829,6 @@ export default function worksPlugin(home: Home): Plugin {
         return HANDLED;
       }, { remoteContent: 'id' }));
       ctx.effect(entry.route('GET', '/api/topics/:id/files/local-preview/:token/content', ({ params, query, raw, res }) => {
-        if (elsewhere(params.id!)) throw new HttpError(403, '远端主题不能打开本机路径');
         const topic = need(params.id!);
         const { entry, stat, fd } = localPreviews.open(topic.id, params.token!);
         return sendEphemeralFile(res, entry.path, stat, fd, raw, {
@@ -1839,7 +1836,7 @@ export default function worksPlugin(home: Home): Plugin {
           renderHtml: query.get('render') === 'true',
           download: query.get('download') === '1',
         });
-      }));
+      }, { localTopic: 'id' }));
       // The viewer page and its document libraries, straight from where npm put them.
       const mount = (prefix: string, dir: string) => { if (existsSync(dir)) ctx.effect(entry.files(prefix, dir)); };
       const here = fileURLToPath(new URL('.', import.meta.url));

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, addressLink, cleanExternalText, elsewhere, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, Phase, readJson, startChild, visibleInTurn, writeDocuments,
+  address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, Phase, readJson, startChild, visibleInTurn, writeDocuments,
 } from 'hostlet/sdk';
 import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Lang, Message, Part, Plugin, SystemTopicRecord } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
@@ -763,10 +763,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           readyPattern: { type: 'string', description: '仅限常驻服务。stdout 或 stderr 包含此固定文本时就绪，区分大小写' },
           readyTimeout: { type: 'integer', minimum: 1, maximum: MAX_READY_SECONDS, description: '启动就绪期限（秒），有探测时默认 60。超时停止服务并回报' },
         }, ['topicId', 'command']),
-        http: ['POST', '/api/jobs'], topic: 'topicId', agent: true,
+        http: ['POST', '/api/jobs'], topic: 'topicId', localTopic: true, agent: true,
         tool: { server: JOB_SERVER, name: 'job_start', plugin: ctx.name, eager: true },
         async run({ topicId, memberId, replyTo, ...options }, { member }) {
-          if (elsewhere(topicId)) throw new HttpError(409, '这个主题在另一台宿主上，任务做完的消息发不过去。请在本机的主题里启动');
           const live = member && a2a.live(topicId).find((turn) => turn.memberId === member.id);
           const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
           let targetReply: string | undefined;
