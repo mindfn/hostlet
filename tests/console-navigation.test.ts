@@ -10324,6 +10324,10 @@ test('the restart waiting dialog follows the waiting detail and its actions call
       topic: hlPluginTopicSnapshot,
       topicById: hlTopic,
       member: hlMember,
+      lang: () => 'zh',
+      away: webAway,
+      topicAddress: webAddress,
+      popOpen: () => {},
       topicWorksHere: (id, member) => hlWorksHere(id)(member),
       toast: toast,
       closePop: popClose,
@@ -10337,8 +10341,8 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   `);
   await settlePanel();
   run(`
-    emit('restart', { op: 'replace', items: [{ waiting: { phase: 'pending', holding: false, detail: {
-      text: '待重启', actions: [{ label: '稍后', method: 'POST', path: '/api/host/restart/choose', body: { choice: 'later' } }],
+    emit('restart', { op: 'replace', items: [{ waiting: { phase: 'pending', holding: false, next: null, askers: [], on: [], asked: [], detail: {
+      actions: [{ label: '稍后', method: 'POST', path: '/api/host/restart/choose', body: { choice: 'later' } }],
     } } }] });
     const laterAction = VM['plugin:ops/waiting']().actions[0];
     A['plugin:ops/act'](laterAction);
@@ -10350,16 +10354,38 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   assert.equal(run("VM['plugin:ops/waiting']()"), null, 'snoozing clears the wait list');
   assert.deepEqual(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting']));
   run(`
-    emit('restart', { op: 'replace', items: [{ waiting: { holding: false, detail: {
-      text: '**成员都停下后会重启**\\n\\n- ann 在「one」里的回合\\n- 人 · 改好了',
-      actions: [
+    defineI18nPack('host', ${JSON.stringify(CORE_I18N_PACKS.host)});
+    HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', adapter: 'echo', options: {}, enabled: true, canReceive: true, kind: 'agent' }];
+    const restartWaiting = (extra) => ({ waiting: Object.assign({
+      phase: 'stalled', holding: true, next: null,
+      askers: [{ topicId: 'top_one', memberId: 'ann', note: '', askedAt: 1 }, { note: '改好了\\n再试', askedAt: 2 }],
+      on: [
+        { topicId: 'top_one', memberId: 'ann', turnId: 't1', startedAt: Date.now() - 125000, long: true, noAppend: true },
+        { text: '后台任务 · Ann · build' },
+      ],
+      asked: [{ topicId: 'top_one', memberId: 'ann' }],
+      detail: { actions: [
         { label: '取消', method: 'DELETE', path: '/api/host/restart' },
         { label: '不等，现在重启', method: 'POST', path: '/api/host/restart', body: { force: true }, danger: true,
           confirm: { title: '不等，现在重启？', ok: '现在重启', text: '宿主将立即重启。' } },
-      ],
-    } } }] })
+      ] },
+    }, extra) });
+    globalThis.restartErrors = []; globalThis.reportError = (e) => restartErrors.push(String(e && e.stack));
+    emit('restart', { op: 'replace', items: [restartWaiting()] });
   `);
-  assert.equal(run("VM['plugin:ops/waiting']().text"), '**成员都停下后会重启**\n\n- ann 在「one」里的回合\n- 人 · 改好了');
+  assert.equal(run('restartErrors.join("\\n")'), '');
+  assert.equal(run("VM['plugin:ops/waiting']().text"), [
+    '宿主要重启 · 收尾超时，仍暂停开新回合',
+    '**发起**\n- Ann · #chat-top_one\n- 人 · 改好了 再试',
+    '**在等（2 个）**\n- Ann · #chat-top_one · 已运行 2 分钟 · 运行较久 · 不能中途追加 · 收尾超时\n- 后台任务 · Ann · build',
+    '**已请收尾**\n- Ann · #chat-top_one',
+  ].join('\n\n'), 'the list is worded on the page from the structured status');
+  run("emit('restart', { op: 'replace', items: [restartWaiting({ phase: 'pending', holding: false, next: new Date(2027, 0, 1, 9, 5).getTime(), on: [], asked: [], askers: [{ note: '', askedAt: 3 }] })] })");
+  assert.equal(run("VM['plugin:ops/waiting']().text"), '待重启 · 请选择重启时间\n\n将在 09:05 自动重启（等空闲后执行）。\n\n**发起**\n- 人',
+    'the deadline is shown in this page\'s time');
+  run("emit('restart', { op: 'replace', items: [restartWaiting({ phase: 'refused', holding: false, problem: 'boom' })] })");
+  assert.match(run("VM['plugin:ops/waiting']().text"), /^重启卡住[^\n]*\n\n[\s\S]*```\nboom\n```$/, 'the trial problem stays in the list');
+  run("emit('restart', { op: 'replace', items: [restartWaiting()] })");
   assert.equal(run("JSON.stringify(VM['plugin:ops/waiting']().actions.map(action => [action.label, action.danger]))"), JSON.stringify([['取消', false], ['不等，现在重启', true]]));
   run("A['plugin:ops/act'](VM['plugin:ops/waiting']().actions[0])");
   await settlePanel();
@@ -21514,7 +21540,7 @@ test('external message excerpts render safe Markdown without mentions, internal 
     text: sampleText,
   })})`) as string;
 
-  assert.match(sampleHtml, /<figure class="msg-excerpt">/);
+  assert.match(sampleHtml, /<figure class="msg-excerpt" data-local-files="0">/);
   assert.match(sampleHtml, /<blockquote dir="auto"><div class="md">/);
   assert.match(sampleHtml, /<code>#issuecomment-7501990828<\/code>/);
   assert.match(sampleHtml, /<ol><li><b><code>workflow-sop<\/code> 与 <code>Thread\.backlogItemId<\/code>/);
@@ -28860,8 +28886,10 @@ test('composer live routing hint, bare-@ guard, one-click local toggle, and loca
   nav.run("HU.floor = { thread: 'm_removed_local', mid: 'm_removed_local' }; HL.topic.text = '';");
   assert.equal(nav.run('VM.hlComposer().routeHint'), null, 'deleted local member must not be misclassified as outside');
   nav.run("HU.floor = { thread: 'm_revoked_ext', mid: 'm_revoked_ext' }; HL.topic.text = '';");
+  assert.equal(nav.run('VM.hlComposer().routeHint'), null, 'before its historical profile arrives the author is not taken as external');
+  await nav.run("HL_EXTERNAL.ensure(['share:bob/member/m1'])");
   const revokedHint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
-  assert.ok(revokedHint, 'historical external URI author still triggers unavailable routing hint');
+  assert.ok(revokedHint, 'historical external author triggers the unavailable routing hint once resolved');
   assert.equal(revokedHint.unavailable, 'share:bob/member/m1');
 
   // 1d. Offline topic with topic.visibility==='local' (plugin temporarily disabled) retains local-only hint.
@@ -30348,10 +30376,13 @@ test('console blocks local host file links from external/plugin senders and remo
   const remoteHtml = nav.run("hlMdFrom('[pw](file:///Users/lang/.ssh/id_rsa) [home](~/.ssh/config)', { kind: 'member', id: 'owner' }, null, 'share:peer1/topic/top_remote')") as string;
   assert.doesNotMatch(remoteHtml, /data-act="fileOpen"/);
 
+  // A file link sits inside the nearest trust boundary its row or component declared when it was drawn.
+  nav.run(`globalThis.rowBtn = (localFiles) => ({ closest: (sel) => sel === '[data-local-files], .stream-message'
+    ? { dataset: localFiles === undefined ? {} : { localFiles } } : null });`);
   // Clicking trusted out-of-scope path goes straight to POST /files/local-preview (zero wasted 404) and opens file:local:<token>.
   nav.run('calls.length = 0; openedTabs.length = 0;');
   await nav.run(`(() => {
-    const agentBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_agent' } } : null };
+    const agentBtn = rowBtn('1');
     return A.fileOpen({ v: '///Users/lang/.ssh/keys/private/b300_root_passwords.txt' }, agentBtn);
   })()`);
   const calls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
@@ -30363,7 +30394,7 @@ test('console blocks local host file links from external/plugin senders and remo
   // Canonical topic paths still use GET /works/resource, and unknown roots fall back from 404 to POST /files/local-preview.
   nav.run('calls.length = 0; openedTabs.length = 0; HL.topics = new Map();');
   await nav.run(`(() => {
-    const agentBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_agent' } } : null };
+    const agentBtn = rowBtn('1');
     return A.fileOpen({ v: '///Users/lang/.ssh/keys/private/b300_root_passwords.txt' }, agentBtn);
   })()`);
   const fallbackCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
@@ -30377,14 +30408,14 @@ test('console blocks local host file links from external/plugin senders and remo
   // Defense in depth: clicking any host path from an external/plugin message or excerpt sends ZERO path-resolution requests (neither GET /works/resource nor POST /files/local-preview).
   nav.run('calls.length = 0; openedTabs.length = 0; dialog = () => {};');
   await nav.run(`(() => {
-    const extBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_ext' } } : null };
+    const extBtn = rowBtn();
     A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, extBtn);
     A.fileOpen({ v: '/topics/top_local/artifacts/a.md' }, extBtn);
     A.fileOpen({ v: '~/.ssh/id_rsa' }, extBtn);
     A.fileOpen({ v: '/p/top_local/0/artifacts/a.md' }, extBtn);
-    const pluginBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_plugin' } } : null };
+    const pluginBtn = rowBtn();
     A.fileOpen({ v: 'file:///etc/passwd' }, pluginBtn);
-    const excerptBtn = { closest: (sel) => sel === '.msg-excerpt' ? {} : null };
+    const excerptBtn = rowBtn('0');
     A.fileOpen({ v: '///Users/lang/.ssh/id_rsa' }, excerptBtn);
     A.fileOpen({ v: '/topics/top_local/artifacts/a.md' }, excerptBtn);
   })()`);
@@ -30395,7 +30426,7 @@ test('console blocks local host file links from external/plugin senders and remo
   // Normal relative file links in untrusted messages still open the topic file cleanly without host path resolution.
   nav.run('calls.length = 0; openedTabs.length = 0;');
   await nav.run(`(() => {
-    const extBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_ext' } } : null };
+    const extBtn = rowBtn();
     return A.fileOpen({ v: './artifacts/notes.md' }, extBtn);
   })()`);
   const relCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
@@ -30406,7 +30437,7 @@ test('console blocks local host file links from external/plugin senders and remo
   // ~/ path calls POST /files/local-preview directly for trusted owner message.
   nav.run('calls.length = 0; openedTabs.length = 0;');
   await nav.run(`(() => {
-    const ownerBtn = { closest: (sel) => sel === '.stream-message[data-mid]' ? { dataset: { mid: 'msg_owner' } } : null };
+    const ownerBtn = rowBtn('1');
     return A.fileOpen({ v: '~/.ssh/config' }, ownerBtn);
   })()`);
   const homeCalls = JSON.parse(nav.run('JSON.stringify(calls)') as string);
@@ -30426,4 +30457,93 @@ test('console blocks local host file links from external/plugin senders and remo
     }, {});
   `);
   assert.ok([...prefs.values()].every((v) => !String(v).startsWith('local:')));
+});
+
+test('message rows carry the sender\'s file trust from when they were drawn, and the nearest boundary decides a click', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/capsules.js', 'pdl/library/message.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
+  const html = JSON.parse(await nav.run(`(async () => {
+    globalThis.pdlTools = () => '';
+    globalThis.landed = () => false;
+    HL.owner = { id: 'owner', kind: 'person', name: 'Me', handle: 'me', enabled: true };
+    HL.members = [
+      { id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'bot', name: 'Bot', handle: 'bot', kind: 'plugin', enabled: true, canReceive: true },
+    ];
+    HL_RECIPIENTS.define({ scoped: true, read: () => HL.members.concat([{ id: 'desk:kai', name: 'Kai', kind: 'external', canReceive: true }]) });
+    await HL_RECIPIENTS.load('t_room');
+    fixtureTopics([{ id: 't_room', title: 'Room', tags: [], members: [], archivedAt: null }]);
+    const msgs = [
+      { id: 'm_ann', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], content: '[a](/Users/me/a.md)', parts: [], createdAt: 1000, thread: null },
+      { id: 'm_me', seq: 2, from: { kind: 'member', id: 'owner' }, to: ['ann'], content: '[b](~/b.md)', parts: [], createdAt: 2000, thread: null },
+      { id: 'm_sys', seq: 3, from: { kind: 'system', id: 'ops' }, to: ['owner'], content: 'system', parts: [], createdAt: 3000, thread: null },
+      { id: 'm_kai', seq: 4, from: { kind: 'member', id: 'desk:kai' }, to: ['owner'], content: '[c](/etc/passwd) [d](./artifacts/d.md)', parts: [], createdAt: 4000, thread: null },
+      { id: 'm_bot', seq: 5, from: { kind: 'member', id: 'bot' }, to: ['owner'], content: 'bot', parts: [], createdAt: 5000, thread: null },
+    ];
+    const live = { turnId: 'turn_1', messageId: 'm_live', memberId: 'ann', startedAt: 6000, parts: [{ type: 'text', text: '[e](/Users/me/e.md)' }] };
+    const peerNode = ${JSON.stringify(pdl.nodes['chat.node/peer'])};
+    const typingNode = ${JSON.stringify(pdl.nodes['chat.node/typing'])};
+    HL.topic = { id: 't_room', messages: msgs, live: { m_live: live }, turns: {}, unread: [], stalled: [], openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set() };
+    const plan = hlStreamBuildPlan(HL.topic);
+    const draw = (mid) => {
+      const item = hlStreamBuildEntry(plan, plan.byMid.get(mid));
+      return pvNode(item.kind === 'typing' ? typingNode : peerNode, item, item);
+    };
+    const rows = {};
+    for (const mid of ['m_ann', 'm_me', 'm_sys', 'm_kai', 'm_bot', 'm_live']) rows[mid] = draw(mid);
+    rows.excerpt = PDL_COMPONENTS.messageExcerpt({ text: '[x](/etc/passwd)', title: 'Web' });
+    return JSON.stringify(rows);
+  })()`) as string);
+  const open = (row: string) => /<div class="stream-message[^>]*>/.exec(row)?.[0] ?? '';
+  for (const mid of ['m_ann', 'm_me', 'm_sys', 'm_live']) assert.match(open(html[mid]), /data-local-files="1"/, `${mid} is drawn as trusted`);
+  for (const mid of ['m_kai', 'm_bot']) assert.doesNotMatch(open(html[mid]), /data-local-files/, `${mid} declares no trust`);
+  assert.match(html.m_live, /data-run="m_live"/, 'the streaming row is the one drawn');
+  assert.match(html.excerpt, /<figure class="msg-excerpt" data-local-files="0">/);
+
+  nav.run(`
+    HL.topic = { id: 't_room', messages: [], live: {} };
+    globalThis.scoped = (chain) => ({ closest: (sel) => {
+      if (sel !== '[data-local-files], .stream-message') throw new Error(sel);
+      const found = chain.find((one) => one.boundary || one.row);
+      return found ? { dataset: found.value === undefined ? {} : { localFiles: found.value } } : null;
+    } });
+  `);
+  const trusted = (chain: string) => nav.run(`hlTrustedFileElement(scoped(${chain}))`);
+  assert.equal(trusted("[{ row: true, value: '1' }]"), true, 'a trusted row opens local files');
+  assert.equal(trusted('[{ row: true }]'), false, 'a row that declares nothing is not trusted');
+  assert.equal(trusted("[{ boundary: true, value: '0' }, { row: true, value: '1' }]"), false, 'an excerpt inside a trusted row keeps its own 0');
+  assert.equal(trusted('[]'), true, 'links outside messages (workbench iframes, views) keep the topic\'s trust');
+  assert.equal(nav.run('hlTrustedFileElement(null)'), true);
+  nav.run("HL.topic = { id: 'share:peer1/topic/top_remote', messages: [], live: {} }");
+  assert.equal(trusted("[{ row: true, value: '1' }]"), false, 'a topic of another host never opens local files');
+});
+
+test('an external author is whoever the shared lookup resolves as external, not an id with a colon', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    HL.owner = { id: 'owner', name: 'Me', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', enabled: true, kind: 'agent', canReceive: true }];
+    HL.topic = { id: 'room', messages: [], live: {} };
+    HL_RECIPIENTS.define({ scoped: true, read: () => HL.members.concat([{ id: 'desk:kai', name: 'Kai', kind: 'external', canReceive: true }]) });
+    await HL_RECIPIENTS.load('room');
+    globalThis.historyGate = Promise.withResolvers();
+    globalThis.historyAsked = [];
+    HL_EXTERNAL.define({ readIds: async (ids) => {
+      historyAsked.push(...ids);
+      await historyGate.promise;
+      return ids.filter((id) => id === 'desk:old').map((id) => ({ id, name: 'Old', kind: 'external', canReceive: false }));
+    } });
+  })()`);
+  const external = (id: string) => nav.run(`hlIsExternalMember(${JSON.stringify(id)}, 'room')`);
+  assert.equal(external('ann'), false, 'a local member');
+  assert.equal(external('owner'), false, 'the owner');
+  assert.equal(external('desk:kai'), true, 'a participant of the topic');
+  assert.equal(external('desk:old'), false, 'a historical profile not read yet');
+  assert.equal(external('desk:gone'), false, 'a profile whose channel is gone');
+  await nav.run('new Promise((r) => setTimeout(r, 0))');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(historyAsked.toSorted())') as string), ['desk:gone', 'desk:old'], 'both are asked for');
+  await nav.run('(async () => { historyGate.resolve(); await new Promise((r) => setTimeout(r, 0)); await new Promise((r) => setTimeout(r, 0)); })()');
+  assert.equal(external('desk:old'), true, 'the historical identity counts once it arrives');
+  assert.equal(external('desk:gone'), false, 'one the host cannot resolve stays unknown');
+  assert.equal(external('plain-id'), false);
 });

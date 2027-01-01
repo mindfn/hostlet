@@ -1,7 +1,7 @@
 import type { LText } from '../core/i18n.ts';
 import type { TurnRecord } from '../core/a2a.ts';
 import type { Op } from '../core/entry.ts';
-import type { Notice } from '../core/notices.ts';
+import type { NoticeAction } from '../core/notices.ts';
 import type { Locator, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
 import type { Child } from '../core/spawn.ts';
 import type { ApprovalInput, ClientAccountStorage, Member, Message, Sender, SignField, Topic, TopicView as PluginTopicView } from '../core/types.ts';
@@ -674,17 +674,23 @@ export interface RestartAsker {
 
 export type RestartPhase = 'pending' | 'snoozed' | 'idle' | 'holding' | 'stalled' | 'checking' | 'refused';
 
+/** One thing the restart waits on: a running turn (worded by whoever shows it), or a line another plugin wrote. */
+export type RestartWaitItem =
+  | { topicId: string; memberId: string; turnId?: string; startedAt: number; long?: true; noAppend?: true }
+  | { text: string };
+
 export interface RestartStatus {
   supervised: boolean;
   checking: boolean;
   waiting: {
-    askers: (RestartAsker & { by: string })[];
+    askers: RestartAsker[];
     phase: RestartPhase;
     holding: boolean;
     next: number | null;
-    for: string[];
-    asked: string[];
-    detail: Omit<Notice, 'id'> | null;
+    on: RestartWaitItem[];
+    asked: { topicId: string; memberId: string }[];
+    /** What can be done now; null while the reminder is snoozed, which hides the list. */
+    detail: { actions: NoticeAction[] } | null;
     problem?: string;
   } | null;
 }

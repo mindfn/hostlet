@@ -131,10 +131,11 @@ function hlTopicHasExternal(topicId) {
 function hlTopicHasLocalScope(topicId) {
   return !!topicId && (hlTopicHasExternal(topicId) || hlTopic(topicId)?.visibility === 'local');
 }
+/* An external participant of the topic, or one whose historical profile the host resolves: the same lookup as their
+   name and avatar. A profile still being read is not external yet; the page redraws once it arrives. */
 function hlIsExternalMember(id, topicId) {
   if (!id || id === HL.owner.id || hlMember(id)) return false;
-  if (id.includes(':')) return true;
-  return !!(topicId && HL_RECIPIENTS.ready(topicId) && HL_RECIPIENTS.get(id, topicId)?.kind === 'external');
+  return hlExternal(id, topicId)?.kind === 'external';
 }
 function hlMsgRestricted(m) {
   const v = m?.visibility;

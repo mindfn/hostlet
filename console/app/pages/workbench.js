@@ -95,20 +95,15 @@ function webOpenBuiltin(url, topicId) {
   if (!provider?.openBuiltinUrl) return false;
   return provider.openBuiltinUrl(url, targetTopic);
 }
+/* Whether a file link may open files outside the topic. Message rows carry their sender's trust from when they were
+   drawn (`data-local-files="1"`), and components that quote untrusted text declare `"0"`; the nearest boundary decides.
+   A message row that carries no boundary is not trusted. Links outside messages (iframes the workbench opened, views)
+   keep the topic's own trust. */
 function hlTrustedFileElement(el) {
   const topicId = HL.topic?.id;
   if (!topicId || (typeof webAway === 'function' && webAway(topicId))) return false;
-  if (!el || typeof el.closest !== 'function') return true;
-  if (el.closest('.msg-excerpt')) return false;
-  const msgEl = el.closest('.stream-message[data-mid]');
-  if (!msgEl) return true;
-  const mid = msgEl.dataset.mid;
-  if (mid === 'typing' && msgEl.dataset.run) {
-    const live = Object.values(HL.topic.live || {}).find(function (turn) { return turn.messageId === msgEl.dataset.run; });
-    return live ? hlTrustedLocalFileSender({ kind: 'member', id: live.memberId }, topicId) : false;
-  }
-  const m = (HL.topic.messages || []).find(function (one) { return one.id === mid; });
-  return m ? hlTrustedLocalFileSender(m.from, topicId) : false;
+  const scope = el && typeof el.closest === 'function' ? el.closest('[data-local-files], .stream-message') : null;
+  return !scope || scope.dataset.localFiles === '1';
 }
 A.fileOpen = function (d, el) {
   if (!HL.topic || !d.v) return;
