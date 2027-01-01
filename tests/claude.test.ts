@@ -129,7 +129,7 @@ test('a Claude process is given the topic\'s referenced directories and the host
   assert.equal(args[args.indexOf('--resume') + 1], 's-1', 'a continued session is started the same way');
   assert.equal(JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.github.url, 'https://example.test/mcp');
 
-  const gate = 'Bash(HOSTLET_REVIEW_TOKEN=* /repo/scripts/merge-loop.sh --apply *)';
+  const gate = 'Bash(MODE=* /repo/scripts/check.sh --scope *)';
   const owned = claudeArgs({ cwd: '/work', sessionId: '', options: { allowedCommands: [` ${gate} `, '', 7, '--dangerously-skip-permissions'] }, mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp' }] });
   assert.deepEqual(owned.filter((arg) => arg.startsWith('--allowedTools=')), [`--allowedTools=${gate}`, '--allowedTools=--dangerously-skip-permissions'],
     'the owner\'s rules are attached to their option, trimmed, with their spaces and punctuation as written');

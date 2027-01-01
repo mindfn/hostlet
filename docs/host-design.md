@@ -917,11 +917,9 @@ manager.stop(scope, { force })
 - **文档**：`GET /api/openapi.json` 由操作声明生成 OpenAPI 3.1。每项操作只绑定一个 HTTP 地址。`operationId` 用操作名，`tags` 是组，`x-agent` 标出给成员的操作。
 - 还没声明的路由照常用 `entry.route()`，不在文档里，成员看不到。不是操作的（事件流、MCP、文件流、上传）一直用它。
 
-### 9.3 Git 合入复核
+### 9.3 协作复核
 
-宿主不内置合入复核。外部插件「协作开发（software-dev，位于 hostlet-plugins 仓）」复用点名会签，提供 `review.*` 操作、复核账本和本地 Git 门禁。宿主只保留会签机制，以及 SDK 中可选的 `review` 服务契约（`ReviewService`、`ReviewRecord`、`review.merged`、`review.revoked`）。`model-profiles` 按这项服务是否存在、提供实例是否更换来读取复核记录，不认插件名；没有提供方时跳过复核来源。
-
-`scripts/merge-loop.sh` 是本仓的合入验证脚本。它从本机已安装的 software-dev 插件目录（`HOSTLET_DEV_PLUGIN`，默认 `${HOSTLET_HOME:-~/.hostlet}/plugins/software-dev`）加载门禁 helper，不使用检出代码里的副本。门禁的安装与合入流程见插件 README。
+宿主提供点名会签、审批回放与可选的 ReviewService.list。画像插件随服务上下线刷新，读取复核决定、撤销和既有历史回执，不根据通过票推测合入。外部协作插件负责复核对象和工作目录看护。Git 操作不回调宿主。本仓由跨系列复核人核对卡片、执行结果和最新主干，隔离验证后只快进已验的提交号，再推送并留下回执。Vela (@astra)
 
 ## 10. 配置与目录
 
