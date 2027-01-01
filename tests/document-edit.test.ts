@@ -899,7 +899,8 @@ test('an agent reads the text of its own topic\'s files alone', async (ctx) => {
     await assert.rejects(as(op, { id: other.id, resource: theirs }), op);
     await assert.rejects(as(op, { resource: theirs }), op);
   }
-  assert.match(String(await as('files.roots', {})), new RegExp(`"dir": ?${JSON.stringify(mine.dir)}`));
+  const roots = JSON.parse(String(await as('files.roots', {}))) as { dir: string }[];
+  assert.deepEqual(roots.map(root => root.dir), [realpathSync.native(mine.dir)]);
   assert.match(String(await as('files.list', { dir: 'artifacts' })), /a\.md/);
   for (const [op, args] of [['files.roots', {}], ['files.list', { dir: 'artifacts' }]] as const) await assert.rejects(as(op, { id: other.id, ...args }), op);
   const { revision } = await entry.invoke('files.edit', { id: other.id, resource: theirs }) as { revision: string };

@@ -55,6 +55,13 @@ function dispatchRequest(entry: { dispatch(raw: IncomingMessage, res: ServerResp
 
 test('local-preview helpers normalize paths, trim incomplete UTF-8, and enforce bounded LRU + TTL', () => {
   assert.equal(normalizeLocalPath('~/.ssh/config'), join(homedir(), '.ssh/config'));
+  if (process.platform === 'win32') {
+    assert.equal(normalizeLocalPath('~\\.ssh/config'), join(homedir(), '.ssh', 'config'));
+    assert.equal(normalizeLocalPath('/C:/notes.txt'), 'C:/notes.txt');
+  } else {
+    assert.throws(() => normalizeLocalPath('~\\.ssh\\config'), /完整路径/);
+    assert.equal(normalizeLocalPath('~/link/../notes.txt'), homedir() + '/link/../notes.txt');
+  }
   assert.throws(() => normalizeLocalPath('relative/file.txt'), /完整路径/);
   assert.throws(() => normalizeLocalPath('/tmp/bad\0file'), /有效的文件路径/);
   assert.throws(() => normalizeLocalPath(''), /有效的文件路径/);

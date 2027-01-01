@@ -380,21 +380,22 @@ test('end-to-end: remote topic URI and nested special-char filename across routi
   const t = await testHost(undefined, [sharePlugin]);
   ctx.after(() => t.close());
 
-  // 1. Local topic with multi-level filename containing spaces, literal `%2F`, `+`, `#`, `?`
+  // 1. Windows forbids '?' on disk. Keep it in the remote preview on every platform.
   const local = t.topics.create({ title: 'Local Special' });
   const nestedRel = 'artifacts/一级/文 %2F +#?.html';
-  const diskFile = join(local.dir, nestedRel);
+  const localRel = process.platform === 'win32' ? nestedRel.replace('?', '&') : nestedRel;
+  const diskFile = join(local.dir, localRel);
   mkdirSync(dirname(diskFile), { recursive: true });
   writeFileSync(diskFile, '<h1>ok-nested</h1>', 'utf8');
 
-  const localPreview = previewFile(local.id, { root: '0', name: '主题目录', dir: local.dir }, nestedRel);
+  const localPreview = previewFile(local.id, { root: '0', name: '主题目录', dir: local.dir }, localRel);
   const previewRes = await fetch(t.host.url + localPreview);
   assert.equal(previewRes.status, 200);
   const previewHtml = await previewRes.text();
   assert.match(previewHtml, /<h1>ok-nested<\/h1>/);
 
   const contentRes = await fetch(t.host.url + coreApiPath('/api/topics/:id/works/content', { id: local.id }, {
-    resource: topicPathResource(local.id, nestedRel),
+    resource: topicPathResource(local.id, localRel),
   }));
   assert.equal(contentRes.status, 200);
   assert.equal(await contentRes.text(), '<h1>ok-nested</h1>');
@@ -455,6 +456,7 @@ test('end-to-end: remote topic URI and nested special-char filename across routi
 
     // 2c. Remote /p/ preview with nested special-char filename
     const farPreview = previewFile(farId, { root: '0', name: '主题目录', dir: '' }, nestedRel);
+    assert.match(farPreview, /%252F%20%2B%23%3F\.html$/);
     const farPreviewRes = await fetch(t.host.url + farPreview);
     assert.equal(farPreviewRes.status, 200);
     assert.equal(await farPreviewRes.text(), '<p>remote-nested</p>');

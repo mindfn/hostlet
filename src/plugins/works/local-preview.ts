@@ -3,7 +3,7 @@ import { closeSync, constants, createReadStream, fstatSync, openSync, readSync, 
 import type { Stats } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
-import { basename, isAbsolute } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { apiPath, fileMime, HANDLED, HttpError, sandboxUserContent } from 'hostlet/sdk';
 import type { ViewerCapabilities } from 'hostlet/sdk';
 
@@ -52,11 +52,12 @@ export interface LocalPreviewView {
 export function normalizeLocalPath(raw: string): string {
   if (!raw || raw.includes('\0')) throw new HttpError(400, '请填写有效的文件路径');
   let expanded = raw;
-  if (expanded.startsWith('~/') || (process.platform === 'win32' && expanded.startsWith('~\\'))) {
-    expanded = homedir() + expanded.slice(1);
-  }
-  if (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(expanded)) {
-    expanded = expanded.slice(1);
+  if (process.platform === 'win32') {
+    if (/^~[\\/]/.test(raw)) expanded = join(homedir(), raw.slice(2));
+    else if (/^\/[A-Za-z]:[\\/]/.test(raw)) expanded = raw.slice(1);
+  } else if (raw.startsWith('~/')) {
+    // Let realpath resolve symlinks before interpreting any following "..".
+    expanded = homedir() + raw.slice(1);
   }
   if (!isAbsolute(expanded)) throw new HttpError(400, '请填写文件的完整路径');
   return expanded;
